@@ -1,0 +1,350 @@
+import type { ExtensionAPI, ToolDefinition } from "@mariozechner/pi-coding-agent";
+import { WorkerDoneReceiptSchema, type WorkerTaskSpec } from "@pa/protocol";
+import type { WorkerContext } from "@pa/supervisor";
+import { describe, expect, it } from "vitest";
+import {
+  type ExecFn,
+  PA_LEDGER_GUIDANCE,
+  type PiSessionRunInput,
+  PiWorker,
+  SednaRunner,
+  SednaWorker,
+  sednaExtension,
+} from "./index.js";
+
+function makeCtx(overrides: Partial<WorkerContext> = {}): {
+  ctx: WorkerContext;
+  states: Array<{ phase: string; summary: string }>;
+  blocks: Array<Record<string, unknown>>;
+  triggerResume: (payload?: unknown) => void;
+} {
+  const states: Array<{ phase: string; summary: string }> = [];
+  const blocks: Array<Record<string, unknown>> = [];
+  let resolveResume: ((val: unknown) => void) | undefined;
+  const resumePromise = new Promise<unknown>((resolve) => {
+    resolveResume = resolve;
+  });
+
+  const controller = new AbortController();
+  const ctx: WorkerContext = {
+    taskId: "task-1",
+    emitState: (phase, summary) => {
+      states.push({ phase, summary });
+    },
+    emitBlock: (block) => {
+      blocks.push(block as Record<string, unknown>);
+    },
+    waitForResume: () => resumePromise,
+    signal: controller.signal,
+    ...overrides,
+  };
+
+  return {
+    ctx,
+    states,
+    blocks,
+    triggerResume: (payload?: unknown) => {
+      resolveResume?.(payload);
+    },
+  };
+}
+
+describe("SednaRunner", () => {
+  it("parses JSON output across doctor, status, context, collect, skill, and authStatus", async () => {
+    const calls: Array<{ cmd: string; args: string[] }> = [];
+    const exec: ExecFn = async (cmd, args) => {
+      calls.push({ cmd, args });
+      if (args[0] === "doctor") {
+        return { exitCode: 0, stdout: JSON.stringify({ healthy: true }), stderr: "" };
+      }
+      if (args[0] === "status") {
+        return { exitCode: 0, stdout: JSON.stringify({ running: true }), stderr: "" };
+      }
+      if (args[0] === "context") {
+        return { exitCode: 0, stdout: JSON.stringify({ spaces: ["main"] }), stderr: "" };
+      }
+      if (args[0] === "collect") {
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({ items: [{ url: "https://a.test" }] }),
+          stderr: "",
+        };
+      }
+      if (args[0] === "skill" && args[1] === "list") {
+        return { exitCode: 0, stdout: JSON.stringify(["inbox-triage"]), stderr: "" };
+      }
+      if (args[0] === "skill" && args[1] === "run") {
+        return { exitCode: 0, stdout: JSON.stringify({ ok: true }), stderr: "" };
+      }
+      if (args[0] === "auth" && args[1] === "status") {
+        return { exitCode: 0, stdout: JSON.stringify({ unlocked: true }), stderr: "" };
+      }
+      return { exitCode: 1, stdout: "", stderr: "unexpected" };
+    };
+
+    const runner = new SednaRunner({ binPath: "sedna", exec });
+    expect((await runner.doctor()).data).toEqual({ healthy: true });
+    expect((await runner.status()).data).toEqual({ running: true });
+    expect((await runner.context({ domain: "example.com", limit: 5 })).data).toEqual({
+      spaces: ["main"],
+    });
+    expect((await runner.collect(["https://a.test"], { mode: "page" })).data).toEqual({
+      items: [{ url: "https://a.test" }],
+    });
+    expect((await runner.skillList()).data).toEqual(["inbox-triage"]);
+    expect((await runner.skillRun("inbox-triage", { limit: 3 }, { sessionId: "s1" })).data).toEqual(
+      {
+        ok: true,
+      },
+    );
+    expect((await runner.authStatus()).data).toEqual({ unlocked: true });
+
+    expect(calls.some((c) => c.args.includes("--domain") && c.args.includes("example.com"))).toBe(
+      true,
+    );
+    expect(calls.some((c) => c.args.includes("--args") && c.args.includes('{"limit":3}'))).toBe(
+      true,
+    );
+  });
+
+  it("detects __pa_handoff__ and handOff markers in run() output", async () => {
+    const exec: ExecFn = async () => ({
+      exitCode: 0,
+      stdout: JSON.stringify({
+        value: {
+          __pa_handoff__: true,
+          reason: "2FA required",
+          spaceId: "sp-9",
+          tabId: "tab-4",
+          resumeHint: "Approve 2FA prompt in Sedna",
+        },
+        logs: ["navigated"],
+        duration_ms: 42,
+      }),
+      stderr: "",
+    });
+
+    const runner = new SednaRunner({ binPath: "sedna", exec });
+    const res = await runner.run("pa-123", "orbit.handOff()");
+    expect(res.ok).toBe(true);
+    expect(res.durationMs).toBe(42);
+    expect(res.logs).toEqual(["navigated"]);
+    expect(res.handOff).toMatchObject({
+      handOff: true,
+      reason: "2FA required",
+      spaceId: "sp-9",
+      tabId: "tab-4",
+      resumeHint: "Approve 2FA prompt in Sedna",
+    });
+  });
+});
+
+describe("SednaWorker", () => {
+  it("handles handOff -> block -> resume -> orbit.waitForControl -> completed receipt", async () => {
+    const recordedArgs: string[][] = [];
+    let callCount = 0;
+
+    const exec: ExecFn = async (_cmd, args) => {
+      recordedArgs.push(args);
+      callCount++;
+      if (callCount === 1) {
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({
+            value: {
+              handOff: true,
+              reason: "Captcha needs human",
+              spaceId: "space-alpha",
+              tabId: "tab-12",
+              resumeHint: "Solve captcha and resume",
+            },
+            logs: [],
+            duration_ms: 15,
+          }),
+          stderr: "",
+        };
+      }
+      return {
+        exitCode: 0,
+        stdout: JSON.stringify({
+          value: { resumed: true, verified: true, items: 3 },
+          logs: ["orbit.waitForControl ok"],
+          duration_ms: 25,
+        }),
+        stderr: "",
+      };
+    };
+
+    const runner = new SednaRunner({ binPath: "sedna", exec });
+    const worker = new SednaWorker({ runner });
+    const { ctx, states, blocks, triggerResume } = makeCtx({ taskId: "t-sedna-1" });
+
+    const spec: WorkerTaskSpec = {
+      taskId: "t-sedna-1",
+      workerKind: "sedna",
+      goal: "Collect dashboard metrics",
+      instructions: "await pages.goto('https://example.com')",
+    };
+
+    const execPromise = worker.execute(spec, ctx);
+
+    // Wait a microtask tick for block to be emitted
+    await new Promise((r) => setTimeout(r, 15));
+    expect(blocks).toHaveLength(1);
+    expect(blocks[0]).toMatchObject({
+      blockKind: "sedna_handoff",
+      reason: "Captcha needs human",
+      spaceId: "space-alpha",
+      tabId: "tab-12",
+      resumeHint: "Solve captcha and resume",
+    });
+
+    triggerResume({ approved: true });
+    const receipt = await execPromise;
+
+    expect(receipt.status).toBe("completed");
+    expect(receipt.workerKind).toBe("sedna");
+    expect(receipt.verification.passed).toBe(true);
+    expect(states.map((s) => s.phase)).toEqual(["starting", "running", "resumed", "verifying"]);
+    expect(recordedArgs[0]).toContain("pa-t-sedna-1");
+    expect(recordedArgs[1]!.join(" ")).toContain("orbit.waitForControl");
+  });
+
+  it("rejects malformed WorkerDoneReceipt via Zod", () => {
+    expect(() =>
+      WorkerDoneReceiptSchema.parse({
+        taskId: "",
+        workerKind: "sedna",
+        status: "unknown_status",
+      }),
+    ).toThrow();
+  });
+});
+
+describe("sednaExtension", () => {
+  it("registers all 5 sedna tools and executes them", async () => {
+    const exec: ExecFn = async (_cmd, args) => ({
+      exitCode: 0,
+      stdout: JSON.stringify({ value: { args }, logs: [], duration_ms: 5 }),
+      stderr: "",
+    });
+    const runner = new SednaRunner({ binPath: "sedna", exec });
+    const registered = new Map<string, ToolDefinition>();
+
+    const fakePi = {
+      registerTool(tool: ToolDefinition) {
+        registered.set(tool.name, tool);
+      },
+    } as unknown as ExtensionAPI;
+
+    sednaExtension(runner)(fakePi);
+
+    expect([...registered.keys()].sort()).toEqual([
+      "sedna_collect",
+      "sedna_context",
+      "sedna_run",
+      "sedna_skill_list",
+      "sedna_skill_run",
+    ]);
+
+    const runTool = registered.get("sedna_run")!;
+    const result = await runTool.execute(
+      "call-1",
+      { sessionId: "pa-ext", script: "1+1" },
+      undefined,
+      undefined,
+      {} as never,
+    );
+    expect(result.content[0]?.type).toBe("text");
+    expect((result.details as { ok: boolean }).ok).toBe(true);
+  });
+});
+
+describe("PiWorker", () => {
+  it("injects pa-ledger guidance, collects git fileTrails, and returns WorkerDoneReceipt", async () => {
+    let capturedInput: PiSessionRunInput | undefined;
+
+    const exec: ExecFn = async (_cmd, args) => {
+      if (args[0] === "rev-parse") {
+        return { exitCode: 0, stdout: "true\n", stderr: "" };
+      }
+      if (args[0] === "status") {
+        return {
+          exitCode: 0,
+          stdout: " M src/app.ts\n?? src/new.ts\n D src/old.ts\n",
+          stderr: "",
+        };
+      }
+      if (args[0] === "diff" && args[1] === "--stat") {
+        return {
+          exitCode: 0,
+          stdout:
+            " src/app.ts | 12 ++++++------\n 1 file changed, 6 insertions(+), 6 deletions(-)\n",
+          stderr: "",
+        };
+      }
+      if (args[0] === "diff" && args[1] === "--cached") {
+        return { exitCode: 0, stdout: "", stderr: "" };
+      }
+      return { exitCode: 0, stdout: "", stderr: "" };
+    };
+
+    const worker = new PiWorker({
+      exec,
+      sessionRunner: async (input) => {
+        capturedInput = input;
+        return {
+          ok: true,
+          summary: "Implemented feature and verified tests",
+          outputText: "All tests passed",
+          verificationEvidence: "vitest: 4 passed",
+          ledgerSessionId: "sess-pi-1",
+        };
+      },
+    });
+
+    const { ctx, states } = makeCtx({
+      taskId: "pi-1",
+      worktreePath: "/tmp/worktree-pi-1",
+    });
+
+    const receipt = await worker.execute(
+      {
+        taskId: "pi-1",
+        workerKind: "pi",
+        goal: "Update app",
+        instructions: "Edit src/app.ts",
+      },
+      ctx,
+    );
+
+    expect(capturedInput?.cwd).toBe("/tmp/worktree-pi-1");
+    expect(capturedInput?.systemPromptGuidance).toBe(PA_LEDGER_GUIDANCE);
+    expect(capturedInput?.systemPromptGuidance).toContain("pa-ledger search");
+    expect(states.map((s) => s.phase)).toEqual(["starting", "running", "verifying"]);
+
+    expect(receipt.status).toBe("completed");
+    expect(receipt.workerKind).toBe("pi");
+    expect(receipt.ledgerSessionId).toBe("sess-pi-1");
+    expect(receipt.fileTrails).toEqual([
+      {
+        path: "src/app.ts",
+        changeType: "modify",
+        diffSummary: "12 ++++++------",
+      },
+      {
+        path: "src/new.ts",
+        changeType: "create",
+        diffSummary: "untracked file",
+      },
+      {
+        path: "src/old.ts",
+        changeType: "delete",
+        diffSummary: "git status D",
+      },
+    ]);
+    expect(receipt.artifacts.some((a) => a.kind === "file" && a.location === "src/app.ts")).toBe(
+      true,
+    );
+  });
+});

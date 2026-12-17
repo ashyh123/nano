@@ -1,0 +1,429 @@
+import { randomUUID } from "node:crypto";
+import path from "node:path";
+import readline from "node:readline";
+import { pathToFileURL } from "node:url";
+import { MemoryStore } from "@pa/memory";
+import {
+  type LayeredCard,
+  LayeredCardSchema,
+  type MemoryProvenance,
+  MemoryProvenanceSchema,
+  type WorkerKind,
+} from "@pa/protocol";
+import { hasConfiguredLlmKey, ThinRouter } from "@pa/router";
+import { defaultSocketPath, SocketBusClient, TaskSupervisor } from "@pa/supervisor";
+import { PiWorker, SednaRunner, SednaWorker } from "@pa/workers";
+import type { ChannelAdapter, ChannelInboundMessage, ChannelMessageHandler } from "./adapter.js";
+import { formatLayeredCard } from "./formatter.js";
+
+export interface CliChannelOptions {
+  dataDir?: string;
+  dbPath?: string;
+  l0Dir?: string;
+  socketPath?: string;
+  color?: boolean;
+  output?: (text: string) => void;
+}
+
+export class CliChannel implements ChannelAdapter {
+  readonly channelName = "cli";
+  private readonly handlers: ChannelMessageHandler[] = [];
+  private readonly color: boolean;
+  private readonly output: (text: string) => void;
+
+  constructor(options?: { color?: boolean; output?: (text: string) => void }) {
+    this.color = options?.color ?? process.stdout.isTTY ?? false;
+    this.output = options?.output ?? ((text) => console.log(text));
+  }
+
+  async start(): Promise<void> {
+    // Lifecycle managed by runCli / readline loop.
+  }
+
+  async stop(): Promise<void> {
+    // Lifecycle managed by runCli / readline loop.
+  }
+
+  async sendCard(card: LayeredCard): Promise<void> {
+    this.output(formatLayeredCard(card, { color: this.color }));
+  }
+
+  onMessage(handler: ChannelMessageHandler): void {
+    this.handlers.push(handler);
+  }
+
+  async emitInbound(text: string): Promise<void> {
+    const msg: ChannelInboundMessage = {
+      id: randomUUID(),
+      channel: this.channelName,
+      senderId: "local-user",
+      text,
+      receivedAt: new Date().toISOString(),
+    };
+    for (const handler of this.handlers) {
+      await handler(msg);
+    }
+  }
+}
+
+function makeSystemCard(title: string, body: string): LayeredCard {
+  return LayeredCardSchema.parse({
+    id: randomUUID(),
+    kind: "system",
+    title,
+    body,
+    provenance: [],
+    createdAt: new Date().toISOString(),
+  });
+}
+
+export interface CliRuntime {
+  memory: MemoryStore;
+  supervisor: TaskSupervisor;
+  router: ThinRouter;
+  socketClient: SocketBusClient;
+  channel: CliChannel;
+  handleLine: (line: string) => Promise<boolean>;
+  close: () => Promise<void>;
+}
+
+export async function createCliRuntime(options: CliChannelOptions = {}): Promise<CliRuntime> {
+  const dataDir = options.dataDir ?? path.resolve(process.cwd(), "data");
+  const dbPath = options.dbPath ?? path.join(dataDir, "memory.db");
+  const l0Dir = options.l0Dir ?? path.join(dataDir, "l0");
+  const socketPath = options.socketPath ?? defaultSocketPath("pa-cli");
+
+  const memory = new MemoryStore({ dbPath, l0Dir });
+  const supervisor = new TaskSupervisor({
+    socketPath,
+    ledger: memory.l3,
+  });
+  supervisor.registerRunner("pi", new PiWorker());
+  supervisor.registerRunner("sedna", new SednaWorker());
+  await supervisor.start();
+
+  const channel = new CliChannel({
+    color: options.color,
+    output: options.output,
+  });
+
+  const router = new ThinRouter({
+    memory,
+    supervisor,
+    onCard: (card) => {
+      void channel.sendCard(card);
+    },
+  });
+
+  const socketClient = new SocketBusClient(supervisor.socketPath);
+  socketClient.onEvent((event) => {
+    router.socketEventToCards(event);
+  });
+  await socketClient.connect();
+
+  const sednaRunner = new SednaRunner();
+
+  async function handleLine(rawLine: string): Promise<boolean> {
+    const line = rawLine.trim();
+    if (!line) return true;
+
+    if (line === "/quit" || line === "/exit") {
+      await channel.sendCard(makeSystemCard("Goodbye", "Shutting down CLI session."));
+      return false;
+    }
+
+    if (line === "/slots") {
+      const slots = memory.l1.slots.listSlots();
+      const body =
+        slots.length === 0
+          ? "No L1 state slots set."
+          : slots
+              .map((s) => `${s.key} = ${s.value} (v${s.version}, source=${s.source ?? "none"})`)
+              .join("\n");
+      const provenance: MemoryProvenance[] = slots.map((s) =>
+        MemoryProvenanceSchema.parse({
+          layer: "L1_SLOT",
+          refId: s.key,
+          label: `${s.key}=${s.value}`,
+          timestamp: s.updatedAt,
+        }),
+      );
+      await channel.sendCard(
+        LayeredCardSchema.parse({
+          id: randomUUID(),
+          kind: "memory",
+          title: "L1 State Slots",
+          body,
+          provenance,
+          createdAt: new Date().toISOString(),
+        }),
+      );
+      return true;
+    }
+
+    if (line === "/recap") {
+      const recap = memory.l2.getLatestRecap();
+      const body = recap
+        ? [
+            `Goal: ${recap.goal}`,
+            `State: ${recap.state}`,
+            `Decisions: ${recap.decisions.join("; ") || "none"}`,
+            `Artifacts: ${recap.artifacts.join("; ") || "none"}`,
+            `Risks: ${recap.risks.join("; ") || "none"}`,
+            `Next: ${recap.next.join("; ") || "none"}`,
+            `LedgerSession: ${recap.ledgerSessionId}`,
+          ].join("\n")
+        : "No L2 rolling recap recorded yet.";
+      await channel.sendCard(makeSystemCard("L2 Rolling Recap", body));
+      return true;
+    }
+
+    if (line === "/tasks") {
+      const tasks = supervisor.listTasks();
+      const body =
+        tasks.length === 0
+          ? "No tasks dispatched yet."
+          : tasks
+              .map(
+                (t) =>
+                  `${t.taskId} [${t.workerKind}] status=${t.status} goal="${t.goal}"${t.blockReason ? ` (${t.blockReason})` : ""}`,
+              )
+              .join("\n");
+      await channel.sendCard(
+        LayeredCardSchema.parse({
+          id: randomUUID(),
+          kind: "task",
+          title: "Supervisor Tasks",
+          body,
+          provenance: [],
+          createdAt: new Date().toISOString(),
+        }),
+      );
+      return true;
+    }
+
+    if (line.startsWith("/resume ")) {
+      const taskId = line.slice("/resume ".length).trim();
+      if (!taskId) {
+        await channel.sendCard(makeSystemCard("Usage", "/resume <taskId>"));
+        return true;
+      }
+      try {
+        supervisor.resumeTask(taskId);
+        await channel.sendCard(
+          LayeredCardSchema.parse({
+            id: randomUUID(),
+            kind: "task",
+            title: "Task Resumed",
+            body: `Resumed blocked task ${taskId}.`,
+            taskId,
+            status: "running",
+            provenance: [],
+            createdAt: new Date().toISOString(),
+          }),
+        );
+      } catch (err) {
+        await channel.sendCard(
+          makeSystemCard("Resume Failed", err instanceof Error ? err.message : String(err)),
+        );
+      }
+      return true;
+    }
+
+    if (line === "/sedna" || line.startsWith("/sedna ")) {
+      const arg = line.slice("/sedna".length).trim();
+      if (!arg) {
+        try {
+          const ctx = await sednaRunner.context();
+          await channel.sendCard(
+            makeSystemCard(
+              "Sedna Context",
+              ctx.stdout.trim() || ctx.stderr.trim() || "Sedna context retrieved.",
+            ),
+          );
+        } catch (err) {
+          await channel.sendCard(
+            makeSystemCard("Sedna Unavailable", err instanceof Error ? err.message : String(err)),
+          );
+        }
+        return true;
+      }
+
+      const taskId = `sedna-${randomUUID().slice(0, 8)}`;
+      const record = await supervisor.dispatch({
+        taskId,
+        workerKind: "sedna",
+        goal: arg,
+        instructions: arg,
+      });
+      await channel.sendCard(
+        LayeredCardSchema.parse({
+          id: randomUUID(),
+          kind: "task",
+          title: "Sedna Task Dispatched",
+          body: `Dispatched ${record.taskId}: ${arg}`,
+          taskId: record.taskId,
+          status: record.status,
+          provenance: [],
+          createdAt: new Date().toISOString(),
+        }),
+      );
+      return true;
+    }
+
+    if (line.startsWith("/ledger")) {
+      const query = line.slice("/ledger".length).trim() || "*";
+      const sessions = memory.l3.searchSessions(query, 10);
+      const body =
+        sessions.length === 0
+          ? `No L3 sessions matched "${query}".`
+          : sessions
+              .map((s) => `${s.id} (${s.createdAt}): ${s.summary ?? "(no summary)"}`)
+              .join("\n");
+      const provenance: MemoryProvenance[] = sessions.map((s) =>
+        MemoryProvenanceSchema.parse({
+          layer: "L3_LEDGER",
+          refId: s.id,
+          label: s.summary ?? s.id,
+          timestamp: s.createdAt,
+        }),
+      );
+      await channel.sendCard(
+        LayeredCardSchema.parse({
+          id: randomUUID(),
+          kind: "memory",
+          title: "L3 Ledger Search",
+          body,
+          provenance,
+          createdAt: new Date().toISOString(),
+        }),
+      );
+      return true;
+    }
+
+    if (line.startsWith("/dispatch ")) {
+      const rest = line.slice("/dispatch ".length).trim();
+      const spaceIdx = rest.indexOf(" ");
+      if (spaceIdx === -1) {
+        await channel.sendCard(makeSystemCard("Usage", "/dispatch <pi|sedna> <goal>"));
+        return true;
+      }
+      const kind = rest.slice(0, spaceIdx).trim() as WorkerKind;
+      const goal = rest.slice(spaceIdx + 1).trim();
+      if (kind !== "pi" && kind !== "sedna") {
+        await channel.sendCard(
+          makeSystemCard(
+            "Invalid Worker",
+            `Unsupported workerKind "${kind}". Use "pi" or "sedna".`,
+          ),
+        );
+        return true;
+      }
+      const taskId = `${kind}-${randomUUID().slice(0, 8)}`;
+      const record = await supervisor.dispatch({
+        taskId,
+        workerKind: kind,
+        goal,
+        instructions: goal,
+        cwd: process.cwd(),
+      });
+      await channel.sendCard(
+        LayeredCardSchema.parse({
+          id: randomUUID(),
+          kind: "task",
+          title: "Worker Dispatched",
+          body: `Dispatched ${record.taskId} [${kind}]: ${goal}`,
+          taskId: record.taskId,
+          status: record.status,
+          provenance: [],
+          createdAt: new Date().toISOString(),
+        }),
+      );
+      return true;
+    }
+
+    if (!hasConfiguredLlmKey()) {
+      await channel.sendCard(
+        makeSystemCard(
+          "No LLM API Key Configured",
+          "Set ANTHROPIC_API_KEY, OPENAI_API_KEY, GEMINI_API_KEY, or OPENROUTER_API_KEY for natural-language Router triage.\nYou can still use /slots, /recap, /tasks, /resume <taskId>, /sedna, /ledger <query>, /dispatch <pi|sedna> <goal>, and /quit.",
+        ),
+      );
+      return true;
+    }
+
+    try {
+      await router.handleMessage(line);
+    } catch (err) {
+      await channel.sendCard(
+        makeSystemCard("Router Error", err instanceof Error ? err.message : String(err)),
+      );
+    }
+    return true;
+  }
+
+  async function close(): Promise<void> {
+    await socketClient.close();
+    await supervisor.stop();
+    memory.close();
+  }
+
+  return {
+    memory,
+    supervisor,
+    router,
+    socketClient,
+    channel,
+    handleLine,
+    close,
+  };
+}
+
+export async function runCli(options: CliChannelOptions = {}): Promise<void> {
+  const runtime = await createCliRuntime(options);
+
+  if (!hasConfiguredLlmKey()) {
+    await runtime.channel.sendCard(
+      makeSystemCard(
+        "Personal Agent CLI (Offline Triage Mode)",
+        "No LLM API key detected (ANTHROPIC_API_KEY / OPENAI_API_KEY / GEMINI_API_KEY / OPENROUTER_API_KEY).\nCommands available: /slots, /recap, /tasks, /resume <taskId>, /sedna, /ledger <query>, /dispatch <pi|sedna> <goal>, /quit.",
+      ),
+    );
+  } else {
+    await runtime.channel.sendCard(
+      makeSystemCard(
+        "Personal Agent CLI Ready",
+        "Commands: /slots, /recap, /tasks, /resume <taskId>, /sedna, /ledger <query>, /dispatch <pi|sedna> <goal>, /quit.",
+      ),
+    );
+  }
+
+  const rl = readline.createInterface({
+    input: process.stdin,
+    output: process.stdout,
+    prompt: "pa> ",
+  });
+
+  rl.prompt();
+
+  for await (const line of rl) {
+    const shouldContinue = await runtime.handleLine(line);
+    if (!shouldContinue) {
+      break;
+    }
+    rl.prompt();
+  }
+
+  rl.close();
+  await runtime.close();
+}
+
+const isMain =
+  typeof process.argv[1] === "string" && import.meta.url === pathToFileURL(process.argv[1]).href;
+
+if (isMain) {
+  runCli().catch((err) => {
+    console.error(err);
+    process.exitCode = 1;
+  });
+}

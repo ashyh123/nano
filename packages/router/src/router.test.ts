@@ -1,0 +1,221 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { MemoryStore } from "@pa/memory";
+import type { LayeredCard, SocketEvent, WorkerDoneReceipt } from "@pa/protocol";
+import { SocketBusClient, TaskSupervisor } from "@pa/supervisor";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { type RouterModelBackend, ThinRouter } from "./router.js";
+
+function createTempDir(prefix: string): string {
+  return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+}
+
+describe("ThinRouter", () => {
+  let tmpDir: string;
+  let memory: MemoryStore;
+  let supervisor: TaskSupervisor;
+  let socketPath: string;
+
+  beforeEach(async () => {
+    tmpDir = createTempDir("pa-router-test-");
+    const l0Dir = path.join(tmpDir, "l0");
+    fs.mkdirSync(l0Dir, { recursive: true });
+    fs.writeFileSync(path.join(l0Dir, "identity.md"), "# Identity\nPersonal Agent Router", "utf8");
+    fs.writeFileSync(path.join(l0Dir, "profile.md"), "# Profile\nOwner: Test User", "utf8");
+    fs.writeFileSync(path.join(l0Dir, "rules.md"), "# Rules\nKeep L0 immutable.", "utf8");
+
+    memory = new MemoryStore({
+      dbPath: path.join(tmpDir, "memory.db"),
+      l0Dir,
+    });
+
+    socketPath = path.join("/tmp", `pa-rtr-${process.pid}-${Date.now().toString(36)}.sock`);
+    supervisor = new TaskSupervisor({ socketPath });
+    await supervisor.start();
+  });
+
+  afterEach(async () => {
+    await supervisor.stop();
+    memory.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+    if (fs.existsSync(socketPath)) {
+      fs.rmSync(socketPath, { force: true });
+    }
+  });
+
+  it("keeps L0 static core <= 8KB, frozen, and immutable at the start of system prompt across turns", async () => {
+    const backend: RouterModelBackend = {
+      async runTurn(ctx) {
+        expect(ctx.systemPrompt.startsWith(ctx.systemPromptPrefix)).toBe(true);
+        const setSlotTool = ctx.tools.find((t) => t.name === "memory_set_slot");
+        await setSlotTool!.execute(
+          "call-1",
+          { key: "active_topic", value: ctx.userMessage },
+          undefined,
+          undefined,
+          {} as never,
+        );
+        return { text: `Ack: ${ctx.userMessage}` };
+      },
+    };
+
+    const router = new ThinRouter({ memory, supervisor, backend });
+    const l0Meta = router.getL0Metadata();
+    expect(l0Meta.frozen).toBe(true);
+    expect(l0Meta.bytes).toBeLessThanOrEqual(8192);
+
+    const turn1 = await router.handleMessage("Turn one");
+    router.compactSession({
+      sessionId: "sess-l0-check",
+      channel: "cli",
+      transcriptJsonl: '{"role":"user","text":"Turn one"}\n',
+      recap: {
+        goal: "Test L0 stability",
+        decisions: ["Pin L0"],
+        state: "Turn 1 complete",
+        artifacts: [],
+        risks: [],
+        next: ["Turn 2"],
+      },
+    });
+    const turn2 = await router.handleMessage("Turn two");
+
+    expect(turn1.systemPromptPrefix).toBe(l0Meta.text);
+    expect(turn2.systemPromptPrefix).toBe(l0Meta.text);
+    expect(turn1.l0Sha256).toBe(turn2.l0Sha256);
+    expect(turn2.systemPrompt.startsWith(turn2.systemPromptPrefix)).toBe(true);
+    expect(turn2.systemPrompt).toContain("L2 Rolling Recap");
+  });
+
+  it("supports Fast Triage direct reply and emits Memory Provenance card", async () => {
+    memory.l1.slots.setSlot("timezone", "Asia/Tokyo", "test");
+    memory.l1.narratives.append("User prefers concise morning summaries", ["prefs"], 1.5);
+
+    const emittedCards: LayeredCard[] = [];
+    const backend: RouterModelBackend = {
+      async runTurn(ctx) {
+        const recallTool = ctx.tools.find((t) => t.name === "memory_recall");
+        expect(recallTool).toBeDefined();
+        await recallTool!.execute(
+          "recall-1",
+          { query: "timezone morning" },
+          undefined,
+          undefined,
+          {} as never,
+        );
+        return { text: "Your timezone is Asia/Tokyo and I will keep summaries concise." };
+      },
+    };
+
+    const router = new ThinRouter({
+      memory,
+      supervisor,
+      backend,
+      onCard: (card) => emittedCards.push(card),
+    });
+
+    const result = await router.handleMessage("What is my timezone?");
+    expect(result.reply).toContain("Asia/Tokyo");
+    expect(result.cards.map((c) => c.kind)).toEqual(["dialogue", "memory"]);
+    expect(emittedCards).toHaveLength(2);
+    expect(result.cards[1]?.title).toBe("Memory Provenance");
+    expect(result.cards[1]?.provenance.length).toBeGreaterThanOrEqual(1);
+  });
+
+  it("dispatches worker via TaskSupervisor, streams socket events, and emits verified worker-done cards", async () => {
+    const receipt: WorkerDoneReceipt = {
+      taskId: "task-verify-1",
+      workerKind: "pi",
+      status: "completed",
+      summary: "Implemented feature X",
+      artifacts: [{ kind: "file", location: "src/x.ts", description: "New module" }],
+      verification: { passed: true, evidence: "vitest passed (3/3)" },
+      fileTrails: [{ path: "src/x.ts", changeType: "create", diffSummary: "+42 lines" }],
+      ledgerSessionId: "sess-worker-1",
+      nextActions: ["Review src/x.ts"],
+    };
+
+    supervisor.registerRunner("pi", {
+      async execute(_spec, ctx) {
+        ctx.emitState("running", "Running unit tests");
+        return receipt;
+      },
+    });
+
+    const socketEvents: SocketEvent[] = [];
+    const client = new SocketBusClient(socketPath);
+    client.onEvent((evt) => socketEvents.push(evt));
+    await client.connect();
+
+    const backend: RouterModelBackend = {
+      async runTurn(ctx) {
+        const dispatchTool = ctx.tools.find((t) => t.name === "dispatch_worker");
+        await dispatchTool!.execute(
+          "disp-1",
+          {
+            taskId: "task-verify-1",
+            workerKind: "pi",
+            goal: "Implement feature X",
+            instructions: "Write src/x.ts and run tests",
+          },
+          undefined,
+          undefined,
+          {} as never,
+        );
+        return { text: "Dispatched task-verify-1." };
+      },
+    };
+
+    const router = new ThinRouter({ memory, supervisor, backend });
+    const turn = await router.handleMessage("Please implement feature X");
+    expect(turn.dispatchedTaskIds).toContain("task-verify-1");
+
+    const record = await supervisor.waitForTask("task-verify-1");
+    expect(record.status).toBe("completed");
+
+    // Allow NDJSON flush over Unix socket
+    await new Promise((r) => setTimeout(r, 50));
+    await client.close();
+
+    const exitEvent = socketEvents.find((e) => e.type === "exit");
+    expect(exitEvent).toBeDefined();
+
+    const cards = router.socketEventToCards(exitEvent!);
+    expect(cards.map((c) => c.kind)).toEqual(["task", "memory"]);
+    expect(cards[0]?.status).toBe("verified");
+    expect(cards[0]?.body).toContain("vitest passed (3/3)");
+    expect(cards[1]?.provenance[0]?.layer).toBe("L3_LEDGER");
+
+    expect(() => router.verifyReceipt({ taskId: "bad" })).toThrow();
+  });
+
+  it("archives pre-compaction transcript to L3 and stores validated 6-part L2RollingRecap", () => {
+    const router = new ThinRouter({ memory, supervisor });
+    const result = router.compactSession({
+      sessionId: "sess-compact-99",
+      channel: "cli",
+      transcriptJsonl: '{"role":"user","text":"hello"}\n{"role":"assistant","text":"hi"}\n',
+      recap: {
+        goal: "Ship Phase 1 router",
+        decisions: ["Use pi-coding-agent", "Pin L0"],
+        state: "Router tests passing",
+        artifacts: ["packages/router/src/router.ts"],
+        risks: ["Missing live API key in CI"],
+        next: ["Wire CLI channel"],
+      },
+    });
+
+    expect(result.ledgerSessionId).toBe("sess-compact-99");
+    expect(result.recap.goal).toBe("Ship Phase 1 router");
+
+    const latest = memory.l2.getLatestRecap();
+    expect(latest).not.toBeNull();
+    expect(latest?.ledgerSessionId).toBe("sess-compact-99");
+    expect(latest?.decisions).toEqual(["Use pi-coding-agent", "Pin L0"]);
+
+    const archived = memory.l3.drilldown("sess-compact-99");
+    expect(archived).not.toBeNull();
+    expect(archived?.transcriptJsonl).toContain('"role":"assistant"');
+  });
+});

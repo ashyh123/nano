@@ -1,0 +1,186 @@
+import { mkdirSync } from "node:fs";
+import { dirname } from "node:path";
+import Database from "better-sqlite3";
+
+const SCHEMA_SQL = `
+CREATE TABLE IF NOT EXISTS l1_state_slots (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL,
+  source TEXT,
+  updated_at TEXT NOT NULL,
+  version INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS l1_narrative_stream (
+  id TEXT PRIMARY KEY,
+  content TEXT NOT NULL,
+  tags TEXT NOT NULL DEFAULT '[]',
+  importance REAL NOT NULL DEFAULT 1.0,
+  created_at TEXT NOT NULL
+);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS l1_narrative_fts USING fts5(
+  content,
+  tags,
+  content='l1_narrative_stream',
+  content_rowid='rowid',
+  tokenize='unicode61'
+);
+
+CREATE TRIGGER IF NOT EXISTS l1_narrative_ai AFTER INSERT ON l1_narrative_stream BEGIN
+  INSERT INTO l1_narrative_fts(rowid, content, tags) VALUES (new.rowid, new.content, new.tags);
+END;
+
+CREATE TRIGGER IF NOT EXISTS l1_narrative_ad AFTER DELETE ON l1_narrative_stream BEGIN
+  INSERT INTO l1_narrative_fts(l1_narrative_fts, rowid, content, tags) VALUES ('delete', old.rowid, old.content, old.tags);
+END;
+
+CREATE TRIGGER IF NOT EXISTS l1_narrative_au AFTER UPDATE ON l1_narrative_stream BEGIN
+  INSERT INTO l1_narrative_fts(l1_narrative_fts, rowid, content, tags) VALUES ('delete', old.rowid, old.content, old.tags);
+  INSERT INTO l1_narrative_fts(rowid, content, tags) VALUES (new.rowid, new.content, new.tags);
+END;
+
+CREATE TABLE IF NOT EXISTS l2_rolling_recaps (
+  id TEXT PRIMARY KEY,
+  session_id TEXT NOT NULL,
+  recap_json TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS l3_sessions (
+  id TEXT PRIMARY KEY,
+  channel TEXT,
+  transcript_jsonl TEXT NOT NULL,
+  summary TEXT,
+  created_at TEXT NOT NULL
+);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS l3_sessions_fts USING fts5(
+  summary,
+  transcript_jsonl,
+  content='l3_sessions',
+  content_rowid='rowid',
+  tokenize='unicode61'
+);
+
+CREATE TRIGGER IF NOT EXISTS l3_sessions_ai AFTER INSERT ON l3_sessions BEGIN
+  INSERT INTO l3_sessions_fts(rowid, summary, transcript_jsonl)
+  VALUES (new.rowid, COALESCE(new.summary, ''), new.transcript_jsonl);
+END;
+
+CREATE TRIGGER IF NOT EXISTS l3_sessions_ad AFTER DELETE ON l3_sessions BEGIN
+  INSERT INTO l3_sessions_fts(l3_sessions_fts, rowid, summary, transcript_jsonl)
+  VALUES ('delete', old.rowid, COALESCE(old.summary, ''), old.transcript_jsonl);
+END;
+
+CREATE TRIGGER IF NOT EXISTS l3_sessions_au AFTER UPDATE ON l3_sessions BEGIN
+  INSERT INTO l3_sessions_fts(l3_sessions_fts, rowid, summary, transcript_jsonl)
+  VALUES ('delete', old.rowid, COALESCE(old.summary, ''), old.transcript_jsonl);
+  INSERT INTO l3_sessions_fts(rowid, summary, transcript_jsonl)
+  VALUES (new.rowid, COALESCE(new.summary, ''), new.transcript_jsonl);
+END;
+
+CREATE TABLE IF NOT EXISTS l3_file_trails (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  task_id TEXT,
+  session_id TEXT,
+  file_path TEXT NOT NULL,
+  change_type TEXT NOT NULL,
+  diff_summary TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_l3_file_trails_path ON l3_file_trails(file_path);
+CREATE INDEX IF NOT EXISTS idx_l3_file_trails_task ON l3_file_trails(task_id);
+
+CREATE TABLE IF NOT EXISTS l3_failure_ledger (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  task_id TEXT,
+  worker_kind TEXT NOT NULL,
+  command_or_action TEXT NOT NULL,
+  exit_code INTEGER NOT NULL,
+  stderr TEXT NOT NULL,
+  resolution TEXT,
+  created_at TEXT NOT NULL
+);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS l3_failure_fts USING fts5(
+  command_or_action,
+  stderr,
+  resolution,
+  content='l3_failure_ledger',
+  content_rowid='rowid',
+  tokenize='unicode61'
+);
+
+CREATE TRIGGER IF NOT EXISTS l3_failure_ai AFTER INSERT ON l3_failure_ledger BEGIN
+  INSERT INTO l3_failure_fts(rowid, command_or_action, stderr, resolution)
+  VALUES (new.rowid, new.command_or_action, new.stderr, COALESCE(new.resolution, ''));
+END;
+
+CREATE TRIGGER IF NOT EXISTS l3_failure_ad AFTER DELETE ON l3_failure_ledger BEGIN
+  INSERT INTO l3_failure_fts(l3_failure_fts, rowid, command_or_action, stderr, resolution)
+  VALUES ('delete', old.rowid, old.command_or_action, old.stderr, COALESCE(old.resolution, ''));
+END;
+
+CREATE TRIGGER IF NOT EXISTS l3_failure_au AFTER UPDATE ON l3_failure_ledger BEGIN
+  INSERT INTO l3_failure_fts(l3_failure_fts, rowid, command_or_action, stderr, resolution)
+  VALUES ('delete', old.rowid, old.command_or_action, old.stderr, COALESCE(old.resolution, ''));
+  INSERT INTO l3_failure_fts(rowid, command_or_action, stderr, resolution)
+  VALUES (new.rowid, new.command_or_action, new.stderr, COALESCE(new.resolution, ''));
+END;
+`;
+
+/**
+ * Open and initialize the SQLite memory database with WAL mode, foreign keys,
+ * and all L1/L2/L3 tables + FTS5 indexes.
+ */
+export function openMemoryDb(dbPath: string, options?: { readonly?: boolean }): Database.Database {
+  const readonly = options?.readonly ?? false;
+  if (!readonly && dbPath !== ":memory:") {
+    mkdirSync(dirname(dbPath), { recursive: true });
+  }
+
+  const db = new Database(dbPath, { readonly });
+  if (!readonly) {
+    db.pragma("journal_mode = WAL");
+    db.pragma("foreign_keys = ON");
+    db.exec(SCHEMA_SQL);
+  } else {
+    db.pragma("foreign_keys = ON");
+  }
+  return db;
+}
+
+/**
+ * Sanitize an arbitrary user query into a safe SQLite FTS5 MATCH expression.
+ * Wraps each token containing letters or digits in double quotes so colons,
+ * hyphens, punctuation, boolean keywords, and CJK text never cause FTS5 syntax errors.
+ * Returns "" when no searchable tokens remain (callers should fall back to recent scan).
+ */
+export function sanitizeFtsQuery(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed === "*") {
+    return "";
+  }
+
+  // Split on whitespace and strip quotes; keep only tokens with at least one letter or digit.
+  const rawTokens = trimmed.replace(/"/g, " ").split(/\s+/);
+  const safeTokens: string[] = [];
+
+  for (const token of rawTokens) {
+    // Extract contiguous letter/number/underscore segments so pure punctuation is dropped
+    // and embedded punctuation like "foo:bar" or "a-b" becomes safe quoted phrase(s).
+    const cleaned = token.replace(/[^\p{L}\p{N}_]+/gu, " ").trim();
+    if (!cleaned) {
+      continue;
+    }
+    for (const part of cleaned.split(/\s+/)) {
+      if (part) {
+        safeTokens.push(`"${part}"`);
+      }
+    }
+  }
+
+  return safeTokens.join(" ");
+}

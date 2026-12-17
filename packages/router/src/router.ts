@@ -1,0 +1,630 @@
+import { randomUUID } from "node:crypto";
+import { Type } from "@mariozechner/pi-ai";
+import {
+  AuthStorage,
+  createAgentSession,
+  DefaultResourceLoader,
+  defineTool,
+  type ExtensionFactory,
+  getAgentDir,
+  ModelRegistry,
+  SessionManager,
+  type ToolDefinition,
+} from "@mariozechner/pi-coding-agent";
+import type {
+  CompactionRecapInput,
+  L0CoreResult,
+  MemoryStore,
+  RecordCompactionResult,
+} from "@pa/memory";
+import {
+  type LayeredCard,
+  LayeredCardSchema,
+  type MemoryProvenance,
+  MemoryProvenanceSchema,
+  type SocketEvent,
+  type WorkerDoneReceipt,
+  WorkerDoneReceiptSchema,
+  type WorkerKind,
+  type WorkerTaskSpec,
+} from "@pa/protocol";
+import type { TaskRecord, TaskSupervisor } from "@pa/supervisor";
+
+export const ENV_LLM_API_KEYS = [
+  "ANTHROPIC_API_KEY",
+  "OPENAI_API_KEY",
+  "GEMINI_API_KEY",
+  "OPENROUTER_API_KEY",
+] as const;
+
+export function hasConfiguredLlmKey(
+  env: Record<string, string | undefined> = process.env,
+  authStorage?: AuthStorage,
+): boolean {
+  for (const key of ENV_LLM_API_KEYS) {
+    const val = env[key];
+    if (typeof val === "string" && val.trim().length > 0) {
+      return true;
+    }
+  }
+  if (authStorage) {
+    try {
+      const providers = authStorage.list();
+      if (providers.length > 0) {
+        return true;
+      }
+    } catch {
+      // Ignore auth storage inspection errors
+    }
+  }
+  return false;
+}
+
+export interface RouterTurnContext {
+  userMessage: string;
+  systemPrompt: string;
+  systemPromptPrefix: string;
+  tools: ToolDefinition[];
+  memory: MemoryStore;
+  supervisor?: TaskSupervisor;
+}
+
+export interface RouterModelResponse {
+  text: string;
+  provenance?: MemoryProvenance[];
+  dispatchedTaskIds?: string[];
+}
+
+export interface RouterModelBackend {
+  runTurn(ctx: RouterTurnContext): Promise<RouterModelResponse>;
+}
+
+export interface CompactSessionInput {
+  sessionId: string;
+  channel?: string;
+  transcriptJsonl: string;
+  recap: CompactionRecapInput;
+}
+
+export interface RouterTurnResult {
+  reply: string;
+  cards: LayeredCard[];
+  systemPromptPrefix: string;
+  systemPrompt: string;
+  l0Sha256: string;
+  dispatchedTaskIds: string[];
+}
+
+export interface ThinRouterOptions {
+  memory: MemoryStore;
+  supervisor?: TaskSupervisor;
+  backend?: RouterModelBackend;
+  cwd?: string;
+  onCard?: (card: LayeredCard) => void;
+}
+
+/**
+ * Live backend backed by `@mariozechner/pi-coding-agent` `createAgentSession`.
+ */
+export class PiRouterModelBackend implements RouterModelBackend {
+  private readonly cwd: string;
+  private readonly authStorage: AuthStorage;
+
+  constructor(options?: { cwd?: string; authStorage?: AuthStorage }) {
+    this.cwd = options?.cwd ?? process.cwd();
+    this.authStorage = options?.authStorage ?? AuthStorage.create();
+  }
+
+  async runTurn(ctx: RouterTurnContext): Promise<RouterModelResponse> {
+    const modelRegistry = ModelRegistry.create(this.authStorage);
+
+    const routerExtension: ExtensionFactory = (pi) => {
+      pi.on("before_agent_start", (event) => {
+        const dynamicPart = event.systemPrompt.startsWith(ctx.systemPromptPrefix)
+          ? event.systemPrompt.slice(ctx.systemPromptPrefix.length).trimStart()
+          : event.systemPrompt;
+        const pinned =
+          dynamicPart.length > 0
+            ? `${ctx.systemPromptPrefix}\n\n${dynamicPart}`
+            : ctx.systemPromptPrefix;
+        return { systemPrompt: pinned };
+      });
+
+      pi.on("session_before_compact", () => {
+        return { cancel: false };
+      });
+    };
+
+    const resourceLoader = new DefaultResourceLoader({
+      cwd: this.cwd,
+      agentDir: getAgentDir(),
+      extensionFactories: [routerExtension],
+    });
+    await resourceLoader.reload();
+
+    const { session } = await createAgentSession({
+      cwd: this.cwd,
+      authStorage: this.authStorage,
+      modelRegistry,
+      noTools: "builtin",
+      customTools: ctx.tools,
+      resourceLoader,
+      sessionManager: SessionManager.inMemory(),
+    });
+
+    await session.prompt(ctx.userMessage);
+    const text = session.getLastAssistantText() ?? "";
+    return { text };
+  }
+}
+
+function makeToolTextResult<TDetails = unknown>(
+  data: unknown,
+  details?: TDetails,
+): { content: Array<{ type: "text"; text: string }>; details: TDetails } {
+  return {
+    content: [
+      {
+        type: "text",
+        text: typeof data === "string" ? data : JSON.stringify(data, null, 2),
+      },
+    ],
+    details: (details ?? data) as TDetails,
+  };
+}
+
+export class ThinRouter {
+  readonly memory: MemoryStore;
+  readonly supervisor?: TaskSupervisor;
+  private readonly backend: RouterModelBackend;
+  private readonly l0Snapshot: L0CoreResult;
+  private readonly onCard?: (card: LayeredCard) => void;
+  private readonly turnProvenance: MemoryProvenance[] = [];
+  private readonly turnDispatchedTaskIds: string[] = [];
+
+  constructor(options: ThinRouterOptions) {
+    this.memory = options.memory;
+    this.supervisor = options.supervisor;
+    this.l0Snapshot = options.memory.l0;
+    this.onCard = options.onCard;
+    this.backend = options.backend ?? new PiRouterModelBackend({ cwd: options.cwd });
+  }
+
+  /**
+   * Returns the immutable L0 static core prefix (`<= 8KB` frozen snapshot).
+   * Never mutates across turns.
+   */
+  buildSystemPromptPrefix(): string {
+    return this.l0Snapshot.text;
+  }
+
+  getL0Metadata(): L0CoreResult {
+    return this.l0Snapshot;
+  }
+
+  /**
+   * Builds the full system prompt with L0 pinned at the exact start,
+   * followed by optional L2 rolling recap and L1 recall context.
+   */
+  buildSystemPrompt(extraContext?: string): string {
+    const prefix = this.buildSystemPromptPrefix();
+    const sections: string[] = [prefix];
+
+    const latestRecap = this.memory.l2.getLatestRecap();
+    if (latestRecap) {
+      sections.push(
+        [
+          "## L2 Rolling Recap",
+          `Goal: ${latestRecap.goal}`,
+          `State: ${latestRecap.state}`,
+          `Decisions: ${latestRecap.decisions.join("; ") || "none"}`,
+          `Artifacts: ${latestRecap.artifacts.join("; ") || "none"}`,
+          `Risks: ${latestRecap.risks.join("; ") || "none"}`,
+          `Next: ${latestRecap.next.join("; ") || "none"}`,
+          `LedgerSessionId: ${latestRecap.ledgerSessionId}`,
+        ].join("\n"),
+      );
+    }
+
+    if (extraContext && extraContext.trim().length > 0) {
+      sections.push(extraContext.trim());
+    }
+
+    return sections.join("\n\n");
+  }
+
+  /**
+   * Creates the lean Router toolset registered with Pi `createAgentSession`.
+   */
+  createRouterTools(): ToolDefinition[] {
+    const memoryRecallTool = defineTool({
+      name: "memory_recall",
+      label: "Memory Recall",
+      description: "Recall L1 state slots and decayed narrative entries matching a query.",
+      parameters: Type.Object({
+        query: Type.String({ description: "Search query or '*' for recent" }),
+        limit: Type.Optional(Type.Number({ description: "Max narrative items" })),
+        slotPrefix: Type.Optional(Type.String({ description: "Optional slot key prefix" })),
+      }),
+      execute: async (_toolCallId, params) => {
+        const result = this.memory.l1.recall(params.query, {
+          limit: params.limit,
+          slotPrefix: params.slotPrefix,
+        });
+        this.turnProvenance.push(...result.provenance);
+        return makeToolTextResult(result);
+      },
+    });
+
+    const memorySetSlotTool = defineTool({
+      name: "memory_set_slot",
+      label: "Memory Set Slot",
+      description: "Set or overwrite a single-value L1 state slot.",
+      parameters: Type.Object({
+        key: Type.String({ description: "State slot key" }),
+        value: Type.String({ description: "State slot value" }),
+        source: Type.Optional(Type.String({ description: "Optional source label" })),
+      }),
+      execute: async (_toolCallId, params) => {
+        const slot = this.memory.l1.slots.setSlot(
+          params.key,
+          params.value,
+          params.source ?? "router",
+        );
+        this.turnProvenance.push(
+          MemoryProvenanceSchema.parse({
+            layer: "L1_SLOT",
+            refId: slot.key,
+            label: `${slot.key}=${slot.value}`,
+            timestamp: slot.updatedAt,
+          }),
+        );
+        return makeToolTextResult(slot);
+      },
+    });
+
+    const memoryLogNarrativeTool = defineTool({
+      name: "memory_log_narrative",
+      label: "Memory Log Narrative",
+      description: "Append an event or note to the L1 narrative stream.",
+      parameters: Type.Object({
+        content: Type.String({ description: "Narrative content" }),
+        tags: Type.Optional(Type.Array(Type.String())),
+        importance: Type.Optional(Type.Number()),
+      }),
+      execute: async (_toolCallId, params) => {
+        const entry = this.memory.l1.narratives.append(
+          params.content,
+          params.tags,
+          params.importance,
+        );
+        this.turnProvenance.push(
+          MemoryProvenanceSchema.parse({
+            layer: "L1_NARRATIVE",
+            refId: entry.id,
+            label: entry.content.slice(0, 80),
+            timestamp: entry.createdAt,
+          }),
+        );
+        return makeToolTextResult(entry);
+      },
+    });
+
+    const ledgerSearchTool = defineTool({
+      name: "ledger_search",
+      label: "Ledger Search",
+      description: "Search archived L3 sessions via FTS5.",
+      parameters: Type.Object({
+        query: Type.String({ description: "FTS5 search query" }),
+        limit: Type.Optional(Type.Number()),
+      }),
+      execute: async (_toolCallId, params) => {
+        const sessions = this.memory.l3.searchSessions(params.query, params.limit);
+        for (const s of sessions) {
+          this.turnProvenance.push(
+            MemoryProvenanceSchema.parse({
+              layer: "L3_LEDGER",
+              refId: s.id,
+              label: s.summary ?? s.id,
+              timestamp: s.createdAt,
+            }),
+          );
+        }
+        return makeToolTextResult(sessions);
+      },
+    });
+
+    const ledgerDrilldownTool = defineTool({
+      name: "ledger_drilldown",
+      label: "Ledger Drilldown",
+      description: "Fetch the full archived L3 session transcript by sessionId.",
+      parameters: Type.Object({
+        sessionId: Type.String({ description: "Archived session ID" }),
+      }),
+      execute: async (_toolCallId, params) => {
+        const session = this.memory.l3.drilldown(params.sessionId);
+        if (session) {
+          this.turnProvenance.push(
+            MemoryProvenanceSchema.parse({
+              layer: "L3_LEDGER",
+              refId: session.id,
+              label: session.summary ?? session.id,
+              timestamp: session.createdAt,
+            }),
+          );
+        }
+        return makeToolTextResult(session);
+      },
+    });
+
+    const dispatchWorkerTool = defineTool({
+      name: "dispatch_worker",
+      label: "Dispatch Worker",
+      description: "Dispatch an asynchronous background worker task via TaskSupervisor.",
+      parameters: Type.Object({
+        taskId: Type.Optional(Type.String()),
+        workerKind: Type.Union([
+          Type.Literal("pi"),
+          Type.Literal("sedna"),
+          Type.Literal("headless"),
+        ]),
+        goal: Type.String({ description: "High-level task goal" }),
+        instructions: Type.String({ description: "Detailed worker instructions" }),
+        cwd: Type.Optional(Type.String()),
+        repoRoot: Type.Optional(Type.String()),
+        sednaSpace: Type.Optional(Type.String()),
+      }),
+      execute: async (_toolCallId, params) => {
+        if (!this.supervisor) {
+          throw new Error("TaskSupervisor is not configured on ThinRouter");
+        }
+        const taskId = params.taskId ?? `task-${randomUUID().slice(0, 8)}`;
+        const spec: WorkerTaskSpec = {
+          taskId,
+          workerKind: params.workerKind as WorkerKind,
+          goal: params.goal,
+          instructions: params.instructions,
+          cwd: params.cwd,
+          repoRoot: params.repoRoot,
+          sednaSpace: params.sednaSpace,
+        };
+        const record = await this.supervisor.dispatch(spec);
+        this.turnDispatchedTaskIds.push(record.taskId);
+        return makeToolTextResult(record);
+      },
+    });
+
+    const resumeBlockedTaskTool = defineTool({
+      name: "resume_blocked_task",
+      label: "Resume Blocked Task",
+      description: "Resume a blocked worker task by taskId.",
+      parameters: Type.Object({
+        taskId: Type.String({ description: "Blocked task ID" }),
+        payload: Type.Optional(Type.Unknown()),
+      }),
+      execute: async (_toolCallId, params) => {
+        if (!this.supervisor) {
+          throw new Error("TaskSupervisor is not configured on ThinRouter");
+        }
+        this.supervisor.resumeTask(params.taskId, params.payload);
+        const task = this.supervisor.getTask(params.taskId);
+        return makeToolTextResult(task ?? { taskId: params.taskId, resumed: true });
+      },
+    });
+
+    return [
+      memoryRecallTool,
+      memorySetSlotTool,
+      memoryLogNarrativeTool,
+      ledgerSearchTool,
+      ledgerDrilldownTool,
+      dispatchWorkerTool,
+      resumeBlockedTaskTool,
+    ];
+  }
+
+  /**
+   * Handles a user message via Fast Triage or worker dispatch.
+   */
+  async handleMessage(userMessage: string): Promise<RouterTurnResult> {
+    this.turnProvenance.length = 0;
+    this.turnDispatchedTaskIds.length = 0;
+
+    const systemPromptPrefix = this.buildSystemPromptPrefix();
+    const systemPrompt = this.buildSystemPrompt();
+    const tools = this.createRouterTools();
+
+    const response = await this.backend.runTurn({
+      userMessage,
+      systemPrompt,
+      systemPromptPrefix,
+      tools,
+      memory: this.memory,
+      supervisor: this.supervisor,
+    });
+
+    const cards: LayeredCard[] = [];
+    const now = new Date().toISOString();
+
+    const dialogueCard = LayeredCardSchema.parse({
+      id: randomUUID(),
+      kind: "dialogue",
+      title: "Router Reply",
+      body: response.text,
+      provenance: [],
+      createdAt: now,
+    });
+    cards.push(dialogueCard);
+    this.emitCard(dialogueCard);
+
+    const allProvenance = [...this.turnProvenance, ...(response.provenance ?? [])];
+    if (allProvenance.length > 0) {
+      const memoryCard = LayeredCardSchema.parse({
+        id: randomUUID(),
+        kind: "memory",
+        title: "Memory Provenance",
+        body: `Grounded on ${allProvenance.length} memory reference(s).`,
+        provenance: allProvenance,
+        createdAt: now,
+      });
+      cards.push(memoryCard);
+      this.emitCard(memoryCard);
+    }
+
+    const dispatchedTaskIds = Array.from(
+      new Set([...this.turnDispatchedTaskIds, ...(response.dispatchedTaskIds ?? [])]),
+    );
+
+    return {
+      reply: response.text,
+      cards,
+      systemPromptPrefix,
+      systemPrompt,
+      l0Sha256: this.l0Snapshot.sha256,
+      dispatchedTaskIds,
+    };
+  }
+
+  /**
+   * Directly dispatches a worker task through TaskSupervisor.
+   */
+  async dispatchTask(spec: WorkerTaskSpec): Promise<TaskRecord> {
+    if (!this.supervisor) {
+      throw new Error("TaskSupervisor is not configured on ThinRouter");
+    }
+    return this.supervisor.dispatch(spec);
+  }
+
+  /**
+   * Enforces `WorkerDoneReceiptSchema` + verification check and emits
+   * `[Task]` and `[Memory]` LayeredCards.
+   */
+  verifyReceipt(rawReceipt: unknown): LayeredCard[] {
+    const receipt: WorkerDoneReceipt = WorkerDoneReceiptSchema.parse(rawReceipt);
+    const now = new Date().toISOString();
+    const verified = receipt.status === "completed" && receipt.verification.passed;
+
+    const trailSummary =
+      receipt.fileTrails.length > 0
+        ? `\nFiles: ${receipt.fileTrails.map((f) => `${f.changeType}:${f.path}`).join(", ")}`
+        : "";
+
+    const taskCard = LayeredCardSchema.parse({
+      id: randomUUID(),
+      kind: "task",
+      title: `Worker ${receipt.workerKind} ${verified ? "Verified" : "Unverified"}`,
+      body: `${receipt.summary}\nVerification: ${receipt.verification.evidence}${trailSummary}`,
+      taskId: receipt.taskId,
+      status: verified ? "verified" : receipt.status,
+      provenance: [],
+      actions: receipt.nextActions.map((cmd, idx) => ({
+        id: `next-${idx + 1}`,
+        label: cmd,
+        command: cmd,
+      })),
+      createdAt: now,
+    });
+
+    const provenance: MemoryProvenance[] = [
+      MemoryProvenanceSchema.parse({
+        layer: "L3_LEDGER",
+        refId: receipt.ledgerSessionId ?? receipt.taskId,
+        label: `worker-done:${receipt.workerKind}:${receipt.taskId}`,
+        timestamp: now,
+      }),
+    ];
+
+    const memoryCard = LayeredCardSchema.parse({
+      id: randomUUID(),
+      kind: "memory",
+      title: "Worker Receipt Provenance",
+      body: `Receipt for task ${receipt.taskId} (${receipt.status}, passed=${receipt.verification.passed}).`,
+      taskId: receipt.taskId,
+      provenance,
+      createdAt: now,
+    });
+
+    this.emitCard(taskCard);
+    this.emitCard(memoryCard);
+
+    return [taskCard, memoryCard];
+  }
+
+  /**
+   * Converts a TaskSupervisor `SocketEvent` into LayeredCard(s).
+   */
+  socketEventToCards(event: SocketEvent): LayeredCard[] {
+    const now = event.timestamp ?? new Date().toISOString();
+
+    if (event.type === "state") {
+      const card = LayeredCardSchema.parse({
+        id: randomUUID(),
+        kind: "task",
+        title: `Task ${event.phase}`,
+        body: event.summary,
+        taskId: event.taskId,
+        status: event.phase,
+        provenance: [],
+        createdAt: now,
+      });
+      this.emitCard(card);
+      return [card];
+    }
+
+    if (event.type === "block") {
+      const card = LayeredCardSchema.parse({
+        id: randomUUID(),
+        kind: "task",
+        title: `Task Blocked (${event.blockKind})`,
+        body: `${event.reason}\nResume: ${event.resumeHint}`,
+        taskId: event.taskId,
+        status: "blocked",
+        provenance: [],
+        actions: [
+          {
+            id: "resume",
+            label: "Resume Task",
+            command: `/resume ${event.taskId}`,
+          },
+        ],
+        createdAt: now,
+      });
+      this.emitCard(card);
+      return [card];
+    }
+
+    // exit event
+    if (event.receipt) {
+      return this.verifyReceipt(event.receipt);
+    }
+
+    const exitCard = LayeredCardSchema.parse({
+      id: randomUUID(),
+      kind: "task",
+      title: `Task Exited (code=${event.exitCode})`,
+      body: event.stderr?.trim() || `Completed in ${event.durationMs}ms`,
+      taskId: event.taskId,
+      status: event.exitCode === 0 ? "completed" : "failed",
+      provenance: [],
+      createdAt: now,
+    });
+    this.emitCard(exitCard);
+    return [exitCard];
+  }
+
+  /**
+   * Archives pre-compaction transcript to L3 and stores validated 6-part L2RollingRecap.
+   */
+  compactSession(input: CompactSessionInput): RecordCompactionResult {
+    return this.memory.l2.recordCompaction({
+      sessionId: input.sessionId,
+      channel: input.channel,
+      transcriptJsonl: input.transcriptJsonl,
+      recap: input.recap,
+    });
+  }
+
+  private emitCard(card: LayeredCard): void {
+    this.onCard?.(card);
+  }
+}

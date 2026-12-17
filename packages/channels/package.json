@@ -1,0 +1,27 @@
+{
+  "name": "@pa/channels",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -b",
+    "dev": "tsx src/cli.ts",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@pa/memory": "workspace:*",
+    "@pa/protocol": "workspace:*",
+    "@pa/router": "workspace:*",
+    "@pa/supervisor": "workspace:*",
+    "@pa/workers": "workspace:*",
+    "zod": "^3.24.2"
+  }
+}

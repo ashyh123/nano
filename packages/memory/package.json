@@ -1,0 +1,30 @@
+{
+  "name": "@pa/memory",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "bin": {
+    "pa-ledger": "./dist/cli.js"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -b",
+    "ledger": "tsx src/cli.ts",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@pa/protocol": "workspace:*",
+    "better-sqlite3": "^13.2.0",
+    "zod": "^3.24.2"
+  },
+  "devDependencies": {
+    "@types/better-sqlite3": "^7.6.13"
+  }
+}

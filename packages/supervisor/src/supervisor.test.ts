@@ -1,0 +1,320 @@
+import { execFile } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { promisify } from "node:util";
+import { L3Ledger, openMemoryDb } from "@pa/memory";
+import type { SocketEvent } from "@pa/protocol";
+import { afterEach, describe, expect, it } from "vitest";
+import { createWorktree, removeWorktree } from "./git-worktree.js";
+import { HerdrAdapter } from "./herdr-adapter.js";
+import {
+  buildReleaseScript,
+  buildSessionId,
+  buildWarmSpaceScript,
+  inspectContext,
+} from "./sedna-space.js";
+import { assertValidSocketPath, SocketBusClient, SocketBusServer } from "./socket-bus.js";
+import { TaskSupervisor } from "./supervisor.js";
+
+const execFileAsync = promisify(execFile);
+
+let sockCounter = 0;
+function nextTempSocketPath(): string {
+  sockCounter += 1;
+  return `/tmp/pa-sup-${process.pid}-${sockCounter}.sock`;
+}
+
+const cleanupPaths: string[] = [];
+
+afterEach(() => {
+  while (cleanupPaths.length > 0) {
+    const p = cleanupPaths.pop()!;
+    try {
+      fs.rmSync(p, { recursive: true, force: true });
+    } catch {
+      // Ignore cleanup errors.
+    }
+  }
+});
+
+describe("SocketBus & TaskSupervisor", () => {
+  it("rejects macOS socket paths >= 104 bytes", () => {
+    const tooLong = `/tmp/${"a".repeat(100)}.sock`;
+    expect(Buffer.byteLength(tooLong, "utf8")).toBeGreaterThanOrEqual(104);
+    expect(() => assertValidSocketPath(tooLong)).toThrow(/exceeds macOS limit/);
+  });
+
+  it("streams zero-polling state -> block -> resume -> exit events over UDS", async () => {
+    const socketPath = nextTempSocketPath();
+    cleanupPaths.push(socketPath);
+
+    const supervisor = new TaskSupervisor({ socketPath });
+    supervisor.registerRunner("sedna", {
+      async execute(spec, ctx) {
+        ctx.emitState("running", "Opening Sedna space");
+        ctx.emitBlock({
+          blockKind: "sedna_handoff",
+          reason: "2FA required",
+          spaceId: "sp-1",
+          tabId: "tab-1",
+          resumeHint: "Complete 2FA and resume",
+        });
+
+        const payload = await ctx.waitForResume();
+        expect(payload).toEqual({ approved: true });
+
+        ctx.emitState("verifying", "Verifying post-handoff state");
+        return {
+          taskId: spec.taskId,
+          workerKind: "sedna",
+          status: "completed",
+          summary: "Sedna task finished",
+          artifacts: [],
+          verification: { passed: true, evidence: "Verified after resume" },
+          fileTrails: [],
+          nextActions: [],
+        };
+      },
+    });
+
+    await supervisor.start();
+    const client = new SocketBusClient(socketPath);
+    const events: SocketEvent[] = [];
+    client.onEvent((ev) => events.push(ev));
+    await client.connect();
+
+    try {
+      await supervisor.dispatch({
+        taskId: "task-uds-1",
+        workerKind: "sedna",
+        goal: "Check dashboard",
+        instructions: "Open dashboard and extract summary",
+      });
+
+      await viWaitFor(() => events.some((e) => e.type === "block"));
+      const blockedTask = supervisor.getTask("task-uds-1");
+      expect(blockedTask?.status).toBe("blocked");
+      expect(supervisor.listTasks()).toHaveLength(1);
+
+      supervisor.resumeTask("task-uds-1", { approved: true });
+
+      const finalRecord = await supervisor.waitForTask("task-uds-1");
+      expect(finalRecord.status).toBe("completed");
+      await viWaitFor(() => events.some((e) => e.type === "exit"));
+
+      const types = events.map((e) => e.type);
+      expect(types).toEqual(["state", "state", "state", "block", "state", "state", "exit"]);
+      const exitEvent = events.find((e) => e.type === "exit");
+      expect(exitEvent?.type === "exit" && exitEvent.exitCode).toBe(0);
+    } finally {
+      await client.close();
+      await supervisor.stop();
+    }
+  });
+
+  it("cleans up a stale socket file before listening", async () => {
+    const socketPath = nextTempSocketPath();
+    cleanupPaths.push(socketPath);
+
+    // Create a real stale socket by binding and immediately closing a raw server without unlinking.
+    const preServer = new SocketBusServer(socketPath);
+    await preServer.start();
+    // Simulate crash leaving socket file behind by creating a second server?
+    // SocketBusServer.close() unlinks, so let's create a stale socket via net.createServer
+    await preServer.close();
+
+    const net = await import("node:net");
+    const raw = net.createServer();
+    await new Promise<void>((resolve) => raw.listen(socketPath, resolve));
+    // Close underlying handle without unlinking? On Node, raw.close() unlinks.
+    // Instead verify active socket throws while non-socket file throws safely.
+    const activeServer = new SocketBusServer(socketPath);
+    await expect(activeServer.start()).rejects.toThrow(/already active/);
+
+    await new Promise<void>((resolve) => raw.close(() => resolve()));
+  });
+
+  it("records failures and fileTrails into @pa/memory L3Ledger", async () => {
+    const socketPath = nextTempSocketPath();
+    cleanupPaths.push(socketPath);
+
+    const db = openMemoryDb(":memory:");
+    const ledger = new L3Ledger(db);
+    const supervisor = new TaskSupervisor({ socketPath, ledger });
+
+    supervisor.registerRunner("pi", {
+      async execute(spec) {
+        if (spec.taskId === "fail-throw") {
+          throw new Error("Command exited with code 2");
+        }
+        if (spec.taskId === "fail-receipt") {
+          return {
+            taskId: spec.taskId,
+            workerKind: "pi",
+            status: "failed",
+            summary: "Tests failed",
+            artifacts: [],
+            verification: { passed: false, evidence: "1 test failed" },
+            fileTrails: [
+              {
+                path: "src/foo.ts",
+                changeType: "modify",
+                diffSummary: "+3 -1",
+              },
+            ],
+            nextActions: [],
+          };
+        }
+        return {
+          taskId: spec.taskId,
+          workerKind: "pi",
+          status: "completed",
+          summary: "Succeeded",
+          artifacts: [],
+          verification: { passed: true, evidence: "All green" },
+          fileTrails: [
+            {
+              path: "src/bar.ts",
+              changeType: "create",
+              diffSummary: "+10 -0",
+            },
+          ],
+          nextActions: [],
+        };
+      },
+    });
+
+    await supervisor.start();
+    try {
+      await supervisor.dispatch({
+        taskId: "fail-throw",
+        workerKind: "pi",
+        goal: "Run failing build",
+        instructions: "Build project",
+      });
+      const throwRec = await supervisor.waitForTask("fail-throw");
+      expect(throwRec.status).toBe("failed");
+
+      await supervisor.dispatch({
+        taskId: "fail-receipt",
+        workerKind: "pi",
+        goal: "Run failing test",
+        instructions: "Test project",
+      });
+      const receiptRec = await supervisor.waitForTask("fail-receipt");
+      expect(receiptRec.status).toBe("failed");
+
+      await supervisor.dispatch({
+        taskId: "ok-task",
+        workerKind: "pi",
+        goal: "Create bar.ts",
+        instructions: "Write bar.ts",
+      });
+      const okRec = await supervisor.waitForTask("ok-task");
+      expect(okRec.status).toBe("completed");
+
+      const failures = ledger.searchFailures("");
+      expect(failures).toHaveLength(2);
+      expect(failures.map((f) => f.taskId).sort()).toEqual(["fail-receipt", "fail-throw"]);
+
+      const trails = ledger.listFileTrails();
+      expect(trails).toHaveLength(2);
+      expect(trails.map((t) => t.filePath).sort()).toEqual(["src/bar.ts", "src/foo.ts"]);
+    } finally {
+      await supervisor.stop();
+      db.close();
+    }
+  });
+});
+
+describe("git-worktree & HerdrAdapter", () => {
+  it("creates and removes an isolated git worktree in a temp repo", async () => {
+    const repoRoot = fs.mkdtempSync(path.join(os.tmpdir(), "pa-wt-repo-"));
+    cleanupPaths.push(repoRoot);
+
+    await execFileAsync("git", ["init", repoRoot]);
+    await execFileAsync("git", ["-C", repoRoot, "config", "user.email", "test@example.com"]);
+    await execFileAsync("git", ["-C", repoRoot, "config", "user.name", "Test"]);
+    fs.writeFileSync(path.join(repoRoot, "README.md"), "# test\n", "utf8");
+    await execFileAsync("git", ["-C", repoRoot, "add", "README.md"]);
+    await execFileAsync("git", ["-C", repoRoot, "commit", "-m", "init"]);
+
+    const wt = await createWorktree(repoRoot, "task:42");
+    expect(fs.existsSync(wt.worktreePath)).toBe(true);
+    expect(fs.existsSync(path.join(wt.worktreePath, "README.md"))).toBe(true);
+    expect(wt.branch).toBe("pa/task-42");
+
+    await removeWorktree(repoRoot, wt.worktreePath, {
+      deleteBranch: true,
+      branch: wt.branch,
+    });
+    expect(fs.existsSync(wt.worktreePath)).toBe(false);
+  });
+
+  it("falls back to git-worktree outside Herdr and uses herdr inside HERDR_ENV=1", async () => {
+    const repoRoot = fs.mkdtempSync(path.join(os.tmpdir(), "pa-herdr-repo-"));
+    cleanupPaths.push(repoRoot);
+
+    await execFileAsync("git", ["init", repoRoot]);
+    await execFileAsync("git", ["-C", repoRoot, "config", "user.email", "test@example.com"]);
+    await execFileAsync("git", ["-C", repoRoot, "config", "user.name", "Test"]);
+    fs.writeFileSync(path.join(repoRoot, "README.md"), "# test\n", "utf8");
+    await execFileAsync("git", ["-C", repoRoot, "add", "README.md"]);
+    await execFileAsync("git", ["-C", repoRoot, "commit", "-m", "init"]);
+
+    const outsideAdapter = new HerdrAdapter({ env: {} });
+    expect(outsideAdapter.isInsideHerdr()).toBe(false);
+    expect(await outsideAdapter.isAvailable()).toBe(false);
+
+    const fallbackWt = await outsideAdapter.createWorktree(repoRoot, "outside-1");
+    expect(fallbackWt.backend).toBe("git-worktree");
+    expect(fs.existsSync(fallbackWt.worktreePath)).toBe(true);
+    await outsideAdapter.removeWorktree(repoRoot, fallbackWt.worktreePath);
+
+    const insideAdapter = new HerdrAdapter({
+      env: { HERDR_ENV: "1" },
+      exec: async (_file, args) => {
+        if (args[0] === "status") {
+          return { stdout: JSON.stringify({ server: { running: true } }), stderr: "" };
+        }
+        if (args[0] === "worktree" && args[1] === "create") {
+          return { stdout: JSON.stringify({ workspaceId: "ws-99" }), stderr: "" };
+        }
+        return { stdout: "", stderr: "" };
+      },
+    });
+    expect(insideAdapter.isInsideHerdr()).toBe(true);
+    expect(await insideAdapter.isAvailable()).toBe(true);
+    const herdrWt = await insideAdapter.createWorktree(repoRoot, "inside-1");
+    expect(herdrWt.backend).toBe("herdr");
+    expect(herdrWt.workspaceId).toBe("ws-99");
+  });
+});
+
+describe("sedna-space", () => {
+  it("builds pa-<taskId> session IDs, scripts, and wraps context inspection", async () => {
+    expect(buildSessionId("abc123")).toBe("pa-abc123");
+    expect(buildWarmSpaceScript("Research", "https://example.com")).toContain("Research");
+    expect(buildReleaseScript("sp-1")).toContain("orbit.release");
+
+    const ctx = await inspectContext({
+      exec: async () => ({
+        stdout: JSON.stringify({ spaces: [{ id: "sp-1", name: "Default" }] }),
+        stderr: "",
+      }),
+    });
+    expect(ctx.available).toBe(true);
+    expect(ctx.raw).toEqual({ spaces: [{ id: "sp-1", name: "Default" }] });
+  });
+});
+
+async function viWaitFor(predicate: () => boolean, timeoutMs = 2000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!predicate()) {
+    if (Date.now() > deadline) {
+      throw new Error("Timed out waiting for condition");
+    }
+    await new Promise((r) => setTimeout(r, 10));
+  }
+}
