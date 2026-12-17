@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
-import { Type } from "@mariozechner/pi-ai";
+import type { ThinkingLevel } from "@mariozechner/pi-agent-core";
+import { type Api, type Model, Type } from "@mariozechner/pi-ai";
 import {
   AuthStorage,
   createAgentSession,
@@ -31,11 +32,108 @@ import {
 import type { TaskRecord, TaskSupervisor } from "@pa/supervisor";
 
 export const ENV_LLM_API_KEYS = [
+  "DEEPSEEK_API_KEY",
   "ANTHROPIC_API_KEY",
   "OPENAI_API_KEY",
   "GEMINI_API_KEY",
   "OPENROUTER_API_KEY",
 ] as const;
+
+export const DEEPSEEK_V41_FLASH_MODEL = {
+  id: "deepseek-flash",
+  name: "DeepSeek V4.1 Flash",
+  api: "openai-completions" as const,
+  baseUrl: "https://api.deepseek.com",
+  reasoning: true,
+  thinkingLevelMap: {
+    minimal: null,
+    low: null,
+    medium: null,
+    high: "high",
+    xhigh: "max",
+  } as const,
+  input: ["text", "image"] as ("text" | "image")[],
+  cost: {
+    input: 0.15,
+    output: 0.6,
+    cacheRead: 0.003,
+    cacheWrite: 0,
+  },
+  contextWindow: 1_000_000,
+  maxTokens: 384_000,
+  compat: {
+    requiresReasoningContentOnAssistantMessages: true,
+    thinkingFormat: "deepseek" as const,
+  },
+};
+
+export function registerDeepSeekV41Flash(modelRegistry: ModelRegistry): void {
+  modelRegistry.registerProvider("deepseek", {
+    baseUrl: "https://api.deepseek.com",
+    apiKey: "DEEPSEEK_API_KEY",
+    api: "openai-completions",
+    models: [
+      DEEPSEEK_V41_FLASH_MODEL,
+      {
+        id: "deepseek-v4-flash",
+        name: "DeepSeek V4 Flash",
+        api: "openai-completions",
+        baseUrl: "https://api.deepseek.com",
+        reasoning: true,
+        thinkingLevelMap: DEEPSEEK_V41_FLASH_MODEL.thinkingLevelMap,
+        input: ["text"],
+        cost: { input: 0.14, output: 0.28, cacheRead: 0.0028, cacheWrite: 0 },
+        contextWindow: 1_000_000,
+        maxTokens: 384_000,
+        compat: DEEPSEEK_V41_FLASH_MODEL.compat,
+      },
+      {
+        id: "deepseek-v4-pro",
+        name: "DeepSeek V4 Pro",
+        api: "openai-completions",
+        baseUrl: "https://api.deepseek.com",
+        reasoning: true,
+        thinkingLevelMap: DEEPSEEK_V41_FLASH_MODEL.thinkingLevelMap,
+        input: ["text"],
+        cost: { input: 0.435, output: 0.87, cacheRead: 0.003625, cacheWrite: 0 },
+        contextWindow: 1_000_000,
+        maxTokens: 384_000,
+        compat: DEEPSEEK_V41_FLASH_MODEL.compat,
+      },
+    ],
+  });
+}
+
+const VALID_THINKING_LEVELS: ReadonlySet<string> = new Set([
+  "off",
+  "minimal",
+  "low",
+  "medium",
+  "high",
+  "xhigh",
+]);
+
+export function resolveRouterModelConfig(
+  modelRegistry: ModelRegistry,
+  env: Record<string, string | undefined> = process.env,
+): { model?: Model<Api>; thinkingLevel: ThinkingLevel } {
+  const provider =
+    env.PA_PROVIDER?.trim() || (env.DEEPSEEK_API_KEY?.trim() ? "deepseek" : undefined);
+  const modelId = env.PA_MODEL?.trim() || (provider === "deepseek" ? "deepseek-flash" : undefined);
+
+  const rawThinking = env.PA_THINKING_LEVEL?.trim();
+  const thinkingLevel: ThinkingLevel =
+    rawThinking && VALID_THINKING_LEVELS.has(rawThinking) ? (rawThinking as ThinkingLevel) : "off";
+
+  let model: Model<Api> | undefined;
+  if (provider && modelId) {
+    model = modelRegistry.find(provider, modelId);
+  }
+  if (!model && modelId) {
+    model = modelRegistry.getAll().find((m) => m.id === modelId);
+  }
+  return { model, thinkingLevel };
+}
 
 export function hasConfiguredLlmKey(
   env: Record<string, string | undefined> = process.env,
@@ -117,6 +215,8 @@ export class PiRouterModelBackend implements RouterModelBackend {
 
   async runTurn(ctx: RouterTurnContext): Promise<RouterModelResponse> {
     const modelRegistry = ModelRegistry.create(this.authStorage);
+    registerDeepSeekV41Flash(modelRegistry);
+    const { model, thinkingLevel } = resolveRouterModelConfig(modelRegistry);
 
     const routerExtension: ExtensionFactory = (pi) => {
       pi.on("before_agent_start", (event) => {
@@ -146,15 +246,21 @@ export class PiRouterModelBackend implements RouterModelBackend {
       cwd: this.cwd,
       authStorage: this.authStorage,
       modelRegistry,
+      ...(model ? { model } : {}),
+      thinkingLevel,
       noTools: "builtin",
       customTools: ctx.tools,
       resourceLoader,
       sessionManager: SessionManager.inMemory(),
     });
 
-    await session.prompt(ctx.userMessage);
-    const text = session.getLastAssistantText() ?? "";
-    return { text };
+    try {
+      await session.prompt(ctx.userMessage);
+      const text = session.getLastAssistantText() ?? "";
+      return { text };
+    } finally {
+      session.dispose();
+    }
   }
 }
 

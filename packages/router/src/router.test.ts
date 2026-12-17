@@ -1,11 +1,18 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { AuthStorage, ModelRegistry } from "@mariozechner/pi-coding-agent";
 import { MemoryStore } from "@pa/memory";
 import type { LayeredCard, SocketEvent, WorkerDoneReceipt } from "@pa/protocol";
 import { SocketBusClient, TaskSupervisor } from "@pa/supervisor";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { type RouterModelBackend, ThinRouter } from "./router.js";
+import {
+  hasConfiguredLlmKey,
+  type RouterModelBackend,
+  registerDeepSeekV41Flash,
+  resolveRouterModelConfig,
+  ThinRouter,
+} from "./router.js";
 
 function createTempDir(prefix: string): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -217,5 +224,21 @@ describe("ThinRouter", () => {
     const archived = memory.l3.drilldown("sess-compact-99");
     expect(archived).not.toBeNull();
     expect(archived?.transcriptJsonl).toContain('"role":"assistant"');
+  });
+
+  it("recognizes DEEPSEEK_API_KEY and resolves DeepSeek-V4.1-Flash (deepseek-flash) with multimodal input", () => {
+    expect(hasConfiguredLlmKey({ DEEPSEEK_API_KEY: "sk-test-placeholder" })).toBe(true);
+
+    const authStorage = AuthStorage.inMemory();
+    const modelRegistry = ModelRegistry.inMemory(authStorage);
+    registerDeepSeekV41Flash(modelRegistry);
+
+    const resolved = resolveRouterModelConfig(modelRegistry, {
+      DEEPSEEK_API_KEY: "sk-test-placeholder",
+    });
+    expect(resolved.thinkingLevel).toBe("off");
+    expect(resolved.model?.provider).toBe("deepseek");
+    expect(resolved.model?.id).toBe("deepseek-flash");
+    expect(resolved.model?.input).toEqual(["text", "image"]);
   });
 });

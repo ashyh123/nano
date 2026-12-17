@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import fs from "node:fs";
 import path from "node:path";
 import readline from "node:readline";
 import { pathToFileURL } from "node:url";
@@ -87,7 +88,35 @@ export interface CliRuntime {
   close: () => Promise<void>;
 }
 
+/**
+ * Loads `.env` from `cwd` into `process.env` without overwriting existing variables
+ * and without ever logging secret values.
+ */
+export function loadDotEnv(cwd: string = process.cwd()): void {
+  const envPath = path.join(cwd, ".env");
+  if (!fs.existsSync(envPath)) return;
+  const content = fs.readFileSync(envPath, "utf8");
+  for (const rawLine of content.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith("#")) continue;
+    const eqIdx = line.indexOf("=");
+    if (eqIdx <= 0) continue;
+    const key = line.slice(0, eqIdx).trim();
+    let value = line.slice(eqIdx + 1).trim();
+    if (
+      (value.startsWith('"') && value.endsWith('"')) ||
+      (value.startsWith("'") && value.endsWith("'"))
+    ) {
+      value = value.slice(1, -1);
+    }
+    if (key && process.env[key] === undefined) {
+      process.env[key] = value;
+    }
+  }
+}
+
 export async function createCliRuntime(options: CliChannelOptions = {}): Promise<CliRuntime> {
+  loadDotEnv(process.cwd());
   const dataDir = options.dataDir ?? path.resolve(process.cwd(), "data");
   const dbPath = options.dbPath ?? path.join(dataDir, "memory.db");
   const l0Dir = options.l0Dir ?? path.join(dataDir, "l0");
@@ -346,7 +375,7 @@ export async function createCliRuntime(options: CliChannelOptions = {}): Promise
       await channel.sendCard(
         makeSystemCard(
           "No LLM API Key Configured",
-          "Set ANTHROPIC_API_KEY, OPENAI_API_KEY, GEMINI_API_KEY, or OPENROUTER_API_KEY for natural-language Router triage.\nYou can still use /slots, /recap, /tasks, /resume <taskId>, /sedna, /ledger <query>, /dispatch <pi|sedna> <goal>, and /quit.",
+          "Set DEEPSEEK_API_KEY, ANTHROPIC_API_KEY, OPENAI_API_KEY, GEMINI_API_KEY, or OPENROUTER_API_KEY for natural-language Router triage.\nYou can still use /slots, /recap, /tasks, /resume <taskId>, /sedna, /ledger <query>, /dispatch <pi|sedna> <goal>, and /quit.",
         ),
       );
       return true;
@@ -386,7 +415,7 @@ export async function runCli(options: CliChannelOptions = {}): Promise<void> {
     await runtime.channel.sendCard(
       makeSystemCard(
         "Personal Agent CLI (Offline Triage Mode)",
-        "No LLM API key detected (ANTHROPIC_API_KEY / OPENAI_API_KEY / GEMINI_API_KEY / OPENROUTER_API_KEY).\nCommands available: /slots, /recap, /tasks, /resume <taskId>, /sedna, /ledger <query>, /dispatch <pi|sedna> <goal>, /quit.",
+        "No LLM API key detected (DEEPSEEK_API_KEY / ANTHROPIC_API_KEY / OPENAI_API_KEY / GEMINI_API_KEY / OPENROUTER_API_KEY).\nCommands available: /slots, /recap, /tasks, /resume <taskId>, /sedna, /ledger <query>, /dispatch <pi|sedna> <goal>, /quit.",
       ),
     );
   } else {
