@@ -7,10 +7,12 @@ import type { LayeredCard, SocketEvent, WorkerDoneReceipt } from "@pa/protocol";
 import { SocketBusClient, TaskSupervisor } from "@pa/supervisor";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
+  buildAutoCompactionRecap,
   hasConfiguredLlmKey,
   type RouterModelBackend,
   registerDeepSeekV41Flash,
   resolveRouterModelConfig,
+  serializeSessionEntries,
   ThinRouter,
 } from "./router.js";
 
@@ -240,5 +242,34 @@ describe("ThinRouter", () => {
     expect(resolved.model?.provider).toBe("deepseek");
     expect(resolved.model?.id).toBe("deepseek-flash");
     expect(resolved.model?.input).toEqual(["text", "image"]);
+  });
+
+  it("synthesizes L2RollingRecap from session entries and renders approval_required actions", () => {
+    const entries = [
+      {
+        type: "message",
+        id: "e1",
+        parentId: null,
+        timestamp: "2026-12-17T10:00:00.000Z",
+        message: { role: "user", content: "Organize my calendar", timestamp: 1 },
+      },
+    ] as unknown as Parameters<typeof buildAutoCompactionRecap>[0];
+
+    const recap = buildAutoCompactionRecap(entries, "Summarized calendar workflow");
+    expect(recap.goal).toContain("Organize my calendar");
+    expect(recap.state).toContain("Summarized calendar workflow");
+    expect(serializeSessionEntries(entries)).toContain("Organize my calendar");
+
+    const router = new ThinRouter({ memory, supervisor });
+    const cards = router.socketEventToCards({
+      type: "block",
+      taskId: "t-app-1",
+      workerKind: "pi",
+      blockKind: "approval_required",
+      reason: "Force push requested",
+      resumeHint: "Approve or deny",
+      timestamp: "2026-12-17T10:00:00.000Z",
+    });
+    expect(cards[0]?.actions?.map((a) => a.command)).toEqual(["/approve t-app-1", "/deny t-app-1"]);
   });
 });

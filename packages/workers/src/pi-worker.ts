@@ -1,5 +1,9 @@
 import {
   createAgentSession,
+  DefaultResourceLoader,
+  type ExtensionFactory,
+  getAgentDir,
+  isToolCallEventType,
   SessionManager,
   type ToolDefinition,
 } from "@mariozechner/pi-coding-agent";
@@ -9,7 +13,13 @@ import {
   WorkerDoneReceiptSchema,
   type WorkerTaskSpec,
 } from "@pa/protocol";
-import type { WorkerContext, WorkerRunner } from "@pa/supervisor";
+import {
+  type ApprovalAction,
+  type ApprovalPolicyConfig,
+  requestApprovalIfNeeded,
+  type WorkerContext,
+  type WorkerRunner,
+} from "@pa/supervisor";
 import { defaultExec, type ExecFn } from "./sedna-runner.js";
 
 export const PA_LEDGER_GUIDANCE = [
@@ -30,6 +40,7 @@ export interface PiSessionRunInput {
   systemPromptGuidance: string;
   customTools?: ToolDefinition[];
   signal?: AbortSignal;
+  onApprovalRequired?: (action: ApprovalAction) => Promise<boolean>;
 }
 
 export interface PiSessionRunOutput {
@@ -53,13 +64,39 @@ export interface PiWorkerOptions {
   sessionRunner?: PiSessionRunner;
   exec?: ExecFn;
   customTools?: ToolDefinition[];
+  approvalConfig?: ApprovalPolicyConfig;
 }
 
 export async function defaultPiSessionRunner(
   input: PiSessionRunInput,
 ): Promise<PiSessionRunOutput> {
+  const approvalExtension: ExtensionFactory = (pi) => {
+    pi.on("tool_call", async (event) => {
+      if (isToolCallEventType("bash", event) && input.onApprovalRequired) {
+        const command = event.input.command;
+        const approved = await input.onApprovalRequired({
+          kind: "bash",
+          summary: `Execute bash command`,
+          detail: command,
+        });
+        if (!approved) {
+          return { block: true, reason: "Command blocked by user approval policy" };
+        }
+      }
+      return undefined;
+    });
+  };
+
+  const resourceLoader = new DefaultResourceLoader({
+    cwd: input.cwd,
+    agentDir: getAgentDir(),
+    extensionFactories: [approvalExtension],
+  });
+  await resourceLoader.reload();
+
   const { session } = await createAgentSession({
     cwd: input.cwd,
+    resourceLoader,
     sessionManager: SessionManager.inMemory(),
     ...(input.customTools ? { customTools: input.customTools } : {}),
   });
@@ -160,16 +197,43 @@ export class PiWorker implements WorkerRunner {
   private readonly sessionRunner: PiSessionRunner;
   private readonly exec: ExecFn;
   private readonly customTools?: ToolDefinition[];
+  private readonly approvalConfig?: ApprovalPolicyConfig;
 
   constructor(options: PiWorkerOptions = {}) {
     this.sessionRunner = options.sessionRunner ?? defaultPiSessionRunner;
     this.exec = options.exec ?? defaultExec;
     this.customTools = options.customTools;
+    this.approvalConfig = options.approvalConfig;
   }
 
   async execute(spec: WorkerTaskSpec, ctx: WorkerContext): Promise<WorkerDoneReceipt> {
     const cwd = ctx.worktreePath ?? spec.cwd ?? process.cwd();
     ctx.emitState("starting", `Starting Pi worker in ${cwd}`);
+
+    const preApproval = await requestApprovalIfNeeded(
+      ctx,
+      {
+        kind: "bash",
+        summary: spec.goal,
+        detail: spec.instructions,
+      },
+      this.approvalConfig,
+    );
+    if (!preApproval.approved) {
+      return WorkerDoneReceiptSchema.parse({
+        taskId: spec.taskId,
+        workerKind: "pi",
+        status: "failed",
+        summary: `Pi task denied by approval policy: ${spec.goal}`,
+        artifacts: [],
+        verification: {
+          passed: false,
+          evidence: "Action denied by user approval policy",
+        },
+        fileTrails: [],
+        nextActions: ["Re-dispatch with explicit user approval if intended."],
+      });
+    }
 
     const prompt = [
       `Task ID: ${spec.taskId}`,
@@ -185,6 +249,10 @@ export class PiWorker implements WorkerRunner {
       systemPromptGuidance: PA_LEDGER_GUIDANCE,
       customTools: this.customTools,
       signal: ctx.signal,
+      onApprovalRequired: async (action) => {
+        const res = await requestApprovalIfNeeded(ctx, action, this.approvalConfig);
+        return res.approved;
+      },
     });
 
     ctx.emitState("verifying", `Collecting git file trails in ${cwd}`);

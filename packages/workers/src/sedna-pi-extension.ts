@@ -1,6 +1,11 @@
 import { type Static, Type } from "@mariozechner/pi-ai";
 import type { ExtensionAPI, ExtensionFactory, ToolDefinition } from "@mariozechner/pi-coding-agent";
-import { SednaRunner } from "./sedna-runner.js";
+import { type SednaHandoffPayload, SednaRunner } from "./sedna-runner.js";
+
+export interface SednaToolsOptions {
+  defaultSessionId?: string;
+  onHandOff?: (handOff: SednaHandoffPayload, sessionId: string) => Promise<unknown>;
+}
 
 const SednaContextParams = Type.Object({
   profile: Type.Optional(Type.String({ description: "Sedna profile name" })),
@@ -49,7 +54,10 @@ function toToolResult<T>(data: T) {
   };
 }
 
-export function createSednaTools(runner: SednaRunner = new SednaRunner()): ToolDefinition[] {
+export function createSednaTools(
+  runner: SednaRunner = new SednaRunner(),
+  options: SednaToolsOptions = {},
+): ToolDefinition[] {
   const sednaContextTool: ToolDefinition<typeof SednaContextParams> = {
     name: "sedna_context",
     label: "Sedna Context",
@@ -67,11 +75,20 @@ export function createSednaTools(runner: SednaRunner = new SednaRunner()): ToolD
     description: "Run an inline JavaScript workflow in Sedna's persistent QuickJS-NG session.",
     parameters: SednaRunParams,
     async execute(_toolCallId, params: Static<typeof SednaRunParams>, signal) {
-      const res = await runner.run(params.sessionId, params.script, {
+      const sessionId = params.sessionId || options.defaultSessionId || "pa-default";
+      const res = await runner.run(sessionId, params.script, {
         timeoutMs: params.timeoutMs,
         reset: params.reset,
         signal,
       });
+      if (res.handOff && options.onHandOff) {
+        const followUp = await options.onHandOff(res.handOff, sessionId);
+        return toToolResult({
+          ...res,
+          resumedAfterHandoff: true,
+          followUp,
+        });
+      }
       return toToolResult(res);
     },
   };

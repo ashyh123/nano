@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import type { ThinkingLevel } from "@mariozechner/pi-agent-core";
 import { type Api, type Model, Type } from "@mariozechner/pi-ai";
 import {
+  type AgentSession,
   AuthStorage,
   createAgentSession,
   DefaultResourceLoader,
@@ -9,6 +10,7 @@ import {
   type ExtensionFactory,
   getAgentDir,
   ModelRegistry,
+  type SessionEntry,
   SessionManager,
   type ToolDefinition,
 } from "@mariozechner/pi-coding-agent";
@@ -199,26 +201,110 @@ export interface ThinRouterOptions {
   supervisor?: TaskSupervisor;
   backend?: RouterModelBackend;
   cwd?: string;
+  sessionDir?: string;
+  persistSession?: boolean;
   onCard?: (card: LayeredCard) => void;
+}
+
+export function serializeSessionEntries(entries: readonly SessionEntry[]): string {
+  return entries.map((e) => JSON.stringify(e)).join("\n");
+}
+
+function extractEntryText(entry: SessionEntry): string {
+  if (entry.type === "message" && "content" in entry.message) {
+    const content = entry.message.content;
+    if (typeof content === "string") return content;
+    if (Array.isArray(content)) {
+      return content
+        .filter((part): part is { type: "text"; text: string } => part.type === "text")
+        .map((part) => part.text)
+        .join(" ");
+    }
+  }
+  return "";
+}
+
+export function buildAutoCompactionRecap(
+  branchEntries: readonly SessionEntry[],
+  summaryText?: string,
+  _ledgerSessionId?: string,
+): CompactionRecapInput {
+  const userTexts = branchEntries
+    .filter((e) => e.type === "message" && e.message.role === "user")
+    .map(extractEntryText)
+    .filter((t) => t.trim().length > 0);
+
+  const firstUser = userTexts[0]?.slice(0, 140) ?? "Ongoing Personal Agent session";
+  const lastUser = userTexts[userTexts.length - 1]?.slice(0, 140) ?? firstUser;
+  const cleanSummary = summaryText?.trim();
+
+  return {
+    goal: firstUser,
+    decisions: cleanSummary
+      ? [cleanSummary.slice(0, 240)]
+      : [`Archived ${branchEntries.length} session entries`],
+    state: cleanSummary ? cleanSummary.slice(0, 320) : `Active conversation (last: ${lastUser})`,
+    artifacts: [],
+    risks: [],
+    next: ["Continue conversation with L2 recap & L3 drilldown available"],
+  };
+}
+
+export interface PiRouterModelBackendOptions {
+  cwd?: string;
+  authStorage?: AuthStorage;
+  sessionDir?: string;
+  persistSession?: boolean;
+  memory?: MemoryStore;
+  onCompactionComplete?: (result: RecordCompactionResult) => void;
 }
 
 /**
  * Live backend backed by `@mariozechner/pi-coding-agent` `createAgentSession`.
+ * Caches and reuses the active `AgentSession` across turns for persistent multi-turn continuity.
  */
 export class PiRouterModelBackend implements RouterModelBackend {
   private readonly cwd: string;
   private readonly authStorage: AuthStorage;
+  private readonly sessionDir?: string;
+  private readonly persistSession: boolean;
+  private readonly memory?: MemoryStore;
+  private readonly onCompactionComplete?: (result: RecordCompactionResult) => void;
+  private activeSession?: AgentSession;
+  private forceNewSession = false;
+  private pendingLedgerSessionId?: string;
+  private pendingBranchEntries: readonly SessionEntry[] = [];
 
-  constructor(options?: { cwd?: string; authStorage?: AuthStorage }) {
-    this.cwd = options?.cwd ?? process.cwd();
-    this.authStorage = options?.authStorage ?? AuthStorage.create();
+  constructor(options: PiRouterModelBackendOptions = {}) {
+    this.cwd = options.cwd ?? process.cwd();
+    this.authStorage = options.authStorage ?? AuthStorage.create();
+    this.sessionDir = options.sessionDir;
+    this.persistSession = options.persistSession ?? Boolean(options.sessionDir);
+    this.memory = options.memory;
+    this.onCompactionComplete = options.onCompactionComplete;
   }
 
-  async runTurn(ctx: RouterTurnContext): Promise<RouterModelResponse> {
+  private createSessionManager(): SessionManager {
+    if (this.persistSession && this.sessionDir) {
+      if (this.forceNewSession) {
+        this.forceNewSession = false;
+        return SessionManager.create(this.cwd, this.sessionDir);
+      }
+      return SessionManager.continueRecent(this.cwd, this.sessionDir);
+    }
+    return SessionManager.inMemory(this.cwd);
+  }
+
+  private async ensureSession(ctx: RouterTurnContext): Promise<AgentSession> {
+    if (this.activeSession) {
+      return this.activeSession;
+    }
+
     const modelRegistry = ModelRegistry.create(this.authStorage);
     registerDeepSeekV41Flash(modelRegistry);
     const { model, thinkingLevel } = resolveRouterModelConfig(modelRegistry);
 
+    const memoryStore = this.memory ?? ctx.memory;
     const routerExtension: ExtensionFactory = (pi) => {
       pi.on("before_agent_start", (event) => {
         const dynamicPart = event.systemPrompt.startsWith(ctx.systemPromptPrefix)
@@ -231,8 +317,36 @@ export class PiRouterModelBackend implements RouterModelBackend {
         return { systemPrompt: pinned };
       });
 
-      pi.on("session_before_compact", () => {
+      pi.on("session_before_compact", (event) => {
+        this.pendingBranchEntries = event.branchEntries;
+        this.pendingLedgerSessionId = `sess-${randomUUID().slice(0, 12)}`;
+        if (memoryStore) {
+          const result = memoryStore.l2.recordCompaction({
+            sessionId: this.pendingLedgerSessionId,
+            channel: "router",
+            transcriptJsonl: serializeSessionEntries(event.branchEntries),
+            recap: buildAutoCompactionRecap(event.branchEntries),
+          });
+          this.onCompactionComplete?.(result);
+        }
         return { cancel: false };
+      });
+
+      pi.on("session_compact", (event) => {
+        if (memoryStore) {
+          const sessionId = this.pendingLedgerSessionId ?? `sess-${randomUUID().slice(0, 12)}`;
+          const result = memoryStore.l2.recordCompaction({
+            sessionId,
+            channel: "router",
+            transcriptJsonl: serializeSessionEntries(this.pendingBranchEntries),
+            recap: buildAutoCompactionRecap(
+              this.pendingBranchEntries,
+              event.compactionEntry.summary,
+              sessionId,
+            ),
+          });
+          this.onCompactionComplete?.(result);
+        }
       });
     };
 
@@ -252,15 +366,52 @@ export class PiRouterModelBackend implements RouterModelBackend {
       noTools: "builtin",
       customTools: ctx.tools,
       resourceLoader,
-      sessionManager: SessionManager.inMemory(),
+      sessionManager: this.createSessionManager(),
     });
 
-    try {
-      await session.prompt(ctx.userMessage);
-      const text = session.getLastAssistantText() ?? "";
-      return { text };
-    } finally {
-      session.dispose();
+    this.activeSession = session;
+    return session;
+  }
+
+  async runTurn(ctx: RouterTurnContext): Promise<RouterModelResponse> {
+    const session = await this.ensureSession(ctx);
+    await session.prompt(ctx.userMessage);
+    const text = session.getLastAssistantText() ?? "";
+    return { text };
+  }
+
+  async resetSession(): Promise<void> {
+    if (this.activeSession) {
+      this.activeSession.dispose();
+      this.activeSession = undefined;
+    }
+    this.forceNewSession = true;
+  }
+
+  async triggerCompaction(customInstructions?: string): Promise<RecordCompactionResult | null> {
+    if (!this.activeSession) {
+      return null;
+    }
+    const entries = this.activeSession.sessionManager.getBranch();
+    const sessionId = `sess-${randomUUID().slice(0, 12)}`;
+    const compactionResult = await this.activeSession.compact(customInstructions);
+    if (this.memory) {
+      const record = this.memory.l2.recordCompaction({
+        sessionId,
+        channel: "router",
+        transcriptJsonl: serializeSessionEntries(entries),
+        recap: buildAutoCompactionRecap(entries, compactionResult.summary, sessionId),
+      });
+      this.onCompactionComplete?.(record);
+      return record;
+    }
+    return null;
+  }
+
+  async dispose(): Promise<void> {
+    if (this.activeSession) {
+      this.activeSession.dispose();
+      this.activeSession = undefined;
     }
   }
 }
@@ -294,7 +445,66 @@ export class ThinRouter {
     this.supervisor = options.supervisor;
     this.l0Snapshot = options.memory.l0;
     this.onCard = options.onCard;
-    this.backend = options.backend ?? new PiRouterModelBackend({ cwd: options.cwd });
+    this.backend =
+      options.backend ??
+      new PiRouterModelBackend({
+        cwd: options.cwd,
+        sessionDir: options.sessionDir,
+        persistSession: options.persistSession,
+        memory: options.memory,
+        onCompactionComplete: (compaction) => {
+          this.emitCompactionCard(compaction);
+        },
+      });
+  }
+
+  private emitCompactionCard(compaction: RecordCompactionResult): void {
+    const now = new Date().toISOString();
+    const card = LayeredCardSchema.parse({
+      id: randomUUID(),
+      kind: "memory",
+      title: "L2 Rolling Recap (Auto-Compacted)",
+      body: [
+        `Goal: ${compaction.recap.goal}`,
+        `State: ${compaction.recap.state}`,
+        `LedgerSessionId: ${compaction.ledgerSessionId}`,
+      ].join("\n"),
+      provenance: [
+        MemoryProvenanceSchema.parse({
+          layer: "L2_RECAP",
+          refId: compaction.recapId,
+          label: `L2 Recap: ${compaction.recap.goal.slice(0, 60)}`,
+          timestamp: now,
+        }),
+        MemoryProvenanceSchema.parse({
+          layer: "L3_LEDGER",
+          refId: compaction.ledgerSessionId,
+          label: `Archived L3 Session: ${compaction.ledgerSessionId}`,
+          timestamp: now,
+        }),
+      ],
+      createdAt: now,
+    });
+    this.emitCard(card);
+  }
+
+  async newSession(): Promise<void> {
+    if (this.backend instanceof PiRouterModelBackend) {
+      await this.backend.resetSession();
+    }
+  }
+
+  async triggerAutoCompaction(customInstructions?: string): Promise<RecordCompactionResult | null> {
+    if (this.backend instanceof PiRouterModelBackend) {
+      return this.backend.triggerCompaction(customInstructions);
+    }
+    return null;
+  }
+
+  async dispose(): Promise<void> {
+    if (this.backend instanceof PiRouterModelBackend) {
+      await this.backend.dispose();
+    }
   }
 
   /**
@@ -691,6 +901,19 @@ export class ThinRouter {
     }
 
     if (event.type === "block") {
+      const actions =
+        event.blockKind === "approval_required"
+          ? [
+              { id: "approve", label: "Approve", command: `/approve ${event.taskId}` },
+              { id: "deny", label: "Deny", command: `/deny ${event.taskId}` },
+            ]
+          : [
+              {
+                id: "resume",
+                label: "Resume Task",
+                command: `/resume ${event.taskId}`,
+              },
+            ];
       const card = LayeredCardSchema.parse({
         id: randomUUID(),
         kind: "task",
@@ -699,13 +922,7 @@ export class ThinRouter {
         taskId: event.taskId,
         status: "blocked",
         provenance: [],
-        actions: [
-          {
-            id: "resume",
-            label: "Resume Task",
-            command: `/resume ${event.taskId}`,
-          },
-        ],
+        actions,
         createdAt: now,
       });
       this.emitCard(card);

@@ -6,6 +6,7 @@ import { promisify } from "node:util";
 import { L3Ledger, openMemoryDb } from "@pa/memory";
 import type { SocketEvent } from "@pa/protocol";
 import { afterEach, describe, expect, it } from "vitest";
+import { evaluateActionRisk, requestApprovalIfNeeded } from "./approval.js";
 import { createWorktree, removeWorktree } from "./git-worktree.js";
 import { HerdrAdapter } from "./herdr-adapter.js";
 import {
@@ -351,6 +352,126 @@ describe("sedna-space", () => {
       calls.some((c) => c.includes("agent") && c.includes("prompt") && c.includes("--wait")),
     ).toBe(true);
     expect(calls.some((c) => c.includes("agent") && c.includes("read"))).toBe(true);
+  });
+});
+
+describe("approval guardrails", () => {
+  it("classifies read_only, mutating, and high_risk actions according to policy", () => {
+    const readOnly = evaluateActionRisk({
+      kind: "bash",
+      summary: "List files",
+      detail: "ls -la packages/",
+    });
+    expect(readOnly.risk).toBe("read_only");
+    expect(readOnly.requiresApproval).toBe(false);
+
+    const mutating = evaluateActionRisk({
+      kind: "bash",
+      summary: "Run build",
+      detail: "pnpm build",
+    });
+    expect(mutating.risk).toBe("mutating");
+    expect(mutating.requiresApproval).toBe(false);
+    expect(
+      evaluateActionRisk(
+        { kind: "bash", summary: "Run build", detail: "pnpm build" },
+        { mode: "strict" },
+      ).requiresApproval,
+    ).toBe(true);
+
+    const highRiskBash = evaluateActionRisk({
+      kind: "bash",
+      summary: "Delete directory",
+      detail: "rm -rf ./dist",
+    });
+    expect(highRiskBash.risk).toBe("high_risk");
+    expect(highRiskBash.requiresApproval).toBe(true);
+
+    const highRiskBrowser = evaluateActionRisk({
+      kind: "browser",
+      summary: "Submit payment on checkout page",
+      detail: "Click Pay Now",
+    });
+    expect(highRiskBrowser.risk).toBe("high_risk");
+    expect(highRiskBrowser.requiresApproval).toBe(true);
+  });
+
+  it("emits approval_required over UDS and handles approve/deny resume", async () => {
+    const sockPath = path.join("/tmp", `pa-app-${process.pid}-${Date.now().toString(36)}.sock`);
+    const { SocketBusClient } = await import("./socket-bus.js");
+    const { TaskSupervisor } = await import("./supervisor.js");
+    const supervisor = new TaskSupervisor({ socketPath: sockPath });
+    const events: SocketEvent[] = [];
+
+    supervisor.registerRunner("pi", {
+      async execute(spec, ctx) {
+        const res = await requestApprovalIfNeeded(ctx, {
+          kind: "bash",
+          summary: spec.goal,
+          detail: spec.instructions,
+        });
+        return {
+          taskId: spec.taskId,
+          workerKind: "pi",
+          status: res.approved ? "completed" : "failed",
+          summary: res.approved ? "Approved and executed" : "Denied by user",
+          artifacts: [],
+          verification: {
+            passed: res.approved,
+            evidence: res.approved ? "user approved" : "user denied",
+          },
+          fileTrails: [],
+          nextActions: [],
+        };
+      },
+    });
+
+    await supervisor.start();
+    const client = new SocketBusClient(sockPath);
+    client.onEvent((ev) => events.push(ev));
+    await client.connect();
+
+    try {
+      await supervisor.dispatch({
+        taskId: "app-approve-1",
+        workerKind: "pi",
+        goal: "Force push",
+        instructions: "git push --force origin main",
+      });
+
+      await viWaitFor(() =>
+        events.some(
+          (e) =>
+            e.type === "block" &&
+            e.taskId === "app-approve-1" &&
+            e.blockKind === "approval_required",
+        ),
+      );
+      supervisor.resumeTask("app-approve-1", { approved: true });
+      const approvedRecord = await supervisor.waitForTask("app-approve-1");
+      expect(approvedRecord.status).toBe("completed");
+
+      await supervisor.dispatch({
+        taskId: "app-deny-1",
+        workerKind: "pi",
+        goal: "Wipe folder",
+        instructions: "rm -rf /tmp/something",
+      });
+
+      await viWaitFor(() =>
+        events.some(
+          (e) =>
+            e.type === "block" && e.taskId === "app-deny-1" && e.blockKind === "approval_required",
+        ),
+      );
+      supervisor.resumeTask("app-deny-1", { approved: false });
+      const deniedRecord = await supervisor.waitForTask("app-deny-1");
+      expect(deniedRecord.status).toBe("failed");
+      expect(deniedRecord.receipt?.verification.evidence).toBe("user denied");
+    } finally {
+      await client.close();
+      await supervisor.stop();
+    }
   });
 });
 

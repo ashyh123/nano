@@ -110,3 +110,69 @@ describe("SednaWebhookVerifier", () => {
     expect(verifySednaSignature(payload, sig, "wrong-secret")).toBe(false);
   });
 });
+
+describe("CliRuntime Phase 1.5 commands", () => {
+  it("supports /approve, /deny, and /new commands in CLI runtime", async () => {
+    const fs = await import("node:fs");
+    const os = await import("node:os");
+    const path = await import("node:path");
+    const { requestApprovalIfNeeded } = await import("@pa/supervisor");
+    const { createCliRuntime } = await import("./cli.js");
+
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pa-cli-15-"));
+    const l0Dir = path.join(tmpDir, "l0");
+    fs.mkdirSync(l0Dir, { recursive: true });
+    fs.writeFileSync(path.join(l0Dir, "identity.md"), "# Identity\nJojo", "utf8");
+    fs.writeFileSync(path.join(l0Dir, "profile.md"), "# Profile\nmacOS", "utf8");
+    fs.writeFileSync(path.join(l0Dir, "rules.md"), "# Rules\nSafe", "utf8");
+
+    const outputs: string[] = [];
+    const runtime = await createCliRuntime({
+      dataDir: tmpDir,
+      l0Dir,
+      dbPath: path.join(tmpDir, "memory.db"),
+      socketPath: path.join("/tmp", `pa-c15-${process.pid}-${Date.now().toString(36)}.sock`),
+      color: false,
+      output: (t) => outputs.push(t),
+    });
+
+    runtime.supervisor.registerRunner("pi", {
+      async execute(spec, ctx) {
+        const res = await requestApprovalIfNeeded(ctx, {
+          kind: "bash",
+          summary: spec.goal,
+          detail: spec.instructions,
+        });
+        return {
+          taskId: spec.taskId,
+          workerKind: "pi",
+          status: res.approved ? "completed" : "failed",
+          summary: res.approved ? "Approved" : "Denied",
+          artifacts: [],
+          verification: { passed: res.approved, evidence: res.approved ? "ok" : "denied" },
+          fileTrails: [],
+          nextActions: [],
+        };
+      },
+    });
+
+    try {
+      await runtime.supervisor.dispatch({
+        taskId: "cli-app-1",
+        workerKind: "pi",
+        goal: "Force push",
+        instructions: "git push --force origin main",
+      });
+      await new Promise((r) => setTimeout(r, 30));
+      await runtime.handleLine("/approve cli-app-1");
+      const rec = await runtime.supervisor.waitForTask("cli-app-1");
+      expect(rec.status).toBe("completed");
+
+      await runtime.handleLine("/new");
+      expect(outputs.some((o) => o.includes("New Session"))).toBe(true);
+    } finally {
+      await runtime.close();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+});

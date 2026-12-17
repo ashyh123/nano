@@ -140,9 +140,12 @@ export async function createCliRuntime(options: CliChannelOptions = {}): Promise
     output: options.output,
   });
 
+  const sessionDir = path.join(dataDir, "sessions");
   const router = new ThinRouter({
     memory,
     supervisor,
+    sessionDir,
+    persistSession: true,
     onCard: (card) => {
       void channel.sendCard(card);
     },
@@ -232,6 +235,58 @@ export async function createCliRuntime(options: CliChannelOptions = {}): Promise
           createdAt: new Date().toISOString(),
         }),
       );
+      return true;
+    }
+
+    if (line === "/new") {
+      await router.newSession();
+      await channel.sendCard(
+        makeSystemCard("New Session", "Started a fresh persistent Router session."),
+      );
+      return true;
+    }
+
+    if (line === "/compact") {
+      const compacted = await router.triggerAutoCompaction();
+      if (!compacted) {
+        await channel.sendCard(
+          makeSystemCard("Compaction Skipped", "No active Pi session to compact yet."),
+        );
+      }
+      return true;
+    }
+
+    if (line.startsWith("/approve ") || line.startsWith("/deny ")) {
+      const isApprove = line.startsWith("/approve ");
+      const taskId = line.slice(isApprove ? "/approve ".length : "/deny ".length).trim();
+      if (!taskId) {
+        await channel.sendCard(
+          makeSystemCard("Usage", isApprove ? "/approve <taskId>" : "/deny <taskId>"),
+        );
+        return true;
+      }
+      try {
+        supervisor.resumeTask(taskId, { approved: isApprove });
+        await channel.sendCard(
+          LayeredCardSchema.parse({
+            id: randomUUID(),
+            kind: "task",
+            title: isApprove ? "Task Approved" : "Task Denied",
+            body: `${isApprove ? "Approved" : "Denied"} blocked task ${taskId}.`,
+            taskId,
+            status: "running",
+            provenance: [],
+            createdAt: new Date().toISOString(),
+          }),
+        );
+      } catch (err) {
+        await channel.sendCard(
+          makeSystemCard(
+            isApprove ? "Approve Failed" : "Deny Failed",
+            err instanceof Error ? err.message : String(err),
+          ),
+        );
+      }
       return true;
     }
 
@@ -450,6 +505,7 @@ export async function createCliRuntime(options: CliChannelOptions = {}): Promise
   }
 
   async function close(): Promise<void> {
+    await router.dispose();
     await socketClient.close();
     await supervisor.stop();
     memory.close();
@@ -473,14 +529,14 @@ export async function runCli(options: CliChannelOptions = {}): Promise<void> {
     await runtime.channel.sendCard(
       makeSystemCard(
         "Personal Agent CLI (Offline Triage Mode)",
-        "No LLM API key detected (DEEPSEEK_API_KEY / ANTHROPIC_API_KEY / OPENAI_API_KEY / GEMINI_API_KEY / OPENROUTER_API_KEY).\nCommands available: /slots, /recap, /tasks, /resume <taskId>, /sedna, /ledger <query>, /dispatch <pi|sedna> <goal>, /quit.",
+        "No LLM API key detected (DEEPSEEK_API_KEY / ANTHROPIC_API_KEY / OPENAI_API_KEY / GEMINI_API_KEY / OPENROUTER_API_KEY).\nCommands available: /slots, /recap, /tasks, /new, /compact, /approve <id>, /deny <id>, /resume <id>, /herdr, /sedna, /ledger <query>, /dispatch <pi|sedna|herdr> [agent] <goal>, /quit.",
       ),
     );
   } else {
     await runtime.channel.sendCard(
       makeSystemCard(
         "Personal Agent CLI Ready",
-        "Commands: /slots, /recap, /tasks, /resume <taskId>, /sedna, /ledger <query>, /dispatch <pi|sedna> <goal>, /quit.",
+        "Commands: /slots, /recap, /tasks, /new, /compact, /approve <id>, /deny <id>, /resume <id>, /herdr, /sedna, /ledger <query>, /dispatch <pi|sedna|herdr> [agent] <goal>, /quit.",
       ),
     );
   }

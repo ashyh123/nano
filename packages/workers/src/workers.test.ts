@@ -411,4 +411,106 @@ describe("PiWorker", () => {
     expect(receipt.verification.evidence).toContain("Completed refactoring via Codex");
     expect(receipt.fileTrails).toHaveLength(1);
   });
+
+  it("SednaWorker runs natural-language instructions in agentic mode and handles mid-loop handOff", async () => {
+    let callCount = 0;
+    const runner = new SednaRunner({
+      exec: async () => {
+        callCount += 1;
+        if (callCount === 1) {
+          return {
+            exitCode: 0,
+            stdout: JSON.stringify({
+              __pa_handoff__: true,
+              reason: "Sign in required",
+              spaceId: "sp-agentic",
+              tabId: "tab-9",
+            }),
+            stderr: "",
+          };
+        }
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({ resumed: true, items: 5 }),
+          stderr: "",
+        };
+      },
+    });
+
+    const worker = new SednaWorker({
+      runner,
+      agentRunner: async (input) => {
+        expect(input.skillGuide).toContain("Sedna");
+        const sednaRunTool = input.tools.find((t) => t.name === "sedna_run");
+        expect(sednaRunTool).toBeDefined();
+        if (sednaRunTool) {
+          const toolRes = await sednaRunTool.execute(
+            "tc-1",
+            {
+              sessionId: input.sessionId,
+              script: 'return await orbit.open("https://example.com");',
+            },
+            undefined,
+            undefined,
+            undefined as never,
+          );
+          expect((toolRes.details as { resumedAfterHandoff?: boolean }).resumedAfterHandoff).toBe(
+            true,
+          );
+        }
+        return {
+          ok: true,
+          summary: "Extracted 5 items after human sign-in",
+          evidence: "resumedAfterHandoff=true, items=5",
+          spaceId: "sp-agentic",
+        };
+      },
+    });
+
+    const { ctx, blocks, triggerResume } = makeCtx({ taskId: "sedna-agentic-1" });
+    const execPromise = worker.execute(
+      {
+        taskId: "sedna-agentic-1",
+        workerKind: "sedna",
+        goal: "Check dashboard items",
+        instructions: "Open the portal, sign in if needed, and count the dashboard items.",
+      },
+      ctx,
+    );
+
+    await new Promise((r) => setTimeout(r, 20));
+    expect(blocks).toHaveLength(1);
+    expect(blocks[0]?.blockKind).toBe("sedna_handoff");
+    triggerResume({ resumed: true });
+
+    const receipt = await execPromise;
+    expect(receipt.status).toBe("completed");
+    expect(receipt.summary).toContain("Extracted 5 items");
+    expect(receipt.artifacts[0]?.location).toBe("sp-agentic");
+  });
+
+  it("blocks and denies high-risk Sedna/Pi tasks when approval is rejected", async () => {
+    const sednaWorker = new SednaWorker({
+      runner: new SednaRunner({ exec: async () => ({ exitCode: 0, stdout: "ok", stderr: "" }) }),
+    });
+    const sednaCtx = makeCtx({ taskId: "deny-sedna-1" });
+    const sednaPromise = sednaWorker.execute(
+      {
+        taskId: "deny-sedna-1",
+        workerKind: "sedna",
+        goal: "Submit payment on checkout page",
+        instructions: "Click Pay Now to submit payment",
+      },
+      sednaCtx.ctx,
+    );
+
+    await new Promise((r) => setTimeout(r, 20));
+    expect(sednaCtx.blocks).toHaveLength(1);
+    expect(sednaCtx.blocks[0]?.blockKind).toBe("approval_required");
+    sednaCtx.triggerResume({ approved: false });
+
+    const deniedReceipt = await sednaPromise;
+    expect(deniedReceipt.status).toBe("failed");
+    expect(deniedReceipt.verification.evidence).toContain("denied");
+  });
 });

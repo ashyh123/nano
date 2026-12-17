@@ -1,15 +1,129 @@
+import fs from "node:fs";
+import path from "node:path";
+import {
+  AuthStorage,
+  createAgentSession,
+  ModelRegistry,
+  SessionManager,
+  type ToolDefinition,
+} from "@mariozechner/pi-coding-agent";
 import { type WorkerDoneReceipt, WorkerDoneReceiptSchema, type WorkerTaskSpec } from "@pa/protocol";
-import type { WorkerContext, WorkerRunner } from "@pa/supervisor";
+import {
+  type ApprovalPolicyConfig,
+  requestApprovalIfNeeded,
+  type WorkerContext,
+  type WorkerRunner,
+} from "@pa/supervisor";
+import { createSednaTools } from "./sedna-pi-extension.js";
 import { type SednaHandoffPayload, SednaRunner, type SednaRunResult } from "./sedna-runner.js";
+
+export interface SednaAgentRunInput {
+  taskId: string;
+  sessionId: string;
+  goal: string;
+  instructions: string;
+  skillGuide: string;
+  tools: ToolDefinition[];
+  signal?: AbortSignal;
+}
+
+export interface SednaAgentRunOutput {
+  ok: boolean;
+  summary: string;
+  evidence: string;
+  spaceId?: string;
+}
+
+export type SednaAgentRunner = (input: SednaAgentRunInput) => Promise<SednaAgentRunOutput>;
 
 export interface SednaWorkerOptions {
   runner?: SednaRunner;
+  agentRunner?: SednaAgentRunner;
+  approvalConfig?: ApprovalPolicyConfig;
   scriptBuilder?: (spec: WorkerTaskSpec) => string;
   verifyScriptBuilder?: (
     spec: WorkerTaskSpec,
     resumePayload: unknown,
     handOff: SednaHandoffPayload,
   ) => string;
+}
+
+export function loadSednaSkillGuide(cwd: string = process.cwd()): string {
+  const candidates = [
+    path.resolve(cwd, "skills/sedna-browser/SKILL.md"),
+    path.resolve(import.meta.dirname, "../../../skills/sedna-browser/SKILL.md"),
+  ];
+  for (const candidate of candidates) {
+    if (fs.existsSync(candidate)) {
+      return fs.readFileSync(candidate, "utf8");
+    }
+  }
+  return [
+    "# Sedna Browser Skill",
+    "Use sedna_run with sessionId to drive orbit.open / p.snapshot / p.read / p.click / p.fill.",
+    "Always call orbit.release() when temporary tabs are no longer needed.",
+    "On login/2FA/CAPTCHA/payment, call await orbit.handOff(reason).",
+  ].join("\n");
+}
+
+export function looksLikeRawJsScript(instructions: string): boolean {
+  const trimmed = instructions.trim();
+  if (!trimmed) return false;
+  return (
+    /^\s*await\s+/.test(trimmed) ||
+    /\borbit\./.test(trimmed) ||
+    /\bawait\s+p\./.test(trimmed) ||
+    /\b(const|let)\s+\w+\s*=/.test(trimmed) ||
+    /\breturn\s+/.test(trimmed) ||
+    /\(\s*(?:async\s*)?\(\s*\)\s*=>/.test(trimmed)
+  );
+}
+
+export async function defaultSednaAgentRunner(
+  input: SednaAgentRunInput,
+): Promise<SednaAgentRunOutput> {
+  const authStorage = AuthStorage.create();
+  const modelRegistry = ModelRegistry.create(authStorage);
+  const deepseekFlash = modelRegistry.find("deepseek", "deepseek-v4-flash");
+
+  const { session } = await createAgentSession({
+    cwd: process.cwd(),
+    authStorage,
+    modelRegistry,
+    ...(deepseekFlash ? { model: deepseekFlash, thinkingLevel: "off" as const } : {}),
+    noTools: "builtin",
+    customTools: input.tools,
+    sessionManager: SessionManager.inMemory(),
+  });
+
+  try {
+    const prompt = [
+      input.skillGuide,
+      "",
+      `You are the Sedna Browser Worker for session "${input.sessionId}".`,
+      `Always pass sessionId="${input.sessionId}" when calling sedna_run.`,
+      `Goal: ${input.goal}`,
+      `Instructions: ${input.instructions}`,
+      "When finished, summarize what you observed and verified.",
+    ].join("\n");
+
+    await session.prompt(prompt);
+    const text = session.getLastAssistantText() ?? "";
+    return {
+      ok: text.trim().length > 0,
+      summary: text.slice(0, 240) || `Agentic Sedna task completed in ${input.sessionId}`,
+      evidence: text || `Completed in session ${input.sessionId}`,
+    };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    return {
+      ok: false,
+      summary: `Agentic Sedna task failed: ${msg}`,
+      evidence: msg,
+    };
+  } finally {
+    session.dispose();
+  }
 }
 
 function defaultVerifyScript(): string {
@@ -36,6 +150,8 @@ function summarizeRunResult(result: SednaRunResult): string {
 export class SednaWorker implements WorkerRunner {
   readonly workerKind = "sedna" as const;
   private readonly runner: SednaRunner;
+  private readonly agentRunner?: SednaAgentRunner;
+  private readonly approvalConfig?: ApprovalPolicyConfig;
   private readonly scriptBuilder?: (spec: WorkerTaskSpec) => string;
   private readonly verifyScriptBuilder?: (
     spec: WorkerTaskSpec,
@@ -45,6 +161,8 @@ export class SednaWorker implements WorkerRunner {
 
   constructor(options: SednaWorkerOptions = {}) {
     this.runner = options.runner ?? new SednaRunner();
+    this.agentRunner = options.agentRunner;
+    this.approvalConfig = options.approvalConfig;
     this.scriptBuilder = options.scriptBuilder;
     this.verifyScriptBuilder = options.verifyScriptBuilder;
   }
@@ -75,10 +193,103 @@ export class SednaWorker implements WorkerRunner {
     return defaultVerifyScript();
   }
 
+  private shouldUseScriptMode(spec: WorkerTaskSpec): boolean {
+    if (typeof spec.metadata?.sednaScript === "string" && spec.metadata.sednaScript.trim()) {
+      return true;
+    }
+    if (spec.metadata?.mode === "script") return true;
+    if (spec.metadata?.mode === "agentic") return false;
+    if (this.scriptBuilder) return true;
+    if (!this.agentRunner && looksLikeRawJsScript(spec.instructions)) {
+      return true;
+    }
+    return false;
+  }
+
   async execute(spec: WorkerTaskSpec, ctx: WorkerContext): Promise<WorkerDoneReceipt> {
     const sessionId = ctx.sednaSessionId ?? spec.sednaSessionId ?? `pa-${spec.taskId}`;
 
     ctx.emitState("starting", `Initializing Sedna session ${sessionId}`);
+
+    const approval = await requestApprovalIfNeeded(
+      ctx,
+      {
+        kind: "browser",
+        summary: spec.goal,
+        detail: spec.instructions,
+      },
+      this.approvalConfig,
+    );
+    if (!approval.approved) {
+      return WorkerDoneReceiptSchema.parse({
+        taskId: spec.taskId,
+        workerKind: "sedna",
+        status: "failed",
+        summary: `Sedna task denied by approval policy: ${spec.goal}`,
+        artifacts: [],
+        verification: {
+          passed: false,
+          evidence: "Action denied by user approval policy",
+        },
+        fileTrails: [],
+        nextActions: ["Re-dispatch with explicit user approval if intended."],
+      });
+    }
+
+    if (!this.shouldUseScriptMode(spec)) {
+      ctx.emitState("running", `Starting agentic Sedna browser loop in ${sessionId}`);
+      const tools = createSednaTools(this.runner, {
+        defaultSessionId: sessionId,
+        onHandOff: async (handOff) => {
+          const spaceId = handOff.spaceId ?? spec.sednaSpace;
+          ctx.emitBlock({
+            blockKind: "sedna_handoff",
+            reason: handOff.reason,
+            ...(spaceId !== undefined ? { spaceId } : {}),
+            ...(handOff.tabId !== undefined ? { tabId: handOff.tabId } : {}),
+            resumeHint: handOff.resumeHint,
+          });
+          const resumePayload = await ctx.waitForResume();
+          ctx.emitState("resumed", `Resumed Sedna session ${sessionId} after human handoff`);
+          const verifyScript = this.buildVerifyScript(spec, resumePayload, handOff);
+          return this.runner.run(sessionId, verifyScript, {
+            timeoutMs: spec.timeoutMs,
+            signal: ctx.signal,
+          });
+        },
+      });
+
+      const runAgent = this.agentRunner ?? defaultSednaAgentRunner;
+      const agentOut = await runAgent({
+        taskId: spec.taskId,
+        sessionId,
+        goal: spec.goal,
+        instructions: spec.instructions,
+        skillGuide: loadSednaSkillGuide(spec.cwd),
+        tools,
+        signal: ctx.signal,
+      });
+
+      return WorkerDoneReceiptSchema.parse({
+        taskId: spec.taskId,
+        workerKind: "sedna",
+        status: agentOut.ok ? "completed" : "failed",
+        summary: agentOut.summary,
+        artifacts: [
+          {
+            kind: "sedna_space",
+            location: agentOut.spaceId ?? spec.sednaSpace ?? sessionId,
+            description: `Sedna isolated session ${sessionId}`,
+          },
+        ],
+        verification: {
+          passed: agentOut.ok,
+          evidence: agentOut.evidence,
+        },
+        fileTrails: [],
+        nextActions: agentOut.ok ? [] : ["Check Sedna status and retry"],
+      });
+    }
 
     const script = this.buildScript(spec);
     ctx.emitState("running", `Executing Sedna workflow in session ${sessionId}`);
