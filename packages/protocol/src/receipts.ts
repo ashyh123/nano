@@ -1,11 +1,15 @@
 import { z } from "zod";
 
-export const WorkerKindSchema = z.enum(["pi", "sedna", "headless"]);
+export const WorkerKindSchema = z.enum(["pi", "sedna", "headless", "herdr"]);
 export type WorkerKind = z.infer<typeof WorkerKindSchema>;
+
+export const HerdrAgentKindSchema = z.enum(["gemini", "codex", "devin", "pi", "agy"]);
+export type HerdrAgentKind = z.infer<typeof HerdrAgentKindSchema>;
 
 export const WorkerTaskSpecSchema = z.object({
   taskId: z.string().min(1),
   workerKind: WorkerKindSchema,
+  herdrAgent: HerdrAgentKindSchema.optional(),
   goal: z.string().min(1),
   instructions: z.string().min(1),
   cwd: z.string().optional(),

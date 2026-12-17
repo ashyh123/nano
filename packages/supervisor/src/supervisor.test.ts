@@ -307,6 +307,51 @@ describe("sedna-space", () => {
     expect(ctx.available).toBe(true);
     expect(ctx.raw).toEqual({ spaces: [{ id: "sp-1", name: "Default" }] });
   });
+
+  it("checks installed agent CLIs and executes Herdr agent pane commands", async () => {
+    const calls: string[][] = [];
+    const adapter = new HerdrAdapter({
+      env: { HERDR_ENV: "1" },
+      exec: async (file, args) => {
+        calls.push([file, ...args]);
+        if (file === "which") {
+          const bin = args[0];
+          return {
+            stdout:
+              bin === "gemini" || bin === "codex" || bin === "devin"
+                ? `/usr/local/bin/${bin}\n`
+                : "",
+            stderr: "",
+          };
+        }
+        if (args[0] === "pane" && args[1] === "split") {
+          return { stdout: JSON.stringify({ result: { pane: { pane_id: "w1:p2" } } }), stderr: "" };
+        }
+        return { stdout: "ok", stderr: "" };
+      },
+    });
+
+    const checks = await adapter.checkInstalledAgents(["gemini", "codex", "devin"]);
+    expect(checks).toEqual([
+      { kind: "gemini", installed: true, path: "/usr/local/bin/gemini" },
+      { kind: "codex", installed: true, path: "/usr/local/bin/codex" },
+      { kind: "devin", installed: true, path: "/usr/local/bin/devin" },
+    ]);
+
+    const paneId = await adapter.splitPane({ cwd: "/tmp/repo", direction: "right" });
+    expect(paneId).toBe("w1:p2");
+    await adapter.startAgent("pa-codex-1", "codex", paneId);
+    await adapter.promptAgent("pa-codex-1", "Fix bug");
+    await adapter.readAgent("pa-codex-1");
+
+    expect(
+      calls.some((c) => c.includes("agent") && c.includes("start") && c.includes("codex")),
+    ).toBe(true);
+    expect(
+      calls.some((c) => c.includes("agent") && c.includes("prompt") && c.includes("--wait")),
+    ).toBe(true);
+    expect(calls.some((c) => c.includes("agent") && c.includes("read"))).toBe(true);
+  });
 });
 
 async function viWaitFor(predicate: () => boolean, timeoutMs = 2000): Promise<void> {

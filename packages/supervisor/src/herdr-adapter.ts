@@ -1,6 +1,7 @@
 import { execFile } from "node:child_process";
 import path from "node:path";
 import { promisify } from "node:util";
+import type { HerdrAgentKind } from "@pa/protocol";
 import {
   createWorktree as createGitWorktree,
   removeWorktree as removeGitWorktree,
@@ -31,6 +32,12 @@ export interface HerdrStatus {
   available: boolean;
   insideHerdr: boolean;
   raw?: unknown;
+}
+
+export interface InstalledAgentCheck {
+  kind: HerdrAgentKind;
+  installed: boolean;
+  path?: string;
 }
 
 export class HerdrAdapter {
@@ -198,5 +205,99 @@ export class HerdrAdapter {
       env: this.env,
     });
     return stdout;
+  }
+
+  async integrationStatus(): Promise<string> {
+    const { stdout } = await this.exec(this.herdrBin, ["integration", "status"], {
+      env: this.env,
+      timeout: 5000,
+    });
+    return stdout;
+  }
+
+  async splitPane(options: { cwd?: string; direction?: "right" | "down" } = {}): Promise<string> {
+    if (!this.isInsideHerdr()) {
+      throw new Error("Herdr pane split requires HERDR_ENV=1");
+    }
+    const args = ["pane", "split", "--current", "--no-focus"];
+    if (options.direction) {
+      args.push("--direction", options.direction);
+    }
+    if (options.cwd) {
+      args.push("--cwd", options.cwd);
+    }
+    const { stdout } = await this.exec(this.herdrBin, args, { env: this.env });
+    try {
+      const parsed = JSON.parse(stdout) as {
+        result?: { pane?: { pane_id?: string; id?: string } };
+      };
+      const paneId = parsed.result?.pane?.pane_id ?? parsed.result?.pane?.id;
+      if (paneId) return paneId;
+    } catch {
+      // Fall back to trimmed stdout
+    }
+    return stdout.trim();
+  }
+
+  async startAgent(
+    name: string,
+    kind: HerdrAgentKind,
+    paneId: string,
+    timeoutMs = 30_000,
+  ): Promise<string> {
+    if (!this.isInsideHerdr()) {
+      throw new Error("Herdr agent start requires HERDR_ENV=1");
+    }
+    const { stdout } = await this.exec(
+      this.herdrBin,
+      ["agent", "start", name, "--kind", kind, "--pane", paneId, "--timeout", String(timeoutMs)],
+      { env: this.env, timeout: timeoutMs + 5000 },
+    );
+    return stdout;
+  }
+
+  async promptAgent(target: string, text: string, timeoutMs = 120_000): Promise<string> {
+    if (!this.isInsideHerdr()) {
+      throw new Error("Herdr agent prompt requires HERDR_ENV=1");
+    }
+    const { stdout } = await this.exec(
+      this.herdrBin,
+      ["agent", "prompt", target, text, "--wait", "--timeout", String(timeoutMs)],
+      { env: this.env, timeout: timeoutMs + 5000 },
+    );
+    return stdout;
+  }
+
+  async readAgent(target: string): Promise<string> {
+    if (!this.isInsideHerdr()) {
+      throw new Error("Herdr agent read requires HERDR_ENV=1");
+    }
+    const { stdout } = await this.exec(this.herdrBin, ["agent", "read", target], {
+      env: this.env,
+    });
+    return stdout;
+  }
+
+  async checkInstalledAgents(
+    kinds: HerdrAgentKind[] = ["gemini", "codex", "devin", "pi", "agy"],
+  ): Promise<InstalledAgentCheck[]> {
+    const results: InstalledAgentCheck[] = [];
+    for (const kind of kinds) {
+      try {
+        const { stdout } = await this.exec("which", [kind], {
+          env: this.env,
+          timeout: 2000,
+        });
+        const binPath = stdout.trim();
+        results.push({
+          kind,
+          installed: binPath.length > 0,
+          path: binPath || undefined,
+        });
+      } catch {
+        results.push({ kind, installed: false });
+      }
+    }
+    return results;
   }
 }

@@ -19,6 +19,7 @@ import type {
   RecordCompactionResult,
 } from "@pa/memory";
 import {
+  type HerdrAgentKind,
   type LayeredCard,
   LayeredCardSchema,
   type MemoryProvenance,
@@ -466,14 +467,25 @@ export class ThinRouter {
     const dispatchWorkerTool = defineTool({
       name: "dispatch_worker",
       label: "Dispatch Worker",
-      description: "Dispatch an asynchronous background worker task via TaskSupervisor.",
+      description:
+        "Dispatch an asynchronous background worker task via TaskSupervisor (supports pi, sedna, headless, and herdr for gemini/codex/devin).",
       parameters: Type.Object({
         taskId: Type.Optional(Type.String()),
         workerKind: Type.Union([
           Type.Literal("pi"),
           Type.Literal("sedna"),
           Type.Literal("headless"),
+          Type.Literal("herdr"),
         ]),
+        herdrAgent: Type.Optional(
+          Type.Union([
+            Type.Literal("gemini"),
+            Type.Literal("codex"),
+            Type.Literal("devin"),
+            Type.Literal("pi"),
+            Type.Literal("agy"),
+          ]),
+        ),
         goal: Type.String({ description: "High-level task goal" }),
         instructions: Type.String({ description: "Detailed worker instructions" }),
         cwd: Type.Optional(Type.String()),
@@ -488,6 +500,7 @@ export class ThinRouter {
         const spec: WorkerTaskSpec = {
           taskId,
           workerKind: params.workerKind as WorkerKind,
+          herdrAgent: params.herdrAgent as HerdrAgentKind | undefined,
           goal: params.goal,
           instructions: params.instructions,
           cwd: params.cwd,

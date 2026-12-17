@@ -155,7 +155,7 @@ export class TaskSupervisor {
     }
 
     let worktree: HerdrWorktreeResult | undefined;
-    if (spec.workerKind === "pi" && spec.repoRoot) {
+    if ((spec.workerKind === "pi" || spec.workerKind === "herdr") && spec.repoRoot) {
       worktree = await this.herdr.createWorktree(spec.repoRoot, spec.taskId, spec.branchBase);
     }
 

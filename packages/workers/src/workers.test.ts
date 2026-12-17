@@ -1,9 +1,10 @@
 import type { ExtensionAPI, ToolDefinition } from "@mariozechner/pi-coding-agent";
 import { WorkerDoneReceiptSchema, type WorkerTaskSpec } from "@pa/protocol";
-import type { WorkerContext } from "@pa/supervisor";
+import { HerdrAdapter, type WorkerContext } from "@pa/supervisor";
 import { describe, expect, it } from "vitest";
 import {
   type ExecFn,
+  HerdrAgentWorker,
   PA_LEDGER_GUIDANCE,
   type PiSessionRunInput,
   PiWorker,
@@ -346,5 +347,68 @@ describe("PiWorker", () => {
     expect(receipt.artifacts.some((a) => a.kind === "file" && a.location === "src/app.ts")).toBe(
       true,
     );
+  });
+
+  it("HerdrAgentWorker dispatches gemini/codex/devin, handles blocked state, and collects fileTrails", async () => {
+    const herdr = new HerdrAdapter({
+      env: { HERDR_ENV: "1" },
+      exec: async (_file, args) => {
+        if (args[0] === "status") {
+          return { stdout: JSON.stringify({ server: { running: true } }), stderr: "" };
+        }
+        if (args[0] === "pane" && args[1] === "split") {
+          return { stdout: JSON.stringify({ result: { pane: { pane_id: "w1:p9" } } }), stderr: "" };
+        }
+        if (args[0] === "agent" && args[1] === "prompt") {
+          return { stdout: "Agent state: blocked awaiting approval", stderr: "" };
+        }
+        if (args[0] === "agent" && args[1] === "read") {
+          return { stdout: "Completed refactoring via Codex", stderr: "" };
+        }
+        return { stdout: "", stderr: "" };
+      },
+    });
+
+    const exec: ExecFn = async (_cmd, args) => {
+      if (args.includes("--is-inside-work-tree")) {
+        return { exitCode: 0, stdout: "true\n", stderr: "" };
+      }
+      if (args.includes("--porcelain")) {
+        return { exitCode: 0, stdout: " M packages/router/src/router.ts\n", stderr: "" };
+      }
+      if (args.includes("--stat")) {
+        return { exitCode: 0, stdout: " packages/router/src/router.ts | 4 ++--\n", stderr: "" };
+      }
+      return { exitCode: 0, stdout: "", stderr: "" };
+    };
+
+    const worker = new HerdrAgentWorker({ herdr, exec });
+    const { ctx, states, blocks, triggerResume } = makeCtx({
+      taskId: "herdr-1",
+      worktreePath: "/tmp/wt-herdr-1",
+    });
+
+    const execPromise = worker.execute(
+      {
+        taskId: "herdr-1",
+        workerKind: "herdr",
+        herdrAgent: "codex",
+        goal: "Refactor router",
+        instructions: "Update router tools",
+      },
+      ctx,
+    );
+
+    await new Promise((r) => setTimeout(r, 20));
+    expect(blocks).toHaveLength(1);
+    expect(blocks[0]?.blockKind).toBe("herdr_blocked");
+    triggerResume();
+
+    const receipt = await execPromise;
+    expect(states.map((s) => s.phase)).toEqual(["starting", "running", "verifying"]);
+    expect(receipt.workerKind).toBe("herdr");
+    expect(receipt.status).toBe("completed");
+    expect(receipt.verification.evidence).toContain("Completed refactoring via Codex");
+    expect(receipt.fileTrails).toHaveLength(1);
   });
 });

@@ -5,6 +5,7 @@ import readline from "node:readline";
 import { pathToFileURL } from "node:url";
 import { MemoryStore } from "@pa/memory";
 import {
+  type HerdrAgentKind,
   type LayeredCard,
   LayeredCardSchema,
   type MemoryProvenance,
@@ -12,8 +13,8 @@ import {
   type WorkerKind,
 } from "@pa/protocol";
 import { hasConfiguredLlmKey, ThinRouter } from "@pa/router";
-import { defaultSocketPath, SocketBusClient, TaskSupervisor } from "@pa/supervisor";
-import { PiWorker, SednaRunner, SednaWorker } from "@pa/workers";
+import { defaultSocketPath, HerdrAdapter, SocketBusClient, TaskSupervisor } from "@pa/supervisor";
+import { HerdrAgentWorker, PiWorker, SednaRunner, SednaWorker } from "@pa/workers";
 import type { ChannelAdapter, ChannelInboundMessage, ChannelMessageHandler } from "./adapter.js";
 import { formatLayeredCard } from "./formatter.js";
 
@@ -123,12 +124,15 @@ export async function createCliRuntime(options: CliChannelOptions = {}): Promise
   const socketPath = options.socketPath ?? defaultSocketPath("pa-cli");
 
   const memory = new MemoryStore({ dbPath, l0Dir });
+  const herdr = new HerdrAdapter();
   const supervisor = new TaskSupervisor({
     socketPath,
     ledger: memory.l3,
+    herdr,
   });
   supervisor.registerRunner("pi", new PiWorker());
   supervisor.registerRunner("sedna", new SednaWorker());
+  supervisor.registerRunner("herdr", new HerdrAgentWorker({ herdr }));
   await supervisor.start();
 
   const channel = new CliChannel({
@@ -330,20 +334,73 @@ export async function createCliRuntime(options: CliChannelOptions = {}): Promise
       return true;
     }
 
+    if (line === "/herdr") {
+      try {
+        const [st, agents, intStatus] = await Promise.all([
+          herdr.status(),
+          herdr.checkInstalledAgents(["gemini", "codex", "devin", "pi", "agy"]),
+          herdr.integrationStatus().catch(() => "(unavailable)"),
+        ]);
+        const agentLines = agents
+          .map((a) => `  - ${a.kind}: ${a.installed ? `installed (${a.path})` : "missing"}`)
+          .join("\n");
+        await channel.sendCard(
+          makeSystemCard(
+            "Herdr Status & Subscriptions",
+            [
+              `Herdr Server Available: ${st.available} (HERDR_ENV=${st.insideHerdr ? "1" : "unset"})`,
+              "Subscriptions / CLIs:",
+              agentLines,
+              "Integrations:",
+              intStatus.trim(),
+            ].join("\n"),
+          ),
+        );
+      } catch (err) {
+        await channel.sendCard(
+          makeSystemCard("Herdr Unavailable", err instanceof Error ? err.message : String(err)),
+        );
+      }
+      return true;
+    }
+
     if (line.startsWith("/dispatch ")) {
       const rest = line.slice("/dispatch ".length).trim();
       const spaceIdx = rest.indexOf(" ");
       if (spaceIdx === -1) {
-        await channel.sendCard(makeSystemCard("Usage", "/dispatch <pi|sedna> <goal>"));
+        await channel.sendCard(
+          makeSystemCard("Usage", "/dispatch <pi|sedna|herdr> [gemini|codex|devin] <goal>"),
+        );
         return true;
       }
       const kind = rest.slice(0, spaceIdx).trim() as WorkerKind;
-      const goal = rest.slice(spaceIdx + 1).trim();
-      if (kind !== "pi" && kind !== "sedna") {
+      let goal = rest.slice(spaceIdx + 1).trim();
+      let herdrAgent: HerdrAgentKind | undefined;
+      if (kind === "herdr") {
+        const nextSpace = goal.indexOf(" ");
+        const maybeAgent = nextSpace === -1 ? goal : goal.slice(0, nextSpace);
+        if (
+          maybeAgent === "gemini" ||
+          maybeAgent === "codex" ||
+          maybeAgent === "devin" ||
+          maybeAgent === "pi" ||
+          maybeAgent === "agy"
+        ) {
+          herdrAgent = maybeAgent;
+          goal = nextSpace === -1 ? "" : goal.slice(nextSpace + 1).trim();
+        }
+        if (!goal) {
+          await channel.sendCard(
+            makeSystemCard("Usage", "/dispatch herdr <gemini|codex|devin> <goal>"),
+          );
+          return true;
+        }
+      }
+      if (kind !== "pi" && kind !== "sedna" && kind !== "herdr") {
         await channel.sendCard(
           makeSystemCard(
             "Invalid Worker",
-            `Unsupported workerKind "${kind}". Use "pi" or "sedna".`,
+            `Unsupported workerKind "${kind}". Use "pi", "sedna", or "herdr".`,
           ),
         );
         return true;
@@ -352,6 +409,7 @@ export async function createCliRuntime(options: CliChannelOptions = {}): Promise
       const record = await supervisor.dispatch({
         taskId,
         workerKind: kind,
+        ...(herdrAgent ? { herdrAgent } : {}),
         goal,
         instructions: goal,
         cwd: process.cwd(),

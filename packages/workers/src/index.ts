@@ -1,3 +1,4 @@
+export * from "./herdr-agent-worker.js";
 export * from "./pi-worker.js";
 export * from "./sedna-pi-extension.js";
 export * from "./sedna-runner.js";
