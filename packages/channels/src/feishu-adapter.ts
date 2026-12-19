@@ -21,13 +21,6 @@ const FEISHU_HEADER_TEMPLATES: Record<CardKind, string> = {
   memory: "green",
 };
 
-const FEISHU_CARD_LABELS: Record<CardKind, string> = {
-  dialogue: "[Dialogue]",
-  task: "[Task]",
-  system: "[System]",
-  memory: "[Memory]",
-};
-
 const FeishuTokenResponseSchema = z.object({
   code: z.number(),
   msg: z.string().optional(),
@@ -282,42 +275,87 @@ function parseFeishuTimestamp(raw?: string | number | null): string {
 }
 
 /**
+ * Strips raw Markdown syntax that Feishu plain `text` messages do not render.
+ */
+export function formatFeishuPlainText(body: string): string {
+  const lines = body.replace(/\r\n/g, "\n").split("\n");
+  const out: string[] = [];
+  let inCodeBlock = false;
+
+  for (const rawLine of lines) {
+    if (rawLine.trimStart().startsWith("```")) {
+      inCodeBlock = !inCodeBlock;
+      continue;
+    }
+    if (inCodeBlock) {
+      out.push(rawLine);
+      continue;
+    }
+
+    let line = rawLine;
+    // Strip heading markers (# / ## / ### ...)
+    line = line.replace(/^\s{0,3}#{1,6}\s+/, "");
+    // Convert markdown bullets (- / *) to clean dot bullets
+    line = line.replace(/^(\s*)[-*]\s+/, "$1• ");
+    // Strip inline bold/code markers while preserving inner text
+    line = line.replace(/\*\*([^*]+)\*\*/g, "$1");
+    line = line.replace(/__([^_]+)__/g, "$1");
+    line = line.replace(/`([^`]+)`/g, "$1");
+    out.push(line);
+  }
+
+  return out
+    .join("\n")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+}
+
+/**
+ * Converts Markdown headings unsupported by Feishu interactive card markdown
+ * into bold lines so card content renders cleanly.
+ */
+export function sanitizeFeishuCardMarkdown(body: string): string {
+  const lines = body.replace(/\r\n/g, "\n").split("\n");
+  const out: string[] = [];
+  let inCodeBlock = false;
+
+  for (const rawLine of lines) {
+    if (rawLine.trimStart().startsWith("```")) {
+      inCodeBlock = !inCodeBlock;
+      out.push(rawLine);
+      continue;
+    }
+    if (inCodeBlock) {
+      out.push(rawLine);
+      continue;
+    }
+    const headingMatch = rawLine.match(/^\s{0,3}#{1,6}\s+(.+?)\s*#*$/);
+    if (headingMatch?.[1]) {
+      out.push(`**${headingMatch[1]}**`);
+      continue;
+    }
+    out.push(rawLine);
+  }
+
+  return out.join("\n").trim();
+}
+
+/**
  * Formats a `LayeredCard` as a Feishu interactive card payload.
  */
 export function formatFeishuInteractiveCard(card: LayeredCard): Record<string, unknown> {
-  const metaParts: string[] = [];
-  if (card.taskId) {
-    metaParts.push(`task=${card.taskId}`);
-  }
-  if (card.status) {
-    metaParts.push(`status=${card.status}`);
-  }
-  const metaSuffix = metaParts.length > 0 ? ` (${metaParts.join(", ")})` : "";
-  const titleText = `${FEISHU_CARD_LABELS[card.kind]} ${card.title}${metaSuffix}`;
+  const statusSuffix =
+    card.status && !card.title.toLowerCase().includes(card.status.toLowerCase())
+      ? ` (${card.status})`
+      : "";
+  const titleText = `${card.title}${statusSuffix}`;
 
   const elements: Record<string, unknown>[] = [];
-  if (card.body.trim().length > 0) {
+  const cleanedBody = sanitizeFeishuCardMarkdown(card.body);
+  if (cleanedBody.length > 0) {
     elements.push({
       tag: "markdown",
-      content: card.body,
-    });
-  }
-
-  if (card.provenance.length > 0) {
-    const provenanceSummary = card.provenance
-      .map((item) => {
-        const scoreText = typeof item.score === "number" ? `, score=${item.score.toFixed(3)}` : "";
-        return `[${item.layer}] ${item.label} (ref=${item.refId}${scoreText})`;
-      })
-      .join("; ");
-    elements.push({
-      tag: "note",
-      elements: [
-        {
-          tag: "plain_text",
-          content: `Provenance: ${provenanceSummary}`,
-        },
-      ],
+      content: cleanedBody,
     });
   }
 
@@ -491,7 +529,12 @@ export class FeishuAdapter implements ChannelAdapter {
     }
 
     const token = await this.getTenantAccessToken();
-    const interactiveCard = formatFeishuInteractiveCard(card);
+    const sendAsPlainText =
+      card.kind === "dialogue" && (!card.actions || card.actions.length === 0);
+    const msgType = sendAsPlainText ? "text" : "interactive";
+    const payloadContent = sendAsPlainText
+      ? { text: formatFeishuPlainText(card.body) }
+      : formatFeishuInteractiveCard(card);
     const resolvedReceiveIdType: FeishuReceiveIdType = targetReceiveId.startsWith("ou_")
       ? "open_id"
       : targetReceiveId.startsWith("oc_")
@@ -509,8 +552,8 @@ export class FeishuAdapter implements ChannelAdapter {
         },
         body: JSON.stringify({
           receive_id: targetReceiveId,
-          msg_type: "interactive",
-          content: JSON.stringify(interactiveCard),
+          msg_type: msgType,
+          content: JSON.stringify(payloadContent),
         }),
       });
     } catch (err) {

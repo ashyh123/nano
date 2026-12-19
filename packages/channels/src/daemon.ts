@@ -1014,6 +1014,9 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
     try {
       const result = await router.handleMessage(line);
       for (const card of result.cards) {
+        if (card.kind === "memory" && card.title === "Memory Provenance") {
+          continue;
+        }
         await reply(card);
       }
     } catch (err) {

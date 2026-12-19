@@ -11,6 +11,8 @@ import {
   FeishuAdapter,
   type FeishuWsClientFactory,
   formatFeishuInteractiveCard,
+  formatFeishuPlainText,
+  sanitizeFeishuCardMarkdown,
 } from "./feishu-adapter.js";
 import { formatTelegramCard, TelegramAdapter } from "./telegram-adapter.js";
 
@@ -373,7 +375,7 @@ describe("FeishuAdapter", () => {
     vi.useRealTimers();
   });
 
-  it("formats interactive cards with color-coded header templates, markdown body, and provenance note", () => {
+  it("formats interactive cards with clean titles, converted headings, and no raw provenance dump", () => {
     const expectations: Array<[LayeredCard["kind"], string]> = [
       ["dialogue", "blue"],
       ["task", "purple"],
@@ -386,7 +388,9 @@ describe("FeishuAdapter", () => {
         makeCard({
           kind,
           title: `Card ${kind}`,
-          body: "**bold** content",
+          taskId: "task-123",
+          status: "completed",
+          body: "## Summary\n**bold** content",
           provenance: [
             {
               layer: "L2_RECAP",
@@ -403,15 +407,44 @@ describe("FeishuAdapter", () => {
         }),
       );
 
-      expect(card.header).toMatchObject({ template });
+      expect(card.header).toEqual({
+        template,
+        title: { tag: "plain_text", content: `Card ${kind} (completed)` },
+      });
       const elements = card.elements as Array<Record<string, unknown>>;
-      expect(elements[0]).toEqual({ tag: "markdown", content: "**bold** content" });
-      expect(elements[1]).toMatchObject({ tag: "note" });
-      expect(JSON.stringify(elements[1])).toContain("[L2_RECAP] rolling recap");
+      expect(elements[0]).toEqual({ tag: "markdown", content: "**Summary**\n**bold** content" });
+      expect(JSON.stringify(elements)).not.toContain("Provenance:");
+      expect(JSON.stringify(elements)).not.toContain("[L2_RECAP]");
       if (kind === "task") {
-        expect(elements[2]).toMatchObject({ tag: "action" });
+        expect(elements[1]).toMatchObject({ tag: "action" });
+      } else {
+        expect(elements).toHaveLength(1);
       }
     }
+
+    expect(sanitizeFeishuCardMarkdown("# H1\n```md\n# keep\n```\n### H3")).toBe(
+      "**H1**\n```md\n# keep\n```\n**H3**",
+    );
+  });
+
+  it("formats plain text dialogue replies without raw markdown syntax", () => {
+    const input = [
+      "## 总结",
+      "- 已经记下 `task-123` 和 **重要约定**",
+      "* 顺便加上 __高亮__",
+      "",
+      "",
+      "",
+      "```ts",
+      "const x = `keep`;",
+      "```",
+    ].join("\n");
+
+    expect(formatFeishuPlainText(input)).toBe(
+      ["总结", "• 已经记下 task-123 和 重要约定", "• 顺便加上 高亮", "", "const x = `keep`;"].join(
+        "\n",
+      ),
+    );
   });
 
   it("caches tenant_access_token across sends and refreshes after expiry", async () => {
@@ -449,7 +482,7 @@ describe("FeishuAdapter", () => {
       fetchImpl: fetchMock,
     });
 
-    await adapter.sendCard(makeCard({ title: "First" }));
+    await adapter.sendCard(makeCard({ title: "First", body: "已记下 `hello` 和 **重点**" }));
     await adapter.sendCard(makeCard({ title: "Second", kind: "task" }), "oc_chat_2");
 
     expect(tokenCalls).toBe(1);
@@ -458,13 +491,20 @@ describe("FeishuAdapter", () => {
       "https://feishu.test.local/open-apis/im/v1/messages?receive_id_type=chat_id",
     );
     expect(messageCalls[0]?.auth).toBe("Bearer cached-token-1");
+    expect(messageCalls[0]?.body.msg_type).toBe("text");
+    expect(JSON.parse(String(messageCalls[0]?.body.content))).toEqual({
+      text: "已记下 hello 和 重点",
+    });
     expect(messageCalls[1]?.body.receive_id).toBe("oc_chat_2");
     expect(messageCalls[1]?.body.msg_type).toBe("interactive");
     const cardPayload = JSON.parse(String(messageCalls[1]?.body.content)) as Record<
       string,
       unknown
     >;
-    expect(cardPayload.header).toMatchObject({ template: "purple" });
+    expect(cardPayload.header).toMatchObject({
+      template: "purple",
+      title: { tag: "plain_text", content: "Second" },
+    });
 
     // Advance past 120s minus 10% buffer (108s)
     await vi.advanceTimersByTimeAsync(110_000);
@@ -1193,6 +1233,114 @@ describe("FeishuAdapter", () => {
       });
       expect(sentTargets).toEqual(["oc_origin_7"]);
     } finally {
+      await runtime.stop();
+      if (fs.existsSync(sockPath)) {
+        fs.rmSync(sockPath, { force: true });
+      }
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("suppresses Memory Provenance cards on Feishu IM while sending plain-text dialogue replies", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pa-daemon-feishu-quiet-"));
+    const sockPath = path.join("/tmp", `pa-fq-${process.pid}-${Date.now()}.sock`);
+    const l0Dir = path.join(tmpDir, "data", "l0");
+    fs.mkdirSync(l0Dir, { recursive: true });
+    fs.writeFileSync(path.join(l0Dir, "identity.md"), "# Identity\nNano", "utf8");
+    fs.writeFileSync(path.join(l0Dir, "profile.md"), "# Profile\nTest", "utf8");
+    fs.writeFileSync(path.join(l0Dir, "rules.md"), "# Rules\nTest", "utf8");
+
+    const prevKey = process.env.DEEPSEEK_API_KEY;
+    process.env.DEEPSEEK_API_KEY = "test-key-quiet";
+    const sentMessages: Array<{ msgType: string; content: string }> = [];
+    const emittedCards: LayeredCard[] = [];
+
+    const fetchMock: typeof fetch = async (input, init) => {
+      const url = String(input);
+      if (url.endsWith("/open-apis/auth/v3/tenant_access_token/internal")) {
+        return jsonResponse({ code: 0, tenant_access_token: "q-tok", expire: 3600 });
+      }
+      const body = JSON.parse(String(init?.body ?? "{}")) as {
+        msg_type: string;
+        content: string;
+      };
+      sentMessages.push({ msgType: body.msg_type, content: body.content });
+      return jsonResponse({ code: 0, data: { message_id: "om_q" } });
+    };
+
+    const runtime = await createDaemonRuntime({
+      dataDir: path.join(tmpDir, "data"),
+      socketPath: sockPath,
+      startImAdapters: false,
+      onCard: (card) => emittedCards.push(card),
+      feishu: {
+        appId: "cli_daemon_quiet",
+        appSecret: "daemon-secret",
+        apiBaseUrl: "https://feishu.test.local",
+        fetchImpl: fetchMock,
+        wsClientFactory: () => ({ start: vi.fn(async () => {}), close: vi.fn() }),
+      },
+    });
+
+    try {
+      const dialogueCard = makeCard({
+        kind: "dialogue",
+        title: "Router Reply",
+        body: "好的，有结果我会直接告诉你。",
+      });
+      const provenanceCard = makeCard({
+        id: "card-prov",
+        kind: "memory",
+        title: "Memory Provenance",
+        body: "Grounded on 1 memory reference(s).",
+        provenance: [
+          {
+            layer: "L1_SLOT",
+            refId: "pending.tasks.notify_user",
+            label: "notify_user",
+            timestamp: "2026-12-19T12:00:00.000Z",
+          },
+        ],
+      });
+      vi.spyOn(runtime.router, "handleMessage").mockImplementationOnce(async () => {
+        emittedCards.push(dialogueCard, provenanceCard);
+        return {
+          reply: dialogueCard.body,
+          cards: [dialogueCard, provenanceCard],
+          provenance: provenanceCard.provenance,
+          dispatchedTaskIds: [],
+          systemPromptPrefix: "",
+          systemPrompt: "",
+          l0Sha256: "test-sha256",
+        };
+      });
+
+      await runtime.feishu?.handleWebhookEvent({
+        header: { event_id: "e-q1", event_type: "im.message.receive_v1" },
+        event: {
+          sender: { sender_id: { open_id: "ou_q1" } },
+          message: {
+            message_id: "om_q1",
+            chat_id: "oc_quiet_1",
+            message_type: "text",
+            content: JSON.stringify({ text: "以后有结果告诉我" }),
+          },
+        },
+      });
+
+      expect(emittedCards.some((c) => c.title === "Memory Provenance")).toBe(true);
+      expect(sentMessages).toEqual([
+        {
+          msgType: "text",
+          content: JSON.stringify({ text: "好的，有结果我会直接告诉你。" }),
+        },
+      ]);
+    } finally {
+      if (prevKey === undefined) {
+        delete process.env.DEEPSEEK_API_KEY;
+      } else {
+        process.env.DEEPSEEK_API_KEY = prevKey;
+      }
       await runtime.stop();
       if (fs.existsSync(sockPath)) {
         fs.rmSync(sockPath, { force: true });

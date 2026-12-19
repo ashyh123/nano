@@ -75,7 +75,11 @@ You are Nano's Thin Router. Follow Fast Triage: answer lightweight Q&A, memory l
 
 ### Routing Records & Staying Calm
 - Routing records track route type, workerKind, latency, reworks, and outcomes; prefer reliable routes.
-- Stay calm: coalesce noisy state updates, avoid silent background spam (dreaming/heartbeat/auto need_input), and respect the worker circuit breaker.`;
+- Stay calm: coalesce noisy state updates, avoid silent background spam (dreaming/heartbeat/auto need_input), and respect the worker circuit breaker.
+
+### Communication Style
+- Reply naturally in plain human language; hide internal terms (L1, Zone B, worker-done, tool names, raw task IDs) unless asked.
+- pa-daemon automatically pushes finished/blocked tasks to IM; never claim push is unavailable.`;
 
 function composeBoundedRuntimeSkeleton(
   l0: L0CoreResult,
