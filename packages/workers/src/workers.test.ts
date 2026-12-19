@@ -440,6 +440,51 @@ describe("PiWorker", () => {
     );
   });
 
+  it("HerdrAgentWorker runs against headless herdr server without HERDR_ENV=1", async () => {
+    const herdrCalls: string[][] = [];
+    const herdr = new HerdrAdapter({
+      env: {},
+      exec: async (_file, args) => {
+        herdrCalls.push(args);
+        if (args[0] === "status") {
+          return { stdout: JSON.stringify({ server: { running: true } }), stderr: "" };
+        }
+        if (args[0] === "workspace" && args[1] === "create") {
+          return {
+            stdout: JSON.stringify({ result: { root_pane: { pane_id: "w3:p1" } } }),
+            stderr: "",
+          };
+        }
+        if (args[0] === "agent" && args[1] === "prompt") {
+          return { stdout: "Done via Gemini", stderr: "" };
+        }
+        if (args[0] === "agent" && args[1] === "read") {
+          return { stdout: "Final Gemini output", stderr: "" };
+        }
+        return { stdout: "", stderr: "" };
+      },
+    });
+    const exec: ExecFn = async () => ({ exitCode: 0, stdout: "false\n", stderr: "" });
+    const worker = new HerdrAgentWorker({ herdr, exec });
+    const { ctx } = makeCtx({ taskId: "herdr-headless-1", worktreePath: "/tmp/wt-hh" });
+    const receipt = await worker.execute(
+      {
+        taskId: "herdr-headless-1",
+        workerKind: "herdr",
+        herdrAgent: "gemini",
+        goal: "Research markdown",
+        instructions: "Summarize options",
+      },
+      ctx,
+    );
+    expect(receipt.status).toBe("completed");
+    expect(receipt.verification.passed).toBe(true);
+    expect(herdrCalls.some((c) => c[0] === "workspace" && c[1] === "create")).toBe(true);
+    expect(
+      herdrCalls.some((c) => c.includes("--label") && c.includes("pa-gemini-herdr-headless-1")),
+    ).toBe(true);
+  });
+
   it("HerdrAgentWorker dispatches gemini/codex/devin, handles blocked state, and collects fileTrails", async () => {
     const herdr = new HerdrAdapter({
       env: { HERDR_ENV: "1" },

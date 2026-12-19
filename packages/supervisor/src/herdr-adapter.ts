@@ -84,9 +84,6 @@ export class HerdrAdapter {
   }
 
   async isAvailable(): Promise<boolean> {
-    if (!this.isInsideHerdr()) {
-      return false;
-    }
     const st = await this.status();
     return st.available;
   }
@@ -179,9 +176,6 @@ export class HerdrAdapter {
   }
 
   async listPanes(): Promise<string> {
-    if (!this.isInsideHerdr()) {
-      throw new Error("Herdr pane control requires HERDR_ENV=1");
-    }
     const { stdout } = await this.exec(this.herdrBin, ["pane", "list"], {
       env: this.env,
     });
@@ -189,18 +183,12 @@ export class HerdrAdapter {
   }
 
   async sendPaneText(paneId: string, text: string): Promise<void> {
-    if (!this.isInsideHerdr()) {
-      throw new Error("Herdr pane control requires HERDR_ENV=1");
-    }
     await this.exec(this.herdrBin, ["pane", "send-text", "--pane", paneId, text], {
       env: this.env,
     });
   }
 
   async listAgents(): Promise<string> {
-    if (!this.isInsideHerdr()) {
-      throw new Error("Herdr agent control requires HERDR_ENV=1");
-    }
     const { stdout } = await this.exec(this.herdrBin, ["agent", "list"], {
       env: this.env,
     });
@@ -215,23 +203,53 @@ export class HerdrAdapter {
     return stdout;
   }
 
-  async splitPane(options: { cwd?: string; direction?: "right" | "down" } = {}): Promise<string> {
-    if (!this.isInsideHerdr()) {
-      throw new Error("Herdr pane split requires HERDR_ENV=1");
+  async splitPane(
+    options: { cwd?: string; direction?: "right" | "down"; label?: string } = {},
+  ): Promise<string> {
+    if (this.isInsideHerdr()) {
+      const args = ["pane", "split", "--current", "--no-focus"];
+      if (options.direction) {
+        args.push("--direction", options.direction);
+      }
+      if (options.cwd) {
+        args.push("--cwd", options.cwd);
+      }
+      const { stdout } = await this.exec(this.herdrBin, args, { env: this.env });
+      try {
+        const parsed = JSON.parse(stdout) as {
+          result?: { pane?: { pane_id?: string; id?: string } };
+        };
+        const paneId = parsed.result?.pane?.pane_id ?? parsed.result?.pane?.id;
+        if (paneId) return paneId;
+      } catch {
+        // Fall back to trimmed stdout
+      }
+      return stdout.trim();
     }
-    const args = ["pane", "split", "--current", "--no-focus"];
-    if (options.direction) {
-      args.push("--direction", options.direction);
-    }
+
+    const args = ["workspace", "create", "--no-focus"];
     if (options.cwd) {
       args.push("--cwd", options.cwd);
+    }
+    if (options.label) {
+      args.push("--label", options.label);
     }
     const { stdout } = await this.exec(this.herdrBin, args, { env: this.env });
     try {
       const parsed = JSON.parse(stdout) as {
-        result?: { pane?: { pane_id?: string; id?: string } };
+        result?: {
+          root_pane?: string | { pane_id?: string; id?: string };
+          pane?: { pane_id?: string; id?: string };
+        };
       };
-      const paneId = parsed.result?.pane?.pane_id ?? parsed.result?.pane?.id;
+      const rootPane = parsed.result?.root_pane;
+      const paneId =
+        typeof rootPane === "string"
+          ? rootPane
+          : (rootPane?.pane_id ??
+            rootPane?.id ??
+            parsed.result?.pane?.pane_id ??
+            parsed.result?.pane?.id);
       if (paneId) return paneId;
     } catch {
       // Fall back to trimmed stdout
@@ -245,9 +263,6 @@ export class HerdrAdapter {
     paneId: string,
     timeoutMs = 30_000,
   ): Promise<string> {
-    if (!this.isInsideHerdr()) {
-      throw new Error("Herdr agent start requires HERDR_ENV=1");
-    }
     const { stdout } = await this.exec(
       this.herdrBin,
       ["agent", "start", name, "--kind", kind, "--pane", paneId, "--timeout", String(timeoutMs)],
@@ -257,9 +272,6 @@ export class HerdrAdapter {
   }
 
   async promptAgent(target: string, text: string, timeoutMs = 120_000): Promise<string> {
-    if (!this.isInsideHerdr()) {
-      throw new Error("Herdr agent prompt requires HERDR_ENV=1");
-    }
     const { stdout } = await this.exec(
       this.herdrBin,
       ["agent", "prompt", target, text, "--wait", "--timeout", String(timeoutMs)],
@@ -269,9 +281,6 @@ export class HerdrAdapter {
   }
 
   async readAgent(target: string): Promise<string> {
-    if (!this.isInsideHerdr()) {
-      throw new Error("Herdr agent read requires HERDR_ENV=1");
-    }
     const { stdout } = await this.exec(this.herdrBin, ["agent", "read", target], {
       env: this.env,
     });

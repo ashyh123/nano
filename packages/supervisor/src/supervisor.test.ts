@@ -329,7 +329,15 @@ describe("git-worktree & HerdrAdapter", () => {
     await execFileAsync("git", ["-C", repoRoot, "add", "README.md"]);
     await execFileAsync("git", ["-C", repoRoot, "commit", "-m", "init"]);
 
-    const outsideAdapter = new HerdrAdapter({ env: {} });
+    const outsideAdapter = new HerdrAdapter({
+      env: {},
+      exec: async (_file, args) => {
+        if (args[0] === "status") {
+          return { stdout: JSON.stringify({ server: { running: false } }), stderr: "" };
+        }
+        return { stdout: "", stderr: "" };
+      },
+    });
     expect(outsideAdapter.isInsideHerdr()).toBe(false);
     expect(await outsideAdapter.isAvailable()).toBe(false);
 
@@ -590,6 +598,51 @@ describe("sedna-space", () => {
       calls.some((c) => c.includes("agent") && c.includes("prompt") && c.includes("--wait")),
     ).toBe(true);
     expect(calls.some((c) => c.includes("agent") && c.includes("read"))).toBe(true);
+  });
+
+  it("supports headless herdr server without HERDR_ENV=1 via workspace create", async () => {
+    const calls: string[][] = [];
+    const headlessAdapter = new HerdrAdapter({
+      env: {},
+      exec: async (file, args) => {
+        calls.push([file, ...args]);
+        if (args[0] === "status") {
+          return { stdout: JSON.stringify({ server: { running: true } }), stderr: "" };
+        }
+        if (args[0] === "workspace" && args[1] === "create") {
+          return {
+            stdout: JSON.stringify({
+              id: "cli:workspace:create",
+              result: {
+                root_pane: { pane_id: "w2:p1" },
+                workspace: { workspace_id: "w2" },
+              },
+            }),
+            stderr: "",
+          };
+        }
+        return { stdout: "ok", stderr: "" };
+      },
+    });
+
+    expect(headlessAdapter.isInsideHerdr()).toBe(false);
+    expect(await headlessAdapter.isAvailable()).toBe(true);
+    const paneId = await headlessAdapter.splitPane({ cwd: "/tmp/repo", label: "pa-gemini-1" });
+    expect(paneId).toBe("w2:p1");
+    expect(calls[1]).toEqual([
+      "herdr",
+      "workspace",
+      "create",
+      "--no-focus",
+      "--cwd",
+      "/tmp/repo",
+      "--label",
+      "pa-gemini-1",
+    ]);
+    await headlessAdapter.startAgent("pa-gemini-1", "gemini", paneId);
+    await headlessAdapter.promptAgent("pa-gemini-1", "Audit markdown");
+    await headlessAdapter.readAgent("pa-gemini-1");
+    expect(calls.some((c) => c.includes("agent") && c.includes("start"))).toBe(true);
   });
 });
 

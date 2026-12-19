@@ -47,17 +47,15 @@ export class HerdrAgentWorker implements WorkerRunner {
         taskId: spec.taskId,
         workerKind: "herdr",
         status: "failed",
-        summary: `Herdr runtime is not active (requires running inside a Herdr pane with HERDR_ENV=1) for ${agentKind}`,
+        summary: `Herdr server is not running for ${agentKind}`,
         artifacts: [],
         verification: {
           passed: false,
           evidence:
-            "HerdrAdapter.isAvailable() returned false. Launch `herdr` and run inside a Herdr pane.",
+            "HerdrAdapter.isAvailable() returned false. Start the headless server via `herdr server` (or launch `herdr`).",
         },
         fileTrails: [],
-        nextActions: [
-          `Start a Herdr session via \`herdr\`, then dispatch \`${agentKind}\` from inside it.`,
-        ],
+        nextActions: [`Start Herdr via \`herdr server\`, then retry dispatching \`${agentKind}\`.`],
       });
     }
 
@@ -69,7 +67,7 @@ export class HerdrAgentWorker implements WorkerRunner {
       return sliceTailLines(output, tailLines);
     });
     try {
-      paneId = await this.herdr.splitPane({ cwd: workdir, direction: "right" });
+      paneId = await this.herdr.splitPane({ cwd: workdir, direction: "right", label: agentName });
       ctx.emitState("running", `Starting ${agentKind} agent "${agentName}" in pane ${paneId}`);
 
       await this.herdr.startAgent(agentName, agentKind, paneId);
