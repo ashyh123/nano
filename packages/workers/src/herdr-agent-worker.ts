@@ -10,6 +10,12 @@ import { defaultExec, type ExecFn } from "./sedna-runner.js";
 
 const DEFAULT_PROGRESS_POLL_MS = 2_000;
 
+export const DEFAULT_HERDR_AGENT_ARGS: Partial<Record<HerdrAgentKind, string[]>> = {
+  devin: ["--permission-mode", "autonomous"],
+  codex: ["--ask-for-approval", "never", "--sandbox", "workspace-write"],
+  gemini: ["--skip-trust", "--approval-mode", "yolo"],
+};
+
 export interface HerdrAgentWorkerOptions {
   herdr?: HerdrAdapter;
   exec?: ExecFn;
@@ -111,7 +117,8 @@ export class HerdrAgentWorker implements WorkerRunner {
       paneId = await this.herdr.splitPane({ cwd: workdir, direction: "right", label: agentName });
       ctx.emitState("running", `Starting ${agentKind} agent "${agentName}" in pane ${paneId}`);
 
-      await this.herdr.startAgent(agentName, agentKind, paneId);
+      const agentArgs = DEFAULT_HERDR_AGENT_ARGS[agentKind];
+      await this.herdr.startAgent(agentName, agentKind, paneId, 30_000, agentArgs);
       active = true;
       ctx.onSteeringMessage(async (msg) => {
         if (!active) return;

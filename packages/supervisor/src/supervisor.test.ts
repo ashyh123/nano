@@ -725,6 +725,29 @@ describe("sedna-space", () => {
     await headlessAdapter.promptAgent("pa-gemini-1", "Audit markdown");
     await headlessAdapter.readAgent("pa-gemini-1");
     expect(calls.some((c) => c.includes("agent") && c.includes("start"))).toBe(true);
+
+    await headlessAdapter.startAgent("pa-devin-1", "devin", paneId, 30_000, [
+      "--permission-mode",
+      "autonomous",
+    ]);
+    expect(calls.at(-1)).toEqual([
+      "herdr",
+      "agent",
+      "start",
+      "pa-devin-1",
+      "--kind",
+      "devin",
+      "--pane",
+      paneId,
+      "--timeout",
+      "30000",
+      "--",
+      "--permission-mode",
+      "autonomous",
+    ]);
+
+    await headlessAdapter.closeWorkspace("w2");
+    expect(calls.at(-1)).toEqual(["herdr", "workspace", "close", "w2"]);
   });
 });
 

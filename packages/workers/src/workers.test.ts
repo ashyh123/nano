@@ -494,6 +494,100 @@ describe("PiWorker", () => {
     expect(
       herdrCalls.some((c) => c.includes("--label") && c.includes("pa-gemini-herdr-headless-1")),
     ).toBe(true);
+    expect(
+      herdrCalls.some(
+        (c) =>
+          c[0] === "agent" &&
+          c[1] === "start" &&
+          c.includes("--") &&
+          c.includes("--skip-trust") &&
+          c.includes("--approval-mode") &&
+          c.includes("yolo"),
+      ),
+    ).toBe(true);
+  });
+
+  it("HerdrAgentWorker passes autonomous non-interactive flags for devin and codex", async () => {
+    const startCalls: string[][] = [];
+    const herdr = new HerdrAdapter({
+      env: {},
+      exec: async (_file, args) => {
+        if (args[0] === "status") {
+          return { stdout: JSON.stringify({ server: { running: true } }), stderr: "" };
+        }
+        if (args[0] === "workspace" && args[1] === "create") {
+          return {
+            stdout: JSON.stringify({ result: { root_pane: { pane_id: "w4:p1" } } }),
+            stderr: "",
+          };
+        }
+        if (args[0] === "agent" && args[1] === "start") {
+          startCalls.push(args);
+          return { stdout: "ok", stderr: "" };
+        }
+        if (args[0] === "agent" && args[1] === "prompt") {
+          return { stdout: "done", stderr: "" };
+        }
+        return { stdout: "", stderr: "" };
+      },
+    });
+    const exec: ExecFn = async () => ({ exitCode: 0, stdout: "false\n", stderr: "" });
+    const worker = new HerdrAgentWorker({ herdr, exec, progressPollMs: 0 });
+
+    const devinCtx = makeCtx({ taskId: "devin-auto-1", worktreePath: "/tmp/wt-d" }).ctx;
+    await worker.execute(
+      {
+        taskId: "devin-auto-1",
+        workerKind: "herdr",
+        herdrAgent: "devin",
+        goal: "Run check",
+        instructions: "Do work",
+      },
+      devinCtx,
+    );
+
+    const codexCtx = makeCtx({ taskId: "codex-auto-1", worktreePath: "/tmp/wt-c" }).ctx;
+    await worker.execute(
+      {
+        taskId: "codex-auto-1",
+        workerKind: "herdr",
+        herdrAgent: "codex",
+        goal: "Run check",
+        instructions: "Do work",
+      },
+      codexCtx,
+    );
+
+    expect(startCalls[0]).toEqual([
+      "agent",
+      "start",
+      "pa-devin-devin-auto-1",
+      "--kind",
+      "devin",
+      "--pane",
+      "w4:p1",
+      "--timeout",
+      "30000",
+      "--",
+      "--permission-mode",
+      "autonomous",
+    ]);
+    expect(startCalls[1]).toEqual([
+      "agent",
+      "start",
+      "pa-codex-codex-auto-1",
+      "--kind",
+      "codex",
+      "--pane",
+      "w4:p1",
+      "--timeout",
+      "30000",
+      "--",
+      "--ask-for-approval",
+      "never",
+      "--sandbox",
+      "workspace-write",
+    ]);
   });
 
   it("HerdrAgentWorker dispatches gemini/codex/devin, handles blocked state, and collects fileTrails", async () => {

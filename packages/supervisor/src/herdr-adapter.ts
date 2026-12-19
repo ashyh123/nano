@@ -257,17 +257,38 @@ export class HerdrAdapter {
     return stdout.trim();
   }
 
+  async closeWorkspace(workspaceId: string): Promise<void> {
+    await this.exec(this.herdrBin, ["workspace", "close", workspaceId], {
+      env: this.env,
+      timeout: 5000,
+    });
+  }
+
   async startAgent(
     name: string,
     kind: HerdrAgentKind,
     paneId: string,
     timeoutMs = 30_000,
+    agentArgs?: string[],
   ): Promise<string> {
-    const { stdout } = await this.exec(
-      this.herdrBin,
-      ["agent", "start", name, "--kind", kind, "--pane", paneId, "--timeout", String(timeoutMs)],
-      { env: this.env, timeout: timeoutMs + 5000 },
-    );
+    const args = [
+      "agent",
+      "start",
+      name,
+      "--kind",
+      kind,
+      "--pane",
+      paneId,
+      "--timeout",
+      String(timeoutMs),
+    ];
+    if (agentArgs && agentArgs.length > 0) {
+      args.push("--", ...agentArgs);
+    }
+    const { stdout } = await this.exec(this.herdrBin, args, {
+      env: this.env,
+      timeout: timeoutMs + 5000,
+    });
     return stdout;
   }
 
