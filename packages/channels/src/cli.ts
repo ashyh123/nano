@@ -775,10 +775,12 @@ export async function createCliRuntime(options: CliChannelOptions = {}): Promise
       const outcome = mapExitEventToRouteOutcome(event, taskStatus);
       const originalSpec = dispatchedSpecs.get(event.taskId);
       dispatchedSpecs.delete(event.taskId);
+      const summaryPart = event.receipt?.summary?.trim();
+      const evidencePart = event.receipt?.verification.evidence?.trim();
       const exitReason =
-        event.receipt?.verification.evidence ||
-        event.stderr?.trim() ||
-        `exitCode=${event.exitCode}`;
+        summaryPart && evidencePart && summaryPart !== evidencePart
+          ? `${summaryPart} | ${evidencePart}`
+          : summaryPart || evidencePart || event.stderr?.trim() || `exitCode=${event.exitCode}`;
       router.recordSupervisorExit(event.taskId, outcome, {
         workerKind: event.workerKind,
         latencyMs: event.durationMs,

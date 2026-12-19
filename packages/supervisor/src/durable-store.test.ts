@@ -761,4 +761,88 @@ describe("TaskSupervisor comms & inspection", () => {
       checkStore.close();
     }
   });
+
+  it("falls back to durableStore in getTask, listTasks, and inspectTask across restarts", async () => {
+    const dir = makeTempDir();
+    const storePath = path.join(dir, "supervisor.db");
+    const socketPath = nextTempSocketPath();
+
+    const seed = new DurableTaskStore(storePath);
+    const now = new Date().toISOString();
+    seed.upsertTask({
+      taskId: "task-done-old",
+      workerKind: "headless",
+      goal: "Run git status",
+      status: "completed",
+      receipt: {
+        taskId: "task-done-old",
+        workerKind: "headless",
+        status: "completed",
+        summary: "Clean working tree",
+        artifacts: [],
+        verification: { passed: true, evidence: "exit 0: nothing to commit" },
+        fileTrails: [],
+        nextActions: [],
+      },
+      createdAt: now,
+      updatedAt: now,
+    });
+    seed.appendEvent("task-done-old", "exit", {
+      type: "exit",
+      taskId: "task-done-old",
+      workerKind: "headless",
+      exitCode: 0,
+      durationMs: 12,
+      timestamp: now,
+    });
+    seed.upsertTask({
+      taskId: "task-fail-old",
+      workerKind: "herdr",
+      goal: "Research markdown",
+      status: "failed",
+      receipt: {
+        taskId: "task-fail-old",
+        workerKind: "herdr",
+        status: "failed",
+        summary: "Herdr runtime is not active",
+        artifacts: [],
+        verification: { passed: false, evidence: "HERDR_ENV=1 missing" },
+        fileTrails: [],
+        nextActions: [],
+      },
+      createdAt: now,
+      updatedAt: now,
+    });
+    seed.close();
+
+    // Fresh supervisor simulates post-restart empty in-memory map
+    const sup = new TaskSupervisor({ socketPath, storePath });
+    await sup.start();
+    try {
+      const doneTask = sup.getTask("task-done-old");
+      expect(doneTask?.status).toBe("completed");
+      expect(doneTask?.receipt?.summary).toBe("Clean working tree");
+
+      const listIds = sup.listTasks().map((t) => t.taskId);
+      expect(listIds).toContain("task-done-old");
+      expect(listIds).toContain("task-fail-old");
+
+      const inspectedDone = await sup.inspectTask("task-done-old");
+      expect(inspectedDone.status).toBe("completed");
+      expect(inspectedDone.outputTail).toContain("Clean working tree");
+      expect(inspectedDone.outputTail).toContain("exit 0: nothing to commit");
+      expect(inspectedDone.recentEvents.some((e) => e.eventType === "exit")).toBe(true);
+
+      const inspectedFail = await sup.inspectTask("task-fail-old");
+      expect(inspectedFail.status).toBe("failed");
+      expect(inspectedFail.outputTail).toContain("Herdr runtime is not active");
+      expect(inspectedFail.outputTail).toContain("HERDR_ENV=1 missing");
+
+      await expect(sup.inspectTask("task-nonexistent")).rejects.toThrow(
+        "Unknown taskId: task-nonexistent",
+      );
+    } finally {
+      await sup.stop();
+    }
+  });
 });

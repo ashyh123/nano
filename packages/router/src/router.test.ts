@@ -1551,7 +1551,12 @@ describe("ThinRouter", () => {
     expect(order).toEqual(["start:first"]);
     releaseFirst();
     await Promise.all([p1, p2]);
-    expect(order).toEqual(["start:first", "end:first", "start:second", "end:second"]);
+    expect(order[0]).toBe("start:first");
+    expect(order[1]).toBe("end:first");
+    expect(order[2]?.startsWith("start:second")).toBe(true);
+    expect(order[2]).toContain("[Background Worker Updates]");
+    expect(order[2]).toContain("task-fast-exit [headless] completed: fast exit");
+    expect(order[3]?.startsWith("end:second")).toBe(true);
 
     const fastRec = memory.routing.listRecent(20).find((r) => r.taskId === "task-fast-exit");
     expect(fastRec?.outcome).toBe("completed");
@@ -1856,5 +1861,50 @@ describe("ThinRouter", () => {
 
     releaseTask();
     await supervisor.waitForTask("task-cancel-1");
+  });
+
+  it("injects pendingWorkerUpdates into the next handleMessage turn and drains once", async () => {
+    const receivedMessages: string[] = [];
+    const backend: RouterModelBackend = {
+      async runTurn(input) {
+        receivedMessages.push(input.userMessage);
+        return { text: "收到，已经帮你看了结果。" };
+      },
+    };
+    const router = new ThinRouter({ memory, supervisor, backend });
+
+    router.recordSupervisorExit("task-b9db941f", "failed", {
+      workerKind: "headless",
+      latencyMs: 55,
+      reason: "Headless command failed (exit 127)",
+    });
+    // Duplicate taskId updates in place
+    router.recordSupervisorExit("task-b9db941f", "completed", {
+      workerKind: "headless",
+      latencyMs: 60,
+      reason: "Clean working tree",
+    });
+    router.recordSupervisorExit("task-ce1debb9", "failed", {
+      workerKind: "herdr",
+      latencyMs: 5,
+      reason: "Herdr runtime is not active",
+    });
+
+    await router.handleMessage("有结果了吗");
+    expect(receivedMessages).toHaveLength(1);
+    expect(receivedMessages[0]).toContain("[Background Worker Updates]");
+    expect(receivedMessages[0]).toContain("task-b9db941f [headless] completed: Clean working tree");
+    expect(receivedMessages[0]).toContain(
+      "task-ce1debb9 [herdr] failed: Herdr runtime is not active",
+    );
+    expect(receivedMessages[0]).toContain("有结果了吗");
+
+    // Routing record keeps the clean original user prompt
+    const lastRec = memory.routing.listRecent(1)[0];
+    expect(lastRec?.promptSummary).toBe("有结果了吗");
+
+    // Next turn has drained updates and does not repeat them
+    await router.handleMessage("继续");
+    expect(receivedMessages[1]).toBe("继续");
   });
 });

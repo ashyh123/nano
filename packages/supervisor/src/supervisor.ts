@@ -282,13 +282,56 @@ export class TaskSupervisor {
     return this;
   }
 
+  private durableToTaskRecord(durable: DurableTaskRecord): TaskRecord {
+    let receipt: WorkerDoneReceipt | undefined;
+    if (durable.receiptJson) {
+      try {
+        const parsed = WorkerDoneReceiptSchema.safeParse(JSON.parse(durable.receiptJson));
+        if (parsed.success) {
+          receipt = parsed.data;
+        }
+      } catch {
+        receipt = undefined;
+      }
+    }
+    return {
+      taskId: durable.taskId,
+      idempotencyKey: durable.idempotencyKey,
+      workerKind: durable.workerKind,
+      goal: durable.goal,
+      status: durable.status,
+      blockKind: durable.blockKind,
+      worktreePath: durable.worktreePath,
+      worktreeBranch: durable.worktreeBranch,
+      sednaSessionId: durable.sednaSessionId,
+      createdAt: durable.createdAt,
+      updatedAt: durable.updatedAt,
+      receipt,
+      error: durable.error,
+      blockReason: durable.blockReason,
+    };
+  }
+
   getTask(taskId: string): TaskRecord | undefined {
     const state = this.tasks.get(taskId);
-    return state ? { ...state.record } : undefined;
+    if (state) {
+      return { ...state.record };
+    }
+    const persisted = this.durableStore?.getTask(taskId);
+    return persisted ? this.durableToTaskRecord(persisted) : undefined;
   }
 
   listTasks(): TaskRecord[] {
-    return Array.from(this.tasks.values(), (state) => ({ ...state.record }));
+    const merged = new Map<string, TaskRecord>();
+    if (this.durableStore) {
+      for (const persisted of this.durableStore.listTasks()) {
+        merged.set(persisted.taskId, this.durableToTaskRecord(persisted));
+      }
+    }
+    for (const [taskId, state] of this.tasks.entries()) {
+      merged.set(taskId, { ...state.record });
+    }
+    return Array.from(merged.values());
   }
 
   async cleanupWorktree(taskId: string): Promise<boolean> {
@@ -632,7 +675,9 @@ export class TaskSupervisor {
 
   async inspectTask(taskId: string, tailLines = 30): Promise<WorkerInspectResult> {
     const state = this.tasks.get(taskId);
-    if (!state) {
+    const persisted = !state ? this.durableStore?.getTask(taskId) : undefined;
+    const record = state?.record ?? (persisted ? this.durableToTaskRecord(persisted) : undefined);
+    if (!record) {
       throw new Error(`Unknown taskId: ${taskId}`);
     }
 
@@ -646,15 +691,15 @@ export class TaskSupervisor {
             summary: summarizeEventPayload(ev.eventType, ev.payload),
             createdAt: ev.createdAt,
           }))
-      : state.events.slice(-MAX_INSPECT_ITEMS).map((ev) => ({ ...ev }));
+      : (state?.events ?? []).slice(-MAX_INSPECT_ITEMS).map((ev) => ({ ...ev }));
 
     const recentMessages: WorkerMessage[] = this.durableStore
       ? this.durableStore.listMessages(taskId, MAX_INSPECT_ITEMS)
-      : state.messages.slice(-MAX_INSPECT_ITEMS).map((msg) => ({ ...msg }));
+      : (state?.messages ?? []).slice(-MAX_INSPECT_ITEMS).map((msg) => ({ ...msg }));
 
     let outputTail: string | undefined;
     let truncated = false;
-    if (state.inspector) {
+    if (state?.inspector) {
       try {
         const raw = await state.inspector(safeTailLines);
         outputTail = typeof raw === "string" ? raw : String(raw ?? "");
@@ -668,13 +713,33 @@ export class TaskSupervisor {
       }
     }
 
+    if (outputTail === undefined || outputTail.trim().length === 0) {
+      const fallbackParts: string[] = [];
+      if (record.receipt) {
+        fallbackParts.push(record.receipt.summary);
+        const evidence = record.receipt.verification.evidence.trim();
+        if (evidence.length > 0 && evidence !== record.receipt.summary.trim()) {
+          fallbackParts.push(`Evidence: ${evidence}`);
+        }
+      } else if (record.error && record.error.trim().length > 0) {
+        fallbackParts.push(`Error: ${record.error.trim()}`);
+      }
+      if (fallbackParts.length > 0) {
+        const capped = truncateUtf8Tail(fallbackParts.join("\n"), MAX_INSPECT_OUTPUT_BYTES);
+        outputTail = capped.value;
+        if (capped.truncated) {
+          truncated = true;
+        }
+      }
+    }
+
     const result: WorkerInspectResult = {
-      taskId: state.record.taskId,
-      workerKind: state.record.workerKind,
-      status: state.record.status,
-      goal: state.record.goal,
-      blockKind: state.record.blockKind,
-      blockReason: state.record.blockReason,
+      taskId: record.taskId,
+      workerKind: record.workerKind,
+      status: record.status,
+      goal: record.goal,
+      blockKind: record.blockKind,
+      blockReason: record.blockReason,
       recentEvents,
       recentMessages,
       outputTail,

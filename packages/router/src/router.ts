@@ -61,25 +61,25 @@ export const DEFAULT_ROUTER_RUNTIME_SKELETON = `## Router Runtime Guide (Zone C)
 You are Nano's Thin Router. Follow Fast Triage: answer lightweight Q&A, memory lookups, and status checks directly without spawning workers.
 
 ### Worker Routing (via dispatch_worker)
-- pi: coding and repo edits in an isolated git worktree.
-- headless: stateless audits, scripts & builds (one-shot commands).
+- pi: isolated coding/research worktree (natural-language goals).
+- headless: literal shell command only (e.g. git status), never natural language.
 - sedna: live browser automation; uses handOff on login/2FA/CAPTCHA.
-- herdr: interactive coding panes (codex / gemini / devin).
+- herdr: interactive coding panes (codex/gemini/devin); requires HERDR_ENV=1, else use pi.
 - dreaming: nightly memory consolidation into Zone B (check via dream_status).
 
 ### Tool Routing
-- Memory L1: memory_recall, memory_set_slot (concise high-signal slots; write-bound per-turn cap), memory_log_narrative.
+- Memory L1: memory_recall, memory_set_slot (concise, write-bound), memory_log_narrative.
 - Archive L3: obelisk_search, ledger_search, ledger_drilldown.
-- Dreaming: dream_status (status, latest diff, pending L0 proposals).
-- Workers: dispatch_worker, message_worker, inspect_worker (<=2KB tail), resume_blocked_task.
+- Dreaming: dream_status (status, diff, pending L0 proposals).
+- Workers: dispatch_worker, message_worker, inspect_worker (<=2KB), resume_blocked_task.
 
 ### Routing Records & Staying Calm
-- Routing records track route type, workerKind, latency, reworks, and outcomes; prefer reliable routes.
-- Stay calm: coalesce noisy state updates, avoid silent background spam (dreaming/heartbeat/auto need_input), and respect the worker circuit breaker.
+- Routing records track route type, workerKind, latency, reworks, outcomes.
+- Stay calm: coalesce state updates, avoid background spam (dreaming/heartbeat/auto need_input), respect circuit breaker.
 
-### Communication Style
-- Reply naturally in plain human language; hide internal terms (L1, Zone B, worker-done, tool names, raw task IDs) unless asked.
-- pa-daemon automatically pushes finished/blocked tasks to IM; never claim push is unavailable.`;
+### Style
+- Reply naturally in plain language; hide internal terms (L1, Zone B, worker-done, tool names, raw task IDs) unless asked.
+- pa-daemon pushes finished/blocked tasks to IM automatically.`;
 
 function composeBoundedRuntimeSkeleton(
   l0: L0CoreResult,
@@ -813,6 +813,13 @@ export class ThinRouter {
   private readonly turnDispatchedRecordIds: string[] = [];
   private readonly reworkAttempts = new Map<string, number>();
   private readonly reworkRootByTaskId = new Map<string, string>();
+  private readonly pendingWorkerUpdates: Array<{
+    taskId: string;
+    workerKind: string;
+    outcome: string;
+    summary: string;
+    timestamp: string;
+  }> = [];
   private readonly dispatchRecordIdByTaskId = new Map<string, string>();
 
   constructor(options: ThinRouterOptions) {
@@ -1037,6 +1044,24 @@ export class ThinRouter {
       this.calm.recordWorkerOutcome(workerKind, outcome, undefined, taskId);
     }
     this.calm.resetTask(taskId);
+
+    const existingUpdateIdx = this.pendingWorkerUpdates.findIndex((u) => u.taskId === taskId);
+    const updateSummary = (finalReason ?? nextReason ?? outcome).trim().slice(0, 240);
+    const updateEntry = {
+      taskId,
+      workerKind: workerKind ?? "unknown",
+      outcome,
+      summary: updateSummary.length > 0 ? updateSummary : outcome,
+      timestamp: new Date().toISOString(),
+    };
+    if (existingUpdateIdx >= 0) {
+      this.pendingWorkerUpdates[existingUpdateIdx] = updateEntry;
+    } else {
+      this.pendingWorkerUpdates.push(updateEntry);
+      if (this.pendingWorkerUpdates.length > 10) {
+        this.pendingWorkerUpdates.shift();
+      }
+    }
   }
 
   async triggerAutoCompaction(customInstructions?: string): Promise<RecordCompactionResult | null> {
@@ -1319,7 +1344,7 @@ export class ThinRouter {
       name: "dispatch_worker",
       label: "Dispatch Worker",
       description:
-        "Dispatch an asynchronous background worker task via TaskSupervisor (pi: isolated coding worktree; headless: stateless audits/scripts/builds; sedna: browser automation; herdr: gemini/codex/devin interactive coding panes; dreaming: nightly memory consolidation into Zone B).",
+        "Dispatch an asynchronous background worker task via TaskSupervisor (pi: isolated coding/research worktree for natural-language goals; headless: stateless audits/scripts/builds as a literal shell command only, e.g. 'git status', NEVER natural language; sedna: browser automation; herdr: gemini/codex/devin panes, requires active HERDR_ENV=1 else use pi; dreaming: nightly memory consolidation into Zone B).",
       parameters: Type.Object({
         taskId: Type.Optional(Type.String()),
         workerKind: Type.Union([
@@ -1548,10 +1573,23 @@ export class ThinRouter {
     const systemPrompt = assembled.text;
     const tools = this.createRouterTools();
 
+    const drainedUpdates = this.pendingWorkerUpdates.splice(0, this.pendingWorkerUpdates.length);
+    const modelUserMessage =
+      drainedUpdates.length === 0
+        ? userMessage
+        : [
+            userMessage,
+            "",
+            "[Background Worker Updates]",
+            ...drainedUpdates.map(
+              (u) => `- ${u.taskId} [${u.workerKind}] ${u.outcome}: ${u.summary}`,
+            ),
+          ].join("\n");
+
     let response: RouterModelResponse;
     try {
       response = await this.backend.runTurn({
-        userMessage,
+        userMessage: modelUserMessage,
         systemPrompt,
         systemPromptPrefix,
         l0: this.l0Snapshot,
