@@ -37,6 +37,7 @@ export const FeishuAdapterConfigSchema = z.object({
   verificationToken: z.string().min(1).optional(),
   encryptKey: z.string().min(1).optional(),
   webhookPath: z.string().min(1).optional(),
+  connectionMode: z.enum(["websocket", "webhook"]).optional(),
 });
 export type FeishuAdapterConfig = z.infer<typeof FeishuAdapterConfigSchema>;
 

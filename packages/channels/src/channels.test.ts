@@ -122,7 +122,7 @@ describe("CliRuntime Phase 1.5 commands", () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pa-cli-15-"));
     const l0Dir = path.join(tmpDir, "l0");
     fs.mkdirSync(l0Dir, { recursive: true });
-    fs.writeFileSync(path.join(l0Dir, "identity.md"), "# Identity\nJojo", "utf8");
+    fs.writeFileSync(path.join(l0Dir, "identity.md"), "# Identity\nNano", "utf8");
     fs.writeFileSync(path.join(l0Dir, "profile.md"), "# Profile\nmacOS", "utf8");
     fs.writeFileSync(path.join(l0Dir, "rules.md"), "# Rules\nSafe", "utf8");
 

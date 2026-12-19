@@ -5,6 +5,8 @@ import { type SednaHandoffPayload, SednaRunner } from "./sedna-runner.js";
 export interface SednaToolsOptions {
   defaultSessionId?: string;
   onHandOff?: (handOff: SednaHandoffPayload, sessionId: string) => Promise<unknown>;
+  drainSteeringNotes?: () => string[];
+  onRunSummary?: (summary: string) => void;
 }
 
 const SednaContextParams = Type.Object({
@@ -81,12 +83,30 @@ export function createSednaTools(
         reset: params.reset,
         signal,
       });
+      const snippet =
+        res.value !== undefined
+          ? typeof res.value === "string"
+            ? res.value
+            : JSON.stringify(res.value)
+          : res.stdout.trim() || res.stderr.trim();
+      options.onRunSummary?.(
+        `sedna_run(${sessionId}): ok=${res.ok} exit=${res.exitCode}${snippet ? ` ${snippet.slice(0, 160)}` : ""}`,
+      );
       if (res.handOff && options.onHandOff) {
         const followUp = await options.onHandOff(res.handOff, sessionId);
+        const steeringNotes = options.drainSteeringNotes?.() ?? [];
         return toToolResult({
           ...res,
           resumedAfterHandoff: true,
           followUp,
+          ...(steeringNotes.length > 0 ? { steeringNotes } : {}),
+        });
+      }
+      const steeringNotes = options.drainSteeringNotes?.() ?? [];
+      if (steeringNotes.length > 0) {
+        return toToolResult({
+          ...res,
+          steeringNotes,
         });
       }
       return toToolResult(res);

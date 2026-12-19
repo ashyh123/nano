@@ -2,7 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { L3Ledger, openMemoryDb } from "@pa/memory";
-import type { SocketEvent } from "@pa/protocol";
+import { type SocketEvent, WorkerInspectResultSchema, type WorkerMessage } from "@pa/protocol";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { DurableTaskStore } from "./durable-store.js";
 import { SocketBusClient } from "./socket-bus.js";
@@ -399,5 +399,248 @@ describe("TaskSupervisor durability & recovery", () => {
     } finally {
       checkStore.close();
     }
+  });
+});
+
+describe("TaskSupervisor comms & inspection", () => {
+  it("askRouter blocks with need_input, auto-resumes via sendMessage, and persists question & answer messages", async () => {
+    const dir = makeTempDir();
+    const storePath = path.join(dir, "ask-router.db");
+    const socketPath = nextTempSocketPath();
+    cleanupPaths.push(socketPath);
+
+    const store = new DurableTaskStore(storePath);
+    const sup = new TaskSupervisor({ socketPath, durableStore: store });
+    let receivedAnswer = "";
+
+    sup.registerRunner("headless", {
+      async execute(spec, ctx) {
+        receivedAnswer = await ctx.askRouter("Which target environment?", ["staging", "prod"]);
+        return {
+          taskId: spec.taskId,
+          workerKind: "headless",
+          status: "completed",
+          summary: `Deployed to ${receivedAnswer}`,
+          artifacts: [],
+          verification: { passed: true, evidence: receivedAnswer },
+          fileTrails: [],
+          nextActions: [],
+        };
+      },
+    });
+    await sup.start();
+
+    const client = new SocketBusClient(socketPath);
+    const events: SocketEvent[] = [];
+    client.onEvent((ev) => events.push(ev));
+    await client.connect();
+
+    await sup.dispatch({
+      taskId: "ask-1",
+      workerKind: "headless",
+      goal: "Deploy release",
+      instructions: "Ask target env then deploy",
+    });
+
+    await new Promise((r) => setTimeout(r, 25));
+    const blocked = sup.getTask("ask-1");
+    expect(blocked?.status).toBe("blocked");
+    expect(blocked?.blockKind).toBe("need_input");
+    expect(blocked?.blockReason).toBe("Which target environment?");
+
+    const blockEvent = events.find((e) => e.type === "block" && e.taskId === "ask-1");
+    expect(blockEvent && blockEvent.type === "block" ? blockEvent.choices : undefined).toEqual([
+      "staging",
+      "prod",
+    ]);
+
+    const sent = await sup.sendMessage("ask-1", "staging", "steer");
+    expect(sent.direction).toBe("router_to_worker");
+    expect(sent.mode).toBe("steer");
+    expect(sent.text).toBe("staging");
+
+    const done = await sup.waitForTask("ask-1");
+    expect(done.status).toBe("completed");
+    expect(receivedAnswer).toBe("staging");
+
+    const persisted = store.listMessages("ask-1");
+    expect(persisted.map((m) => ({ direction: m.direction, mode: m.mode, text: m.text }))).toEqual([
+      {
+        direction: "worker_to_router",
+        mode: "question",
+        text: "Which target environment?",
+      },
+      { direction: "router_to_worker", mode: "steer", text: "staging" },
+      { direction: "router_to_worker", mode: "answer", text: "staging" },
+    ]);
+
+    client.close();
+    await sup.stop();
+    store.close();
+  });
+
+  it("delivers mid-flight steering messages (pre-registered and queued-before-subscribe) and persists them", async () => {
+    const dir = makeTempDir();
+    const storePath = path.join(dir, "steering.db");
+    const socketPath = nextTempSocketPath();
+    cleanupPaths.push(socketPath);
+
+    const store = new DurableTaskStore(storePath);
+    const sup = new TaskSupervisor({ socketPath, durableStore: store });
+
+    const preReceived: WorkerMessage[] = [];
+    const lateReceived: WorkerMessage[] = [];
+    let releasePre!: () => void;
+    let releaseLate!: () => void;
+    let subscribeLate!: () => void;
+
+    sup.registerRunner("pi", {
+      async execute(spec, ctx) {
+        if (spec.taskId === "steer-pre") {
+          ctx.onSteeringMessage(async (msg) => {
+            preReceived.push(msg);
+          });
+          await new Promise<void>((resolve) => {
+            releasePre = resolve;
+          });
+        } else {
+          await new Promise<void>((resolve) => {
+            subscribeLate = resolve;
+          });
+          ctx.onSteeringMessage(async (msg) => {
+            lateReceived.push(msg);
+          });
+          await new Promise<void>((resolve) => {
+            releaseLate = resolve;
+          });
+        }
+        return {
+          taskId: spec.taskId,
+          workerKind: "pi",
+          status: "completed",
+          summary: "Done",
+          artifacts: [],
+          verification: { passed: true, evidence: "ok" },
+          fileTrails: [],
+          nextActions: [],
+        };
+      },
+    });
+    await sup.start();
+
+    // Unknown task throws clear error.
+    await expect(sup.sendMessage("missing-task", "hello")).rejects.toThrow(/Unknown taskId/);
+
+    // Pre-registered subscriber receives steer & followup messages in order.
+    await sup.dispatch({
+      taskId: "steer-pre",
+      workerKind: "pi",
+      goal: "Handle live steering",
+      instructions: "Wait for steering",
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    await sup.sendMessage("steer-pre", "focus on tests", "steer");
+    await sup.sendMessage("steer-pre", "summarize diff after", "followup");
+    expect(preReceived.map((m) => [m.mode, m.text])).toEqual([
+      ["steer", "focus on tests"],
+      ["followup", "summarize diff after"],
+    ]);
+    releasePre();
+    await sup.waitForTask("steer-pre");
+
+    // Completed task still persists and returns the message.
+    const postDone = await sup.sendMessage("steer-pre", "post-completion note", "followup");
+    expect(postDone.text).toBe("post-completion note");
+    expect(store.listMessages("steer-pre")).toHaveLength(3);
+
+    // Queued before subscribe: messages are delivered in order immediately on subscribe.
+    await sup.dispatch({
+      taskId: "steer-late",
+      workerKind: "pi",
+      goal: "Handle queued steering",
+      instructions: "Subscribe late",
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    await sup.sendMessage("steer-late", "early-1", "steer");
+    await sup.sendMessage("steer-late", "early-2", "followup");
+    expect(lateReceived).toHaveLength(0);
+
+    subscribeLate();
+    await new Promise((r) => setTimeout(r, 25));
+    expect(lateReceived.map((m) => [m.mode, m.text])).toEqual([
+      ["steer", "early-1"],
+      ["followup", "early-2"],
+    ]);
+    releaseLate();
+    await sup.waitForTask("steer-late");
+
+    expect(store.listMessages("steer-late").map((m) => m.text)).toEqual(["early-1", "early-2"]);
+
+    await sup.stop();
+    store.close();
+  });
+
+  it("inspectTask caps outputTail and total serialized JSON to <= 2048 UTF-8 bytes with valid UTF-8", async () => {
+    const dir = makeTempDir();
+    const storePath = path.join(dir, "inspect.db");
+    const socketPath = nextTempSocketPath();
+    cleanupPaths.push(socketPath);
+
+    const store = new DurableTaskStore(storePath);
+    const sup = new TaskSupervisor({ socketPath, durableStore: store });
+    let releaseTask!: () => void;
+
+    sup.registerRunner("headless", {
+      async execute(spec, ctx) {
+        ctx.registerInspector((tailLines) => {
+          const chunk = `行日志输出-${"中文🚀".repeat(10)} (tail=${tailLines})\n`;
+          return chunk.repeat(60);
+        });
+        for (let i = 0; i < 12; i += 1) {
+          ctx.emitState("running", `Step ${i} ${"x".repeat(40)}`);
+        }
+        await new Promise<void>((resolve) => {
+          releaseTask = resolve;
+        });
+        return {
+          taskId: spec.taskId,
+          workerKind: "headless",
+          status: "completed",
+          summary: "Done",
+          artifacts: [],
+          verification: { passed: true, evidence: "ok" },
+          fileTrails: [],
+          nextActions: [],
+        };
+      },
+    });
+    await sup.start();
+
+    await sup.dispatch({
+      taskId: "inspect-1",
+      workerKind: "headless",
+      goal: "Produce lots of output",
+      instructions: "Emit logs and register inspector",
+    });
+    await new Promise((r) => setTimeout(r, 25));
+
+    for (let i = 0; i < 12; i += 1) {
+      await sup.sendMessage("inspect-1", `Message ${i} ${"m".repeat(50)}`, "followup");
+    }
+
+    const inspected = await sup.inspectTask("inspect-1", 30);
+    const parsed = WorkerInspectResultSchema.parse(inspected);
+    expect(parsed.taskId).toBe("inspect-1");
+    expect(parsed.truncated).toBe(true);
+    expect(Buffer.byteLength(parsed.outputTail ?? "", "utf8")).toBeLessThanOrEqual(1536);
+    expect(Buffer.byteLength(JSON.stringify(parsed), "utf8")).toBeLessThanOrEqual(2048);
+    expect(parsed.outputTail ?? "").not.toContain("\uFFFD");
+
+    await expect(sup.inspectTask("unknown-id")).rejects.toThrow(/Unknown taskId/);
+
+    releaseTask();
+    await sup.waitForTask("inspect-1");
+    await sup.stop();
+    store.close();
   });
 });

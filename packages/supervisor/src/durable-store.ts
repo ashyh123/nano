@@ -6,6 +6,8 @@ import {
   type HerdrAgentKind,
   type WorkerDoneReceipt,
   type WorkerKind,
+  type WorkerMessage,
+  WorkerMessageSchema,
 } from "@pa/protocol";
 
 const SUPERVISOR_SCHEMA_SQL = `
@@ -39,6 +41,17 @@ CREATE TABLE IF NOT EXISTS supervisor_events (
 );
 
 CREATE INDEX IF NOT EXISTS idx_supervisor_events_task_id ON supervisor_events(task_id);
+
+CREATE TABLE IF NOT EXISTS supervisor_messages (
+  id TEXT PRIMARY KEY,
+  task_id TEXT NOT NULL,
+  direction TEXT NOT NULL,
+  mode TEXT NOT NULL,
+  text TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_supervisor_messages_task ON supervisor_messages(task_id);
 `;
 
 export interface DurableTaskInput {
@@ -105,6 +118,15 @@ interface EventRow {
   created_at: string;
 }
 
+interface MessageRow {
+  id: string;
+  task_id: string;
+  direction: string;
+  mode: string;
+  text: string;
+  created_at: string;
+}
+
 function rowToTask(row: TaskRow): DurableTaskRecord {
   return DurableTaskRecordSchema.parse({
     taskId: row.task_id,
@@ -141,6 +163,17 @@ function rowToEvent(row: EventRow): SupervisorEventRecord {
     payloadJson: row.payload_json,
     createdAt: row.created_at,
   };
+}
+
+function rowToMessage(row: MessageRow): WorkerMessage {
+  return WorkerMessageSchema.parse({
+    id: row.id,
+    taskId: row.task_id,
+    direction: row.direction,
+    mode: row.mode,
+    text: row.text,
+    createdAt: row.created_at,
+  });
 }
 
 export class DurableTaskStore {
@@ -295,6 +328,34 @@ export class DurableTaskStore {
       )
       .all(taskId, safeLimit) as EventRow[];
     return rows.map(rowToEvent);
+  }
+
+  appendMessage(msg: WorkerMessage): WorkerMessage {
+    const parsed = WorkerMessageSchema.parse(msg);
+    this.db
+      .prepare(
+        `INSERT INTO supervisor_messages (id, task_id, direction, mode, text, created_at)
+         VALUES (?, ?, ?, ?, ?, ?)`,
+      )
+      .run(parsed.id, parsed.taskId, parsed.direction, parsed.mode, parsed.text, parsed.createdAt);
+    return parsed;
+  }
+
+  listMessages(taskId: string, limit = 200): WorkerMessage[] {
+    const safeLimit = Math.max(1, Math.floor(limit));
+    const rows = this.db
+      .prepare(
+        `SELECT id, task_id, direction, mode, text, created_at FROM (
+           SELECT rowid AS _rid, id, task_id, direction, mode, text, created_at
+           FROM supervisor_messages
+           WHERE task_id = ?
+           ORDER BY created_at DESC, rowid DESC
+           LIMIT ?
+         )
+         ORDER BY created_at ASC, _rid ASC`,
+      )
+      .all(taskId, safeLimit) as MessageRow[];
+    return rows.map(rowToMessage);
   }
 
   close(): void {

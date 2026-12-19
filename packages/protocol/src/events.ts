@@ -15,8 +15,15 @@ export const BlockEventSchema = z.object({
   type: z.literal("block"),
   taskId: z.string().min(1),
   workerKind: WorkerKindSchema,
-  blockKind: z.enum(["sedna_handoff", "herdr_blocked", "approval_required", "missing_input"]),
+  blockKind: z.enum([
+    "sedna_handoff",
+    "herdr_blocked",
+    "approval_required",
+    "missing_input",
+    "need_input",
+  ]),
   reason: z.string().min(1),
+  choices: z.array(z.string().min(1)).max(6).optional(),
   spaceId: z.string().optional(),
   tabId: z.string().optional(),
   paneId: z.string().optional(),
@@ -24,6 +31,43 @@ export const BlockEventSchema = z.object({
   timestamp: z.string().min(1),
 });
 export type BlockEvent = z.infer<typeof BlockEventSchema>;
+
+export const WorkerMessageDirectionSchema = z.enum(["router_to_worker", "worker_to_router"]);
+export type WorkerMessageDirection = z.infer<typeof WorkerMessageDirectionSchema>;
+
+export const WorkerMessageModeSchema = z.enum(["steer", "followup", "answer", "question"]);
+export type WorkerMessageMode = z.infer<typeof WorkerMessageModeSchema>;
+
+export const WorkerMessageSchema = z.object({
+  id: z.string().min(1),
+  taskId: z.string().min(1),
+  direction: WorkerMessageDirectionSchema,
+  mode: WorkerMessageModeSchema,
+  text: z.string().min(1),
+  createdAt: z.string().min(1),
+});
+export type WorkerMessage = z.infer<typeof WorkerMessageSchema>;
+
+export const WorkerInspectEventSchema = z.object({
+  eventType: z.string(),
+  summary: z.string(),
+  createdAt: z.string(),
+});
+export type WorkerInspectEvent = z.infer<typeof WorkerInspectEventSchema>;
+
+export const WorkerInspectResultSchema = z.object({
+  taskId: z.string().min(1),
+  workerKind: WorkerKindSchema,
+  status: z.string().min(1),
+  goal: z.string().min(1),
+  blockKind: z.string().optional(),
+  blockReason: z.string().optional(),
+  recentEvents: z.array(WorkerInspectEventSchema).default([]),
+  recentMessages: z.array(WorkerMessageSchema).default([]),
+  outputTail: z.string().optional(),
+  truncated: z.boolean().default(false),
+});
+export type WorkerInspectResult = z.infer<typeof WorkerInspectResultSchema>;
 
 export const ExitEventSchema = z.object({
   type: z.literal("exit"),

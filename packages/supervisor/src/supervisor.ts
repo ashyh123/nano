@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import {
   type BlockEvent,
   type DurableTaskRecord,
@@ -6,7 +7,12 @@ import {
   type StateEvent,
   type WorkerDoneReceipt,
   WorkerDoneReceiptSchema,
+  type WorkerInspectEvent,
+  type WorkerInspectResult,
+  WorkerInspectResultSchema,
   type WorkerKind,
+  type WorkerMessage,
+  WorkerMessageSchema,
   type WorkerTaskSpec,
   WorkerTaskSpecSchema,
 } from "@pa/protocol";
@@ -38,6 +44,9 @@ export interface WorkerContext {
   emitState: (phase: StateEvent["phase"], summary: string) => void;
   emitBlock: (block: Omit<BlockEvent, "type" | "taskId" | "workerKind" | "timestamp">) => void;
   waitForResume: () => Promise<unknown>;
+  askRouter: (question: string, choices?: string[]) => Promise<string>;
+  onSteeringMessage: (handler: (msg: WorkerMessage) => Promise<void> | void) => void;
+  registerInspector: (fn: (tailLines: number) => Promise<string> | string) => void;
   signal: AbortSignal;
   worktreePath?: string;
   sednaSessionId?: string;
@@ -88,6 +97,82 @@ interface InternalTaskState {
   isRecoveredBlocked?: boolean;
   worktree?: HerdrWorktreeResult;
   completionPromise?: Promise<TaskRecord>;
+  events: WorkerInspectEvent[];
+  messages: WorkerMessage[];
+  steeringInbox: WorkerMessage[];
+  steeringHandler?: (msg: WorkerMessage) => Promise<void> | void;
+  inspector?: (tailLines: number) => Promise<string> | string;
+}
+
+const MAX_IN_MEMORY_HISTORY = 50;
+const MAX_INSPECT_ITEMS = 10;
+const MAX_INSPECT_OUTPUT_BYTES = 1536;
+const MAX_INSPECT_TOTAL_BYTES = 2048;
+
+function truncateUtf8Tail(input: string, maxBytes: number): { value: string; truncated: boolean } {
+  if (maxBytes <= 0) {
+    return { value: "", truncated: input.length > 0 };
+  }
+  const buf = Buffer.from(input, "utf8");
+  if (buf.length <= maxBytes) {
+    return { value: input, truncated: false };
+  }
+  let start = buf.length - maxBytes;
+  while (start < buf.length && ((buf[start] ?? 0) & 0xc0) === 0x80) {
+    start += 1;
+  }
+  return { value: buf.subarray(start).toString("utf8"), truncated: true };
+}
+
+function truncateUtf8Head(input: string, maxBytes: number): { value: string; truncated: boolean } {
+  if (maxBytes <= 0) {
+    return { value: "", truncated: input.length > 0 };
+  }
+  const buf = Buffer.from(input, "utf8");
+  if (buf.length <= maxBytes) {
+    return { value: input, truncated: false };
+  }
+  let end = maxBytes;
+  while (end > 0 && ((buf[end] ?? 0) & 0xc0) === 0x80) {
+    end -= 1;
+  }
+  return { value: buf.subarray(0, end).toString("utf8"), truncated: true };
+}
+
+function summarizeEventPayload(eventType: string, payload: unknown): string {
+  if (payload && typeof payload === "object") {
+    const record = payload as Record<string, unknown>;
+    if (typeof record.summary === "string" && record.summary.length > 0) {
+      return record.summary;
+    }
+    if (typeof record.reason === "string" && record.reason.length > 0) {
+      return record.reason;
+    }
+    if (typeof record.stderr === "string" && record.stderr.length > 0) {
+      return record.stderr;
+    }
+    if (typeof record.exitCode === "number") {
+      return `exitCode=${record.exitCode}`;
+    }
+    if (typeof record.phase === "string" && record.phase.length > 0) {
+      return `phase=${record.phase}`;
+    }
+  }
+  try {
+    return JSON.stringify(payload ?? eventType);
+  } catch {
+    return eventType;
+  }
+}
+
+function extractAnswerText(payload: unknown): string {
+  if (typeof payload === "string") {
+    return payload;
+  }
+  if (payload && typeof payload === "object" && "answer" in payload) {
+    return String((payload as { answer: unknown }).answer);
+  }
+  return JSON.stringify(payload ?? "");
 }
 
 function durableRecordToTaskRecord(durable: DurableTaskRecord): TaskRecord {
@@ -221,6 +306,9 @@ export class TaskSupervisor {
           record,
           controller,
           isRecoveredBlocked: true,
+          events: [],
+          messages: [],
+          steeringInbox: [],
         };
 
         state.completionPromise = new Promise<TaskRecord>((resolveCompletion) => {
@@ -310,6 +398,9 @@ export class TaskSupervisor {
         this.tasks.set(record.taskId, {
           record,
           controller: new AbortController(),
+          events: [],
+          messages: [],
+          steeringInbox: [],
         });
         this.persistTask(record);
         this.ledger?.appendFailure({
@@ -387,6 +478,9 @@ export class TaskSupervisor {
       record,
       controller,
       worktree,
+      events: [],
+      messages: [],
+      steeringInbox: [],
     };
     this.tasks.set(spec.taskId, state);
     this.persistTask(record, {
@@ -437,6 +531,126 @@ export class TaskSupervisor {
     }
   }
 
+  async sendMessage(
+    taskId: string,
+    text: string,
+    mode: "steer" | "followup" = "steer",
+  ): Promise<WorkerMessage> {
+    const state = this.tasks.get(taskId);
+    if (!state) {
+      throw new Error(`Unknown taskId: ${taskId}`);
+    }
+    if (text.length === 0) {
+      throw new Error("Message text must not be empty");
+    }
+
+    const msg = this.recordMessage(state, "router_to_worker", mode, text);
+    this.emitStateEvent(
+      taskId,
+      state.record.workerKind,
+      "running",
+      `Router sent ${mode} message to worker`,
+    );
+
+    if (state.record.status === "blocked" && state.record.blockKind === "need_input") {
+      this.resumeTask(taskId, { answer: text });
+    } else if (
+      state.record.status === "running" ||
+      state.record.status === "queued" ||
+      state.record.status === "blocked"
+    ) {
+      if (state.steeringHandler) {
+        try {
+          await state.steeringHandler(msg);
+        } catch {
+          // Keep message persisted even if the live handler throws.
+        }
+      } else {
+        state.steeringInbox.push(msg);
+      }
+    }
+
+    return msg;
+  }
+
+  async inspectTask(taskId: string, tailLines = 30): Promise<WorkerInspectResult> {
+    const state = this.tasks.get(taskId);
+    if (!state) {
+      throw new Error(`Unknown taskId: ${taskId}`);
+    }
+
+    const safeTailLines = Math.max(1, Math.floor(tailLines));
+    const recentEvents: WorkerInspectEvent[] = this.durableStore
+      ? this.durableStore
+          .listEvents(taskId, 200)
+          .slice(-MAX_INSPECT_ITEMS)
+          .map((ev) => ({
+            eventType: ev.eventType,
+            summary: summarizeEventPayload(ev.eventType, ev.payload),
+            createdAt: ev.createdAt,
+          }))
+      : state.events.slice(-MAX_INSPECT_ITEMS).map((ev) => ({ ...ev }));
+
+    const recentMessages: WorkerMessage[] = this.durableStore
+      ? this.durableStore.listMessages(taskId, MAX_INSPECT_ITEMS)
+      : state.messages.slice(-MAX_INSPECT_ITEMS).map((msg) => ({ ...msg }));
+
+    let outputTail: string | undefined;
+    let truncated = false;
+    if (state.inspector) {
+      try {
+        const raw = await state.inspector(safeTailLines);
+        outputTail = typeof raw === "string" ? raw : String(raw ?? "");
+      } catch (err) {
+        outputTail = `[inspector error: ${err instanceof Error ? err.message : String(err)}]`;
+      }
+      const capped = truncateUtf8Tail(outputTail, MAX_INSPECT_OUTPUT_BYTES);
+      outputTail = capped.value;
+      if (capped.truncated) {
+        truncated = true;
+      }
+    }
+
+    const result: WorkerInspectResult = {
+      taskId: state.record.taskId,
+      workerKind: state.record.workerKind,
+      status: state.record.status,
+      goal: state.record.goal,
+      blockKind: state.record.blockKind,
+      blockReason: state.record.blockReason,
+      recentEvents,
+      recentMessages,
+      outputTail,
+      truncated,
+    };
+
+    while (Buffer.byteLength(JSON.stringify(result), "utf8") > MAX_INSPECT_TOTAL_BYTES) {
+      result.truncated = true;
+      if (result.recentMessages.length > 0) {
+        result.recentMessages.shift();
+      } else if (result.recentEvents.length > 0) {
+        result.recentEvents.shift();
+      } else if (result.outputTail !== undefined && result.outputTail.length > 0) {
+        const currentBytes = Buffer.byteLength(result.outputTail, "utf8");
+        const nextBytes = Math.max(0, Math.floor(currentBytes / 2) - 1);
+        const trimmed = truncateUtf8Tail(result.outputTail, nextBytes);
+        result.outputTail = trimmed.value.length > 0 ? trimmed.value : undefined;
+      } else if (result.blockReason && result.blockReason.length > 16) {
+        const currentBytes = Buffer.byteLength(result.blockReason, "utf8");
+        const nextBytes = Math.max(16, Math.floor(currentBytes / 2));
+        result.blockReason = truncateUtf8Head(result.blockReason, nextBytes).value;
+      } else if (result.goal.length > 16) {
+        const currentBytes = Buffer.byteLength(result.goal, "utf8");
+        const nextBytes = Math.max(16, Math.floor(currentBytes / 2));
+        result.goal = truncateUtf8Head(result.goal, nextBytes).value;
+      } else {
+        break;
+      }
+    }
+
+    return WorkerInspectResultSchema.parse(result);
+  }
+
   private async runTask(
     spec: WorkerTaskSpec,
     runner: WorkerRunner,
@@ -473,6 +687,7 @@ export class TaskSupervisor {
         };
         this.bus.emit(event);
         this.durableStore?.appendEvent(event.taskId, event.type, event);
+        this.pushInspectEvent(event.taskId, event.type, block.reason, event.timestamp);
       },
       waitForResume: () => {
         if (state.controller.signal.aborted) {
@@ -486,6 +701,60 @@ export class TaskSupervisor {
           state.resumeResolver = resolve;
           state.resumeRejecter = reject;
         });
+      },
+      askRouter: async (question, choices) => {
+        this.recordMessage(state, "worker_to_router", "question", question);
+        const normalizedChoices = choices
+          ?.map((c) => c.trim())
+          .filter((c) => c.length > 0)
+          .slice(0, 6);
+        ctx.emitBlock({
+          blockKind: "need_input",
+          reason: question,
+          choices:
+            normalizedChoices && normalizedChoices.length > 0 ? normalizedChoices : undefined,
+          resumeHint: "Answer via /resume <taskId> <answer> or Router auto-answer",
+        });
+        const payload = await ctx.waitForResume();
+        const answer = extractAnswerText(payload);
+        this.recordMessage(
+          state,
+          "router_to_worker",
+          "answer",
+          answer.length > 0 ? answer : "(empty)",
+        );
+        return answer;
+      },
+      onSteeringMessage: (handler) => {
+        state.steeringHandler = handler;
+        if (state.steeringInbox.length === 0) {
+          return;
+        }
+        const pending = state.steeringInbox.splice(0, state.steeringInbox.length);
+        let chain: Promise<void> | undefined;
+        for (const msg of pending) {
+          const invoke = () => {
+            try {
+              const res = handler(msg);
+              if (res && typeof (res as Promise<void>).then === "function") {
+                return (res as Promise<void>).catch(() => {
+                  // Ignore handler error to keep draining queued messages in order.
+                });
+              }
+            } catch {
+              // Ignore sync handler error to keep draining queued messages in order.
+            }
+            return undefined;
+          };
+          if (chain) {
+            chain = chain.then(() => invoke());
+          } else {
+            chain = invoke();
+          }
+        }
+      },
+      registerInspector: (fn) => {
+        state.inspector = fn;
       },
       signal: state.controller.signal,
       worktreePath: state.record.worktreePath,
@@ -578,6 +847,12 @@ export class TaskSupervisor {
   private emitExitEvent(event: ExitEvent): void {
     this.bus.emit(event);
     this.durableStore?.appendEvent(event.taskId, event.type, event);
+    this.pushInspectEvent(
+      event.taskId,
+      event.type,
+      event.stderr ? `exit=${event.exitCode}: ${event.stderr}` : `exit=${event.exitCode}`,
+      event.timestamp,
+    );
   }
 
   private emitStateEvent(
@@ -596,5 +871,44 @@ export class TaskSupervisor {
     };
     this.bus.emit(event);
     this.durableStore?.appendEvent(event.taskId, event.type, event);
+    this.pushInspectEvent(taskId, event.type, summary, event.timestamp);
+  }
+
+  private pushInspectEvent(
+    taskId: string,
+    eventType: string,
+    summary: string,
+    createdAt: string,
+  ): void {
+    const state = this.tasks.get(taskId);
+    if (!state) {
+      return;
+    }
+    state.events.push({ eventType, summary, createdAt });
+    if (state.events.length > MAX_IN_MEMORY_HISTORY) {
+      state.events.splice(0, state.events.length - MAX_IN_MEMORY_HISTORY);
+    }
+  }
+
+  private recordMessage(
+    state: InternalTaskState,
+    direction: WorkerMessage["direction"],
+    mode: WorkerMessage["mode"],
+    text: string,
+  ): WorkerMessage {
+    const msg = WorkerMessageSchema.parse({
+      id: `msg-${crypto.randomUUID()}`,
+      taskId: state.record.taskId,
+      direction,
+      mode,
+      text,
+      createdAt: new Date().toISOString(),
+    });
+    this.durableStore?.appendMessage(msg);
+    state.messages.push(msg);
+    if (state.messages.length > MAX_IN_MEMORY_HISTORY) {
+      state.messages.splice(0, state.messages.length - MAX_IN_MEMORY_HISTORY);
+    }
+    return msg;
   }
 }

@@ -2,19 +2,23 @@
 
 ## Layers
 
-- **IN/OUT Channels (`@pa/channels`)**: Normalizes user input and renders `LayeredCard` responses (`dialogue`, `task`, `system`, `memory`). Phase 1 ships a local CLI/TUI; Phase 3 adds Telegram, Feishu interactive cards, and signed Sedna webhooks (`X-Sedna-Signature-256`).
-- **T1 Thin Router (`@pa/router`)**: Powered by `@mariozechner/pi-coding-agent` (`createAgentSession`). Pins `L0` at the prompt head, handles fast Q&A directly, dispatches heavy/browser/code tasks to T2, verifies `worker-done` receipts, and runs 6-part post-compaction `L2` relays.
-- **T2 Supervisor (`@pa/supervisor`)**: Zero-polling Unix Domain Socket event bus (`state`, `block`, `exit`) managing task lifecycles, `herdr` / `git worktree` isolation, `sedna` Space isolation, and automatic L3 failure/trail recording.
+- **IN/OUT Channels (`@pa/channels`)**: Normalizes user input and renders `LayeredCard` responses (`dialogue`, `task`, `system`, `memory`). Phase 1 ships a local CLI/TUI (`/dispatch <pi|headless|sedna|herdr> [gemini|codex|devin] <goal>`); Phase 3 adds Telegram polling, Feishu interactive cards (official `@larksuiteoapi/node-sdk` WebSocket long connection by default, optional HTTP webhook), and signed Sedna webhooks (`X-Sedna-Signature-256`).
+- **T1 Thin Router (`@pa/router`)**: Powered by `@mariozechner/pi-coding-agent` (`createAgentSession`) operating under the **Nano** identity (`data/l0/identity.md`). Pins `L0` at byte 0, injects `DEFAULT_ROUTER_RUNTIME_SKELETON` (`1025B`) inside bounded Zone C (`<= 4096B`) so total prompt always stays `<= 16,384B`, handles fast Q&A directly, routes heavy/audit/browser/code tasks to T2 (`pi`, `headless`, `sedna`, `herdr`), verifies `worker-done` receipts, and runs 6-part post-compaction `L2` relays.
+- **T2 Supervisor (`@pa/supervisor`)**: Zero-polling Unix Domain Socket event bus (`state`, `block`, `exit`) managing task lifecycles, `herdr` / `git worktree` isolation, `sedna` Space isolation, durable task persistence (`supervisor.db`), and automatic L3 failure/trail recording.
 - **T3 Thin Workers (`@pa/workers`)**:
-  - `PiWorker`: Headless `@mariozechner/pi-coding-agent` execution in isolated worktrees with read-only `pa-ledger` access and `git diff` file trail collection.
-  - `SednaWorker`: Isolated `sedna run --session pa-<taskId>` execution with `handOff -> block -> resume` human-in-the-loop support.
+  - `PiWorker`: Headless `@mariozechner/pi-coding-agent` execution in isolated worktrees with `ask_router`, steering/inspection hooks, read-only `pa-ledger` + `obelisk --search` guidance, and `git diff` file trail collection.
+  - `HeadlessWorker` (`workerKind = "headless"`): Stateless one-shot audits, scripts, and builds via `execFile` (with `metadata.args`) or shell `spawn`, pre-execution approval checks, capped stdout/stderr buffering + `registerInspector` output tail, `git diff` file trails, and strict `WorkerDoneReceiptSchema` receipts. Registered in both CLI and `pa-daemon`.
+  - `SednaWorker`: Isolated `sedna run --session pa-<taskId>` execution with `handOff -> block -> resume` human-in-the-loop support, `ask_router`, and steering/run-summary inspection.
+  - `HerdrAgentWorker`: Interactive `herdr` coding panes (`gemini`, `codex`, `devin`, `pi`, `agy`) sharing `PA_LEDGER_GUIDANCE` (`pa-ledger` + read-only `obelisk --search`), pane output inspection, and live prompt steering.
 - **Track A Memory (`@pa/memory`)**:
-  - `L0`: Frozen static core (`<= 8KB` Markdown).
+  - `L0`: Frozen static core (`<= 8KB` Markdown) establishing **Nano** identity, owner profile, and invariants.
   - `L1`: State Slots (single-value authoritative KV) and Narrative Stream (FTS5 + 10-day half-life decay).
   - `L2`: 6-part Rolling Recaps (`goal`, `decisions`, `state`, `artifacts`, `risks`, `next`) linked via `ledgerSessionId`.
   - Phase 2 Zero-Embedding Memory: `Dreaming + Topic Index + ObeliskAdapter` with transparent `L3Ledger` fallback (replaces vector embeddings).
-- **Track B Ledger (`@pa/memory` + `pa-ledger` CLI)**:
+- **Track B Ledger (`@pa/memory` + `pa-ledger` CLI + `@obelisk-apps/cli@0.5.0`)**:
   - `L3`: SQLite + FTS5 storing pre-compaction `l3_sessions`, `l3_file_trails`, and `l3_failure_ledger`.
+  - `ObeliskAdapter`: Integrates directly with real `@obelisk-apps/cli@0.5.0` (`--version`, `--search "<query>" --limit N`, `--query <file.js>` drilldown against `~/.obelisk/obelisk.sqlite`) via `execFile` array arguments (no shell interpolation), ignoring non-fatal stderr warnings (e.g. Hermes schema v25 / Node `ExperimentalWarning: SQLite`) when stdout parses cleanly as JSON, and transparently falling back to `L3Ledger` on unavailability, error, timeout, or invalid output.
+  - Workers receive shared read-only `PA_LEDGER_GUIDANCE` covering both `pa-ledger` and `obelisk --search "<query>" --limit 5`.
 
 ## Phase 2: Zero-Embedding Memory & Dreaming
 
@@ -28,7 +32,7 @@
 - **Fixed `16,384B` (16 KB) 3-Zone System Prompt Budget**:
   - **Zone A (`8KB L0`)**: Frozen static core identity and invariants.
   - **Zone B (`4KB Dreamed Zone B`)**: Session-pinned dreamed memory and Topic Index summary.
-  - **Zone C (`4KB Runtime Skeleton`)**: Active runtime context, tool/channel bindings, and operational directives.
+  - **Zone C (`4KB Runtime Skeleton`)**: Injects `DEFAULT_ROUTER_RUNTIME_SKELETON` (`1025B`, documenting **Nano** identity, fast triage, `pi`/`headless`/`sedna`/`herdr` worker routing, and memory/ledger/worker tool routing) alongside active runtime context via `composeBoundedRuntimeSkeleton()` + `boundRuntimeSkeleton()` so total prompt stays `<= 16,384B`.
 - **5-Layer Code Guardrails**:
   1. **Hard Byte-Budget Enforcement**: Strict `16,384B` (`8KB + 4KB + 4KB`) truncation/validation at prompt assembly.
   2. **Session-Pinned Immutability**: Zone B is snapshotted once per session to guarantee KV cache stability.
@@ -51,7 +55,16 @@
 - **Signed Webhook Server (`SednaWebhookServer`)**:
   - Defaults to `127.0.0.1:18790` (enabled when `PA_WEBHOOK_SECRET` is configured).
   - Serves `GET /health`, `POST /webhooks/sedna` (constant-time HMAC-SHA256 verification via `X-Sedna-Signature-256`, resuming blocked tasks on `handoff_resumed` and broadcasting `[Task]`/`[System]` cards), and `POST /webhooks/feishu` when Feishu is configured.
-- **Zero-Dependency IM Channels**:
-  - `TelegramAdapter`: Uses Node 22 global `fetch` with `getUpdates` polling, fail-closed `allowedChatIds`, `LayeredCard` formatting, and inline Approve/Deny/Resume keyboards.
-  - `FeishuAdapter`: Uses Node 22 global `fetch` with cached `tenant_access_token`, interactive card rendering, `verificationToken` constant-time checks, `url_verification`, `im.message.receive_v1`, and card action callbacks (v1/v2).
-  - Shared daemon inbound command router handles `/approve <id>`, `/deny <id>`, `/resume <id>`, `/tasks`, `/dream status`, `/cron list`, and natural-language prompts via `ThinRouter`.
+- **IM Channels**:
+  - `TelegramAdapter`: Zero-dependency Node 22 global `fetch` with `getUpdates` polling, fail-closed `allowedChatIds`, `LayeredCard` formatting, and inline Approve/Deny/Resume keyboards.
+  - `FeishuAdapter`: Uses the official `@larksuiteoapi/node-sdk` WebSocket long connection (`WSClient` + `EventDispatcher`, default `connectionMode = "websocket"`) so no public callback URL is required, plus Node 22 global `fetch` with cached `tenant_access_token` for sending interactive cards. Also supports optional HTTP webhook mode (`connectionMode = "webhook"` via `POST /webhooks/feishu`, constant-time `verificationToken` checks, `url_verification`, `im.message.receive_v1`, and card action callbacks v1/v2).
+  - Shared daemon inbound command router handles `/approve <id>`, `/deny <id>`, `/resume <id> [answer...]`, `/msg <id> <text>`, `/inspect <id>`, `/tasks`, `/dream status`, `/cron list`, and natural-language prompts via `ThinRouter`.
+
+## Router ↔ Worker Bidirectional Channel
+
+Four bounded primitives connect `ThinRouter` and running workers via `TaskSupervisor`:
+
+- **`message_worker`**: Sends `steer` (in-flight guidance, default) or `followup` messages via `TaskSupervisor.sendMessage(taskId, text, mode)`. Answering a `need_input`-blocked worker resumes it directly.
+- **`ask_router` + `need_input` Memory-Backed Auto-Answer**: Workers block with `blockKind: "need_input"` and optional `choices`. `ThinRouter.tryAutoAnswerNeedInput(event)` queries L1 state slots; high-confidence key or choice matches auto-resume the worker and emit a `[Memory]` card with `L1_SLOT` provenance, while misses escalate as a `[Task]` blocked card listing numbered choices and `/resume <taskId> <answer>` / `/msg <taskId> <answer>` hints.
+- **Bounded `inspect_worker <= 2KB`**: Calls `TaskSupervisor.inspectTask(taskId, tailLines)` to return recent events, messages, and a UTF-8-safe output tail strictly capped at `2048B` total JSON so inspection never bloats the Router context window.
+- **Verification Rework Cap `<= 2`**: `ThinRouter.verifyReceiptWithRework(receipt, opts)` checks `receipt.verification.passed` and dispatches a structured `followup` rework message on failure up to `maxAutoReworks = 2` attempts per `taskId`, stopping cleanly once the cap is reached.

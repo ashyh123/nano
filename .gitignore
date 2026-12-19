@@ -4,6 +4,7 @@ dist/
 data/
 .env
 .worktrees/
+.pa-worktrees/
 *.db
 *.db-shm
 *.db-wal

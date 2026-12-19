@@ -23,8 +23,12 @@ import {
   type MemoryStore,
   type RecordCompactionResult,
   type RenderDreamedZoneBResult,
+  type StateSlot,
+  SYSTEM_PROMPT_TOTAL_MAX_BYTES,
+  ZONE_C_RUNTIME_MAX_BYTES,
 } from "@pa/memory";
 import {
+  type BlockEvent,
   type HerdrAgentKind,
   type LayeredCard,
   LayeredCardSchema,
@@ -46,6 +50,42 @@ export const ENV_LLM_API_KEYS = [
   "GEMINI_API_KEY",
   "OPENROUTER_API_KEY",
 ] as const;
+
+export const DEFAULT_ROUTER_RUNTIME_SKELETON = `## Router Runtime Guide (Zone C)
+You are Nano's Thin Router. Follow Fast Triage: answer lightweight Q&A, memory lookups, and status checks directly without spawning workers.
+
+### Worker Routing (via dispatch_worker)
+- pi: coding and repo edits in an isolated git worktree.
+- headless: stateless audits, scripts & builds (one-shot commands).
+- sedna: live browser automation; uses handOff on login/2FA/CAPTCHA.
+- herdr: interactive coding panes (codex / gemini / devin).
+
+### Tool Routing
+- Memory L1: memory_recall (slots, topics, narratives), memory_set_slot (overwrite key/value slot), memory_log_narrative (append event note).
+- Archive L3: obelisk_search (cross-tool L3 ledger with fallback), ledger_search (FTS5 archived sessions), ledger_drilldown (full session transcript).
+- Workers: dispatch_worker (start pi/headless/sedna/herdr task), message_worker (steer/followup mid-task or answer need_input), inspect_worker (bounded status/output tail <= 2KB), resume_blocked_task (resume blocked task with optional payload).`;
+
+function composeBoundedRuntimeSkeleton(
+  l0: L0CoreResult,
+  zoneB: RenderDreamedZoneBResult,
+  extraRuntime?: string,
+): string {
+  const trimmedExtra = extraRuntime?.trim() ?? "";
+  const cleanedExtra = trimmedExtra.includes(DEFAULT_ROUTER_RUNTIME_SKELETON)
+    ? trimmedExtra.replace(DEFAULT_ROUTER_RUNTIME_SKELETON, "").trim()
+    : trimmedExtra;
+  const raw =
+    cleanedExtra.length === 0
+      ? DEFAULT_ROUTER_RUNTIME_SKELETON
+      : `${DEFAULT_ROUTER_RUNTIME_SKELETON}\n\n${cleanedExtra}`;
+
+  const prefixBytes = l0.bytes + (zoneB.text.length > 0 ? 2 + zoneB.bytes : 0);
+  const maxZoneCBytes = Math.max(
+    0,
+    Math.min(ZONE_C_RUNTIME_MAX_BYTES, SYSTEM_PROMPT_TOTAL_MAX_BYTES - prefixBytes - 2),
+  );
+  return boundRuntimeSkeleton(raw, maxZoneCBytes).text;
+}
 
 export const DEEPSEEK_V41_FLASH_MODEL = {
   id: "deepseek-flash",
@@ -331,11 +371,15 @@ export class PiRouterModelBackend implements RouterModelBackend {
       dynamicRuntime = dynamicRuntime.slice(this.pinnedL0.text.length).trimStart();
     }
 
-    const boundedRuntime = boundRuntimeSkeleton(dynamicRuntime);
+    const runtimeSkeleton = composeBoundedRuntimeSkeleton(
+      this.pinnedL0,
+      this.pinnedZoneB,
+      dynamicRuntime,
+    );
     return assembleSystemPrompt({
       l0: this.pinnedL0,
       zoneB: this.pinnedZoneB,
-      runtimeSkeleton: boundedRuntime.text,
+      runtimeSkeleton,
     });
   }
 
@@ -477,6 +521,203 @@ function makeToolTextResult<TDetails = unknown>(
   };
 }
 
+const NEED_INPUT_STOPWORDS: ReadonlySet<string> = new Set([
+  "the",
+  "and",
+  "for",
+  "with",
+  "from",
+  "that",
+  "this",
+  "what",
+  "which",
+  "where",
+  "when",
+  "who",
+  "how",
+  "why",
+  "should",
+  "would",
+  "could",
+  "will",
+  "shall",
+  "can",
+  "may",
+  "might",
+  "use",
+  "used",
+  "using",
+  "set",
+  "get",
+  "your",
+  "our",
+  "their",
+  "have",
+  "has",
+  "had",
+  "not",
+  "are",
+  "was",
+  "were",
+  "been",
+  "being",
+  "into",
+  "about",
+  "over",
+  "under",
+  "does",
+  "did",
+  "done",
+  "please",
+  "choose",
+  "select",
+  "pick",
+  "option",
+  "options",
+  "answer",
+  "input",
+  "need",
+  "needs",
+  "want",
+  "wants",
+  "true",
+  "false",
+  "yes",
+  "here",
+  "there",
+  "then",
+  "than",
+  "also",
+  "just",
+  "only",
+  "user",
+  "pref",
+  "prefs",
+  "config",
+  "setting",
+  "settings",
+  "app",
+  "active",
+  "current",
+  "default",
+  "value",
+  "values",
+  "task",
+  "worker",
+]);
+
+function normalizeTextTokens(text: string): string[] {
+  return text
+    .toLowerCase()
+    .split(/[^\p{L}\p{N}]+/u)
+    .filter(Boolean);
+}
+
+function normalizePhrase(text: string): string {
+  return normalizeTextTokens(text).join(" ");
+}
+
+function tokenizeMeaningful(text: string): string[] {
+  return normalizeTextTokens(text).filter(
+    (token) => token.length >= 3 && !NEED_INPUT_STOPWORDS.has(token),
+  );
+}
+
+function matchSlotForNeedInput(
+  reason: string,
+  choices: string[] | undefined,
+  slots: StateSlot[],
+): { slot: StateSlot; answer: string } | null {
+  if (slots.length === 0) {
+    return null;
+  }
+
+  const normalizedReason = ` ${normalizePhrase(reason)} `;
+  const meaningfulReasonTokens = new Set(tokenizeMeaningful(reason));
+  const choiceMap = new Map<string, string>();
+  if (choices) {
+    for (const choice of choices) {
+      const trimmed = choice.trim();
+      if (trimmed.length > 0) {
+        choiceMap.set(trimmed.toLowerCase(), trimmed);
+      }
+    }
+  }
+  const hasChoices = choiceMap.size > 0;
+
+  const candidates: Array<{ slot: StateSlot; answer: string; score: number }> = [];
+  for (const slot of slots) {
+    const slotValueTrimmed = slot.value.trim();
+    if (slotValueTrimmed.length === 0) {
+      continue;
+    }
+
+    const keyTokens = normalizeTextTokens(slot.key);
+    const normalizedKey = keyTokens.join(" ");
+    const meaningfulKeySegments = keyTokens.filter(
+      (seg) => seg.length >= 3 && !NEED_INPUT_STOPWORDS.has(seg),
+    );
+    const leafSegment = meaningfulKeySegments[meaningfulKeySegments.length - 1];
+
+    const matchedChoice = choiceMap.get(slotValueTrimmed.toLowerCase());
+    if (hasChoices && !matchedChoice) {
+      continue;
+    }
+
+    let score = 0;
+    if (normalizedKey.length >= 3 && normalizedReason.includes(` ${normalizedKey} `)) {
+      score += 100;
+    }
+    if (matchedChoice) {
+      score += 80;
+    }
+    for (const seg of meaningfulKeySegments) {
+      if (meaningfulReasonTokens.has(seg)) {
+        score += seg === leafSegment ? 30 : 20;
+      }
+    }
+
+    if (score > 0) {
+      candidates.push({
+        slot,
+        answer: matchedChoice ?? slotValueTrimmed,
+        score,
+      });
+    }
+  }
+
+  if (candidates.length === 0) {
+    return null;
+  }
+
+  candidates.sort((a, b) => b.score - a.score);
+  const [top, second] = candidates;
+  if (!top) {
+    return null;
+  }
+  if (
+    second &&
+    second.score === top.score &&
+    second.answer.toLowerCase() !== top.answer.toLowerCase()
+  ) {
+    return null;
+  }
+  return { slot: top.slot, answer: top.answer };
+}
+
+function formatBlockChoices(choices?: string[]): string {
+  if (!choices || choices.length === 0) {
+    return "";
+  }
+  return `\nOptions:\n${choices.map((choice, idx) => `${idx + 1}. ${choice}`).join("\n")}`;
+}
+
+function formatNeedInputBody(event: BlockEvent): string {
+  const choicesText = formatBlockChoices(event.choices);
+  const replyHint = `/resume ${event.taskId} <answer> or /msg ${event.taskId} <answer>`;
+  return `${event.reason}${choicesText}\nReply: ${replyHint}`;
+}
+
 export class ThinRouter {
   readonly memory: MemoryStore;
   readonly supervisor?: TaskSupervisor;
@@ -486,6 +727,7 @@ export class ThinRouter {
   private readonly onActivity?: () => void;
   private readonly turnProvenance: MemoryProvenance[] = [];
   private readonly turnDispatchedTaskIds: string[] = [];
+  private readonly reworkAttempts = new Map<string, number>();
 
   constructor(options: ThinRouterOptions) {
     this.memory = options.memory;
@@ -576,11 +818,11 @@ export class ThinRouter {
     zoneB: RenderDreamedZoneBResult;
   } {
     const zoneB = this.memory.renderZoneB();
-    const boundedRuntime = boundRuntimeSkeleton(extraContext?.trim() ?? "");
+    const runtimeSkeleton = composeBoundedRuntimeSkeleton(this.l0Snapshot, zoneB, extraContext);
     const assembled = assembleSystemPrompt({
       l0: this.l0Snapshot,
       zoneB,
-      runtimeSkeleton: boundedRuntime.text,
+      runtimeSkeleton,
     });
     return { assembled, zoneB };
   }
@@ -750,7 +992,7 @@ export class ThinRouter {
       name: "dispatch_worker",
       label: "Dispatch Worker",
       description:
-        "Dispatch an asynchronous background worker task via TaskSupervisor (supports pi, sedna, headless, and herdr for gemini/codex/devin).",
+        "Dispatch an asynchronous background worker task via TaskSupervisor (pi: isolated coding worktree; headless: stateless audits/scripts/builds; sedna: browser automation; herdr: gemini/codex/devin interactive coding panes).",
       parameters: Type.Object({
         taskId: Type.Optional(Type.String()),
         workerKind: Type.Union([
@@ -813,6 +1055,53 @@ export class ThinRouter {
       },
     });
 
+    const messageWorkerTool = defineTool({
+      name: "message_worker",
+      label: "Message Worker",
+      description:
+        "Send a steering or follow-up message to a worker task via TaskSupervisor (also answers need_input prompts).",
+      parameters: Type.Object({
+        taskId: Type.String({ description: "Target worker task ID" }),
+        text: Type.String({ description: "Message text for the worker" }),
+        mode: Type.Optional(
+          Type.Union([Type.Literal("steer"), Type.Literal("followup")], {
+            description: "Delivery mode (default: steer)",
+          }),
+        ),
+      }),
+      execute: async (_toolCallId, params) => {
+        if (!this.supervisor) {
+          throw new Error("TaskSupervisor is not configured on ThinRouter");
+        }
+        const message = await this.supervisor.sendMessage(
+          params.taskId,
+          params.text,
+          params.mode ?? "steer",
+        );
+        return makeToolTextResult(message);
+      },
+    });
+
+    const inspectWorkerTool = defineTool({
+      name: "inspect_worker",
+      label: "Inspect Worker",
+      description:
+        "Inspect bounded live worker status, recent events, messages, and output tail (<= 2KB).",
+      parameters: Type.Object({
+        taskId: Type.String({ description: "Target worker task ID" }),
+        tailLines: Type.Optional(
+          Type.Number({ description: "Max output tail lines to inspect (default: 30)" }),
+        ),
+      }),
+      execute: async (_toolCallId, params) => {
+        if (!this.supervisor) {
+          throw new Error("TaskSupervisor is not configured on ThinRouter");
+        }
+        const snapshot = await this.supervisor.inspectTask(params.taskId, params.tailLines ?? 30);
+        return makeToolTextResult(snapshot);
+      },
+    });
+
     return [
       memoryRecallTool,
       memorySetSlotTool,
@@ -822,6 +1111,8 @@ export class ThinRouter {
       ledgerDrilldownTool,
       dispatchWorkerTool,
       resumeBlockedTaskTool,
+      messageWorkerTool,
+      inspectWorkerTool,
     ];
   }
 
@@ -957,6 +1248,146 @@ export class ThinRouter {
   }
 
   /**
+   * Attempts to auto-answer a `need_input` worker block from authoritative L1 slots.
+   * Escalates with a `[Task]` card (formatting numbered choices when present) on miss.
+   */
+  async tryAutoAnswerNeedInput(
+    event: BlockEvent,
+  ): Promise<{ answered: boolean; answer?: string; provenance: MemoryProvenance[] }> {
+    if (event.blockKind !== "need_input") {
+      return { answered: false, provenance: [] };
+    }
+
+    let recalled = this.memory.l1.recall(event.reason, { limit: 5 });
+    let match = matchSlotForNeedInput(event.reason, event.choices, recalled.slots);
+
+    if (!match) {
+      const fallbackQuery = [...tokenizeMeaningful(event.reason), ...(event.choices ?? [])]
+        .join(" ")
+        .trim();
+      if (fallbackQuery.length > 0 && fallbackQuery !== event.reason.trim()) {
+        recalled = this.memory.l1.recall(fallbackQuery, { limit: 5 });
+        match = matchSlotForNeedInput(event.reason, event.choices, recalled.slots);
+      }
+    }
+
+    const now = new Date().toISOString();
+    if (match && this.supervisor) {
+      const { slot, answer } = match;
+      const provenance: MemoryProvenance[] = [
+        MemoryProvenanceSchema.parse({
+          layer: "L1_SLOT",
+          refId: slot.key,
+          label: `${slot.key}=${slot.value}`,
+          timestamp: slot.updatedAt,
+        }),
+      ];
+
+      try {
+        this.supervisor.resumeTask(event.taskId, { answer });
+      } catch {
+        // Task may already be resumed or no longer blocked.
+      }
+
+      const memoryCard = LayeredCardSchema.parse({
+        id: randomUUID(),
+        kind: "memory",
+        title: "Auto-Answered Worker Input",
+        body: `Task ${event.taskId} auto-answered "${answer}" from L1 slot ${slot.key}.`,
+        taskId: event.taskId,
+        provenance,
+        createdAt: now,
+      });
+      this.emitCard(memoryCard);
+
+      return { answered: true, answer, provenance };
+    }
+
+    const blockedCard = LayeredCardSchema.parse({
+      id: randomUUID(),
+      kind: "task",
+      title: "Task Blocked (need_input)",
+      body: formatNeedInputBody(event),
+      taskId: event.taskId,
+      status: "blocked",
+      provenance: [],
+      actions: [
+        {
+          id: "resume",
+          label: "Resume Task",
+          command: `/resume ${event.taskId}`,
+        },
+      ],
+      createdAt: now,
+    });
+    this.emitCard(blockedCard);
+
+    return { answered: false, provenance: [] };
+  }
+
+  /**
+   * Verifies a `WorkerDoneReceipt` and sends a structured follow-up rework message
+   * when verification fails, capped at `maxAutoReworks` (default `2`) per `taskId`.
+   */
+  async verifyReceiptWithRework(
+    receipt: WorkerDoneReceipt,
+    opts?: { maxAutoReworks?: number; originalSpec?: WorkerTaskSpec },
+  ): Promise<{
+    cards: LayeredCard[];
+    needsRework: boolean;
+    reworkAttempt: number;
+    reworkMessageSent: boolean;
+  }> {
+    const maxAutoReworks = opts?.maxAutoReworks ?? 2;
+    const cards = this.verifyReceipt(receipt);
+    const previous = this.reworkAttempts.get(receipt.taskId) ?? 0;
+
+    if (receipt.verification.passed) {
+      return {
+        cards,
+        needsRework: false,
+        reworkAttempt: previous,
+        reworkMessageSent: false,
+      };
+    }
+
+    const nextAttempt = previous + 1;
+    if (nextAttempt <= maxAutoReworks && this.supervisor) {
+      this.reworkAttempts.set(receipt.taskId, nextAttempt);
+      const goalLine = opts?.originalSpec?.goal ? `\nGoal: ${opts.originalSpec.goal}` : "";
+      const nextLine =
+        receipt.nextActions.length > 0 ? `\nNext actions: ${receipt.nextActions.join("; ")}` : "";
+      const reworkMessage = [
+        `Rework required for task ${receipt.taskId} (attempt ${nextAttempt}/${maxAutoReworks}).`,
+        `Summary: ${receipt.summary}`,
+        `Failed verification: ${receipt.verification.evidence}${goalLine}${nextLine}`,
+      ].join("\n");
+
+      let reworkMessageSent = false;
+      try {
+        await this.supervisor.sendMessage(receipt.taskId, reworkMessage, "followup");
+        reworkMessageSent = true;
+      } catch {
+        reworkMessageSent = false;
+      }
+
+      return {
+        cards,
+        needsRework: true,
+        reworkAttempt: nextAttempt,
+        reworkMessageSent,
+      };
+    }
+
+    return {
+      cards,
+      needsRework: false,
+      reworkAttempt: previous,
+      reworkMessageSent: false,
+    };
+  }
+
+  /**
    * Converts a TaskSupervisor `SocketEvent` into LayeredCard(s).
    */
   socketEventToCards(event: SocketEvent): LayeredCard[] {
@@ -991,11 +1422,15 @@ export class ThinRouter {
                 command: `/resume ${event.taskId}`,
               },
             ];
+      const body =
+        event.blockKind === "need_input"
+          ? `${event.reason}${formatBlockChoices(event.choices)}\nResume: ${event.resumeHint}`
+          : `${event.reason}\nResume: ${event.resumeHint}`;
       const card = LayeredCardSchema.parse({
         id: randomUUID(),
         kind: "task",
         title: `Task Blocked (${event.blockKind})`,
-        body: `${event.reason}\nResume: ${event.resumeHint}`,
+        body,
         taskId: event.taskId,
         status: "blocked",
         provenance: [],

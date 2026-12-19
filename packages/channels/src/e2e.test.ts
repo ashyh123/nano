@@ -31,7 +31,7 @@ describe("End-to-End Pipeline (CLI/Router -> T2 Socket -> SednaWorker -> handOff
 
     const l0Dir = path.join(tmpDir, "l0");
     fs.mkdirSync(l0Dir, { recursive: true });
-    fs.writeFileSync(path.join(l0Dir, "identity.md"), "# Identity\nJojo E2E", "utf8");
+    fs.writeFileSync(path.join(l0Dir, "identity.md"), "# Identity\nNano E2E", "utf8");
     fs.writeFileSync(path.join(l0Dir, "profile.md"), "# Profile\nmacOS", "utf8");
     fs.writeFileSync(path.join(l0Dir, "rules.md"), "# Rules\nVerify all receipts.", "utf8");
 
@@ -264,8 +264,14 @@ describe("End-to-End Pipeline (CLI/Router -> T2 Socket -> SednaWorker -> handOff
 
       // 5. /obelisk <query>
       expect(await runtime.handleLine("/obelisk neovim")).toBe(true);
-      expect(outputs.at(-1)).toContain("Obelisk Search");
-      expect(outputs.at(-1)).toContain("sess-cli-obelisk-1");
+      const obeliskOut = outputs.at(-1) ?? "";
+      expect(obeliskOut).toContain("Obelisk Search");
+      expect(obeliskOut).toMatch(/Source: (obelisk|l3_fallback)/);
+      if (obeliskOut.includes("Source: l3_fallback")) {
+        expect(obeliskOut).toContain("sess-cli-obelisk-1");
+      } else {
+        expect(obeliskOut).toContain("[OBELISK]");
+      }
 
       // 6. /dream rollback
       expect(await runtime.handleLine("/dream rollback")).toBe(true);
@@ -459,6 +465,412 @@ describe("End-to-End Pipeline (CLI/Router -> T2 Socket -> SednaWorker -> handOff
       if (fs.existsSync(sockPath)) {
         fs.rmSync(sockPath, { force: true });
       }
+    }
+  });
+
+  it("auto-answers need_input from L1 slots over UDS, supports /msg steering, /inspect snapshots, and /resume <id> <answer> in CLI runtime", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pa-cli-comms-e2e-"));
+    tempDirs.push(tmpDir);
+
+    const dataDir = path.join(tmpDir, "data");
+    const l0Dir = path.join(dataDir, "l0");
+    fs.mkdirSync(l0Dir, { recursive: true });
+    fs.writeFileSync(path.join(l0Dir, "identity.md"), "# Identity\nCLI Comms E2E", "utf8");
+    fs.writeFileSync(path.join(l0Dir, "profile.md"), "# Profile\nOwner: Test", "utf8");
+    fs.writeFileSync(path.join(l0Dir, "rules.md"), "# Rules\nKeep L0 safe.", "utf8");
+
+    const outputs: string[] = [];
+    const sockPath = path.join("/tmp", `pa-cli-comms-${process.pid}-${Date.now()}.sock`);
+
+    const runtime = await createCliRuntime({
+      dataDir,
+      socketPath: sockPath,
+      color: false,
+      enableDreamScheduler: true,
+      enableCronScheduler: true,
+      output: (text) => outputs.push(text),
+      dreamGenerator: async () => ({
+        upsertSlots: [],
+        deleteSlots: [],
+        upsertTopics: [],
+        archiveTopics: [],
+        pruneNarrativeIds: [],
+        l0Proposals: [],
+      }),
+    });
+
+    const waitForCondition = async (predicate: () => boolean, label: string) => {
+      const deadline = Date.now() + 4000;
+      while (Date.now() < deadline) {
+        if (predicate()) return;
+        await new Promise((resolve) => setTimeout(resolve, 15));
+      }
+      throw new Error(`Timed out waiting for: ${label}`);
+    };
+
+    try {
+      // Seed authoritative L1 slot
+      runtime.memory.l1.slots.setSlot("package_manager", "pnpm", "user");
+
+      let capturedPkgAnswer = "";
+      let capturedDeployEnv = "";
+      const steeredMessages: string[] = [];
+      const outputLines: string[] = [];
+      let resolveSteer: (() => void) | undefined;
+      const steerPromise = new Promise<void>((resolve) => {
+        resolveSteer = resolve;
+      });
+
+      runtime.supervisor.registerRunner("headless", {
+        async execute(spec, ctx) {
+          ctx.registerInspector((tailLines) => outputLines.slice(-tailLines).join("\n"));
+          ctx.onSteeringMessage((msg) => {
+            steeredMessages.push(msg.text);
+            outputLines.push(`steered=${msg.text}`);
+            resolveSteer?.();
+          });
+
+          if (spec.taskId === "comms-auto-1") {
+            outputLines.push("step=asking-router");
+            capturedPkgAnswer = await ctx.askRouter("Which package manager should I use?");
+            outputLines.push(`pkg_manager=${capturedPkgAnswer}`);
+            await steerPromise;
+            return {
+              taskId: spec.taskId,
+              workerKind: spec.workerKind,
+              status: "completed",
+              summary: `Used ${capturedPkgAnswer} with steering: ${steeredMessages.join(", ")}`,
+              artifacts: [],
+              verification: { passed: true, evidence: `pkg=${capturedPkgAnswer}` },
+              fileTrails: [],
+              nextActions: [],
+            };
+          }
+
+          capturedDeployEnv = await ctx.askRouter("Which target environment?", ["staging", "prod"]);
+          return {
+            taskId: spec.taskId,
+            workerKind: spec.workerKind,
+            status: "completed",
+            summary: `Deployed to ${capturedDeployEnv}`,
+            artifacts: [],
+            verification: { passed: true, evidence: `env=${capturedDeployEnv}` },
+            fileTrails: [],
+            nextActions: [],
+          };
+        },
+      });
+
+      // 1. Auto-answer hit: worker asks -> UDS block(need_input) -> Router auto-answers "pnpm"
+      await runtime.supervisor.dispatch({
+        taskId: "comms-auto-1",
+        workerKind: "headless",
+        goal: "Install deps with preferred package manager",
+        instructions: "Ask router for package manager then wait for steering.",
+      });
+
+      await waitForCondition(
+        () =>
+          capturedPkgAnswer === "pnpm" &&
+          outputs.some((o) => o.includes("Auto-Answered Worker Input")),
+        "auto-answer pnpm and Memory Provenance card",
+      );
+
+      expect(capturedPkgAnswer).toBe("pnpm");
+      const autoAnswerCard = outputs.find((o) => o.includes("Auto-Answered Worker Input"));
+      expect(autoAnswerCard).toContain("[Memory Provenance]");
+      expect(autoAnswerCard).toContain("L1_SLOT");
+      expect(autoAnswerCard).toContain("package_manager=pnpm");
+      expect(outputs.some((o) => o.includes("Task Blocked (need_input)"))).toBe(false);
+
+      // 2. /inspect <taskId> shows status, recent events/messages, outputTail, and truncated flag
+      expect(await runtime.handleLine("/inspect comms-auto-1")).toBe(true);
+      const inspectOut = outputs.at(-1) ?? "";
+      expect(inspectOut).toContain("[Task] Task Snapshot (comms-auto-1)");
+      expect(inspectOut).toContain("Status: running");
+      expect(inspectOut).toContain("Recent Events:");
+      expect(inspectOut).toContain("Recent Messages:");
+      expect(inspectOut).toContain("Which package manager should I use?");
+      expect(inspectOut).toContain("Output Tail (truncated=false):");
+      expect(inspectOut).toContain("pkg_manager=pnpm");
+
+      // 3. /msg <taskId> <text> steers live worker and allows completion
+      expect(await runtime.handleLine("/msg comms-auto-1 enable strict mode")).toBe(true);
+      const msgOut = outputs.at(-1) ?? "";
+      expect(msgOut).toContain("[Task] Message Sent to Worker");
+      expect(msgOut).toContain("enable strict mode");
+
+      const autoRecord = await runtime.supervisor.waitForTask("comms-auto-1");
+      expect(autoRecord.status).toBe("completed");
+      expect(steeredMessages).toEqual(["enable strict mode"]);
+      expect(autoRecord.receipt?.summary).toContain("Used pnpm with steering: enable strict mode");
+
+      // 4. Auto-answer miss escalates with numbered choices -> /resume <taskId> <answer>
+      await runtime.supervisor.dispatch({
+        taskId: "comms-miss-1",
+        workerKind: "headless",
+        goal: "Deploy build",
+        instructions: "Ask router for deploy environment.",
+      });
+
+      await waitForCondition(
+        () => outputs.some((o) => o.includes("Task Blocked (need_input)")),
+        "need_input escalation card",
+      );
+      const escalationCard = outputs.find((o) => o.includes("Task Blocked (need_input)")) ?? "";
+      expect(escalationCard).toContain("1. staging");
+      expect(escalationCard).toContain("2. prod");
+
+      expect(await runtime.handleLine("/resume comms-miss-1 staging")).toBe(true);
+      expect(outputs.at(-1)).toContain("Resumed blocked task comms-miss-1 with answer: staging");
+
+      const missRecord = await runtime.supervisor.waitForTask("comms-miss-1");
+      expect(missRecord.status).toBe("completed");
+      expect(capturedDeployEnv).toBe("staging");
+    } finally {
+      await runtime.close();
+      const dreamInternal = runtime.dreamScheduler as unknown as { timer: unknown };
+      const cronInternal = runtime.cronScheduler as unknown as { timer: unknown; closed: boolean };
+      expect(dreamInternal.timer).toBeNull();
+      expect(cronInternal.timer).toBeNull();
+      expect(cronInternal.closed).toBe(true);
+      expect(fs.existsSync(sockPath)).toBe(false);
+    }
+  });
+
+  it("handles /msg, /inspect, /resume <id> <answer>, and deduplicated need_input auto-answer in daemon runtime", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pa-daemon-comms-e2e-"));
+    tempDirs.push(tmpDir);
+
+    const dataDir = path.join(tmpDir, "data");
+    const l0Dir = path.join(dataDir, "l0");
+    fs.mkdirSync(l0Dir, { recursive: true });
+    fs.writeFileSync(path.join(l0Dir, "identity.md"), "# Identity\nDaemon Comms E2E", "utf8");
+    fs.writeFileSync(path.join(l0Dir, "profile.md"), "# Profile\nOwner: Test", "utf8");
+    fs.writeFileSync(path.join(l0Dir, "rules.md"), "# Rules\nKeep L0 safe.", "utf8");
+
+    const sockPath = path.join("/tmp", `pa-daemon-comms-${process.pid}-${Date.now()}.sock`);
+    const emittedCards: LayeredCard[] = [];
+    const imSentBodies: string[] = [];
+    const mockFetch: typeof fetch = async (_input, init) => {
+      imSentBodies.push(typeof init?.body === "string" ? init.body : "");
+      return new Response(JSON.stringify({ ok: true, result: { message_id: 1 } }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    };
+
+    const runtime = await createDaemonRuntime({
+      dataDir,
+      socketPath: sockPath,
+      startImAdapters: false,
+      enableDreamScheduler: true,
+      enableCronScheduler: true,
+      cronPollIntervalMs: 60_000,
+      telegram: {
+        botToken: "test-token",
+        defaultChatId: "12345",
+        fetchImpl: mockFetch,
+      },
+      onCard: (card) => emittedCards.push(card),
+      dreamGenerator: async () => ({
+        upsertSlots: [],
+        deleteSlots: [],
+        upsertTopics: [],
+        archiveTopics: [],
+        pruneNarrativeIds: [],
+        l0Proposals: [],
+      }),
+    });
+
+    const waitForCondition = async (predicate: () => boolean, label: string) => {
+      const deadline = Date.now() + 4000;
+      while (Date.now() < deadline) {
+        if (predicate()) return;
+        await new Promise((resolve) => setTimeout(resolve, 15));
+      }
+      throw new Error(`Timed out waiting for: ${label}`);
+    };
+
+    try {
+      runtime.memory.l1.slots.setSlot("package_manager", "pnpm", "user");
+
+      let pkgAnswer = "";
+      let envAnswer = "";
+      const steered: string[] = [];
+      let resolveSteer: (() => void) | undefined;
+      const steerPromise = new Promise<void>((resolve) => {
+        resolveSteer = resolve;
+      });
+
+      runtime.supervisor.registerRunner("headless", {
+        async execute(spec, ctx) {
+          ctx.registerInspector(() => `task=${spec.taskId}\npkg=${pkgAnswer}`);
+          ctx.onSteeringMessage((msg) => {
+            steered.push(msg.text);
+            resolveSteer?.();
+          });
+
+          if (spec.taskId === "daemon-auto-1") {
+            pkgAnswer = await ctx.askRouter("Which package manager should I use?");
+            await steerPromise;
+            return {
+              taskId: spec.taskId,
+              workerKind: spec.workerKind,
+              status: "completed",
+              summary: `ok:${pkgAnswer}`,
+              artifacts: [],
+              verification: { passed: true, evidence: "ok" },
+              fileTrails: [],
+              nextActions: [],
+            };
+          }
+
+          envAnswer = await ctx.askRouter("Which target environment?", ["staging", "prod"]);
+          return {
+            taskId: spec.taskId,
+            workerKind: spec.workerKind,
+            status: "completed",
+            summary: `env:${envAnswer}`,
+            artifacts: [],
+            verification: { passed: true, evidence: "ok" },
+            fileTrails: [],
+            nextActions: [],
+          };
+        },
+      });
+
+      await runtime.supervisor.dispatch({
+        taskId: "daemon-auto-1",
+        workerKind: "headless",
+        goal: "Check package manager",
+        instructions: "Ask router then wait for steer.",
+      });
+
+      await waitForCondition(
+        () =>
+          pkgAnswer === "pnpm" &&
+          emittedCards.some((c) => c.title === "Auto-Answered Worker Input") &&
+          imSentBodies.some((b) => b.includes("Auto-Answered Worker Input")),
+        "daemon auto-answer card on onCard and IM broadcast",
+      );
+
+      // Verify exactly ONE Auto-Answered card reached onCard and IM broadcast (no duplicates)
+      expect(emittedCards.filter((c) => c.title === "Auto-Answered Worker Input")).toHaveLength(1);
+      expect(imSentBodies.filter((b) => b.includes("Auto-Answered Worker Input"))).toHaveLength(1);
+
+      const replies: LayeredCard[] = [];
+      const sendInbound = (text: string) =>
+        runtime.handleInboundMessage(
+          {
+            id: crypto.randomUUID(),
+            channel: "telegram",
+            senderId: "u1",
+            text,
+            receivedAt: new Date().toISOString(),
+          },
+          async (card) => {
+            replies.push(card);
+          },
+        );
+
+      await sendInbound("/inspect daemon-auto-1");
+      expect(replies.at(-1)?.kind).toBe("task");
+      expect(replies.at(-1)?.body).toContain("Output Tail (truncated=false):");
+      expect(replies.at(-1)?.body).toContain("pkg=pnpm");
+
+      await sendInbound("/msg daemon-auto-1 run lint");
+      expect(replies.at(-1)?.title).toBe("Message Sent to Worker");
+      expect(replies.at(-1)?.body).toContain("run lint");
+
+      const autoRecord = await runtime.supervisor.waitForTask("daemon-auto-1");
+      expect(autoRecord.status).toBe("completed");
+      expect(steered).toEqual(["run lint"]);
+
+      await runtime.supervisor.dispatch({
+        taskId: "daemon-miss-1",
+        workerKind: "headless",
+        goal: "Deploy",
+        instructions: "Ask router for target env.",
+      });
+
+      await waitForCondition(
+        () =>
+          emittedCards.some((c) => c.title === "Task Blocked (need_input)") &&
+          imSentBodies.some((b) => b.includes("Task Blocked (need_input)")),
+        "daemon escalation card on onCard and IM broadcast",
+      );
+      expect(emittedCards.filter((c) => c.title === "Task Blocked (need_input)")).toHaveLength(1);
+      expect(imSentBodies.filter((b) => b.includes("Task Blocked (need_input)"))).toHaveLength(1);
+
+      await sendInbound("/resume daemon-miss-1 prod");
+      expect(replies.at(-1)?.body).toContain(
+        "Resumed blocked task daemon-miss-1 with answer: prod",
+      );
+
+      const missRecord = await runtime.supervisor.waitForTask("daemon-miss-1");
+      expect(missRecord.status).toBe("completed");
+      expect(envAnswer).toBe("prod");
+    } finally {
+      await runtime.stop();
+      const dreamInternal = runtime.dreamScheduler as unknown as { timer: unknown };
+      const cronInternal = runtime.cronScheduler as unknown as { timer: unknown; closed: boolean };
+      expect(dreamInternal.timer).toBeNull();
+      expect(cronInternal.timer).toBeNull();
+      expect(cronInternal.closed).toBe(true);
+      expect(fs.existsSync(sockPath)).toBe(false);
+    }
+  });
+
+  it("dispatches a real HeadlessWorker task via CLI /dispatch headless, verifies receipt, and exposes output via /inspect", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pa-cli-headless-e2e-"));
+    tempDirs.push(tmpDir);
+
+    const dataDir = path.join(tmpDir, "data");
+    const l0Dir = path.join(dataDir, "l0");
+    fs.mkdirSync(l0Dir, { recursive: true });
+    fs.writeFileSync(path.join(l0Dir, "identity.md"), "# Identity\nCLI Headless E2E", "utf8");
+    fs.writeFileSync(path.join(l0Dir, "profile.md"), "# Profile\nOwner: Test", "utf8");
+    fs.writeFileSync(path.join(l0Dir, "rules.md"), "# Rules\nKeep L0 safe.", "utf8");
+
+    const outputs: string[] = [];
+    const sockPath = path.join("/tmp", `pa-cli-headless-${process.pid}-${Date.now()}.sock`);
+
+    const runtime = await createCliRuntime({
+      dataDir,
+      socketPath: sockPath,
+      color: false,
+      enableDreamScheduler: false,
+      enableCronScheduler: false,
+      output: (text) => outputs.push(text),
+    });
+
+    try {
+      expect(await runtime.handleLine(`/dispatch headless node -e 'console.log("audit-ok")'`)).toBe(
+        true,
+      );
+      const dispatchOut = outputs.at(-1) ?? "";
+      expect(dispatchOut).toContain("[Task] Worker Dispatched");
+      const match = /Dispatched (headless-[a-z0-9-]+) \[headless\]/.exec(dispatchOut);
+      const taskId = match?.[1];
+      expect(taskId).toBeDefined();
+      if (!taskId) {
+        throw new Error(`Could not extract headless taskId from: ${dispatchOut}`);
+      }
+
+      const record = await runtime.supervisor.waitForTask(taskId);
+      expect(record.status).toBe("completed");
+      expect(record.receipt?.workerKind).toBe("headless");
+      expect(record.receipt?.verification.passed).toBe(true);
+      expect(record.receipt?.verification.evidence).toContain("audit-ok");
+
+      expect(await runtime.handleLine(`/inspect ${taskId}`)).toBe(true);
+      const inspectOut = outputs.at(-1) ?? "";
+      expect(inspectOut).toContain(`[Task] Task Snapshot (${taskId})`);
+      expect(inspectOut).toContain("audit-ok");
+    } finally {
+      await runtime.close();
+      expect(fs.existsSync(sockPath)).toBe(false);
     }
   });
 });

@@ -5,7 +5,7 @@ import {
   type WorkerTaskSpec,
 } from "@pa/protocol";
 import { HerdrAdapter, type WorkerContext, type WorkerRunner } from "@pa/supervisor";
-import { collectGitFileTrails, PA_LEDGER_GUIDANCE } from "./pi-worker.js";
+import { collectGitFileTrails, PA_LEDGER_GUIDANCE, sliceTailLines } from "./pi-worker.js";
 import { defaultExec, type ExecFn } from "./sedna-runner.js";
 
 export interface HerdrAgentWorkerOptions {
@@ -62,11 +62,22 @@ export class HerdrAgentWorker implements WorkerRunner {
     }
 
     let paneId = "";
+    let active = false;
+    ctx.registerInspector(async (tailLines) => {
+      if (!paneId) return "";
+      const output = await this.herdr.readAgent(agentName);
+      return sliceTailLines(output, tailLines);
+    });
     try {
       paneId = await this.herdr.splitPane({ cwd: workdir, direction: "right" });
       ctx.emitState("running", `Starting ${agentKind} agent "${agentName}" in pane ${paneId}`);
 
       await this.herdr.startAgent(agentName, agentKind, paneId);
+      active = true;
+      ctx.onSteeringMessage(async (msg) => {
+        if (!active) return;
+        await this.herdr.promptAgent(agentName, msg.text);
+      });
       const promptText = `${PA_LEDGER_GUIDANCE}\n\nGoal: ${spec.goal}\n\nInstructions:\n${spec.instructions}`;
 
       let promptOutput = await this.herdr.promptAgent(
@@ -133,6 +144,8 @@ export class HerdrAgentWorker implements WorkerRunner {
         fileTrails: await collectGitFileTrails(workdir, this.exec),
         nextActions: [`Check Herdr pane ${paneId || "(unallocated)"} and retry.`],
       });
+    } finally {
+      active = false;
     }
   }
 }

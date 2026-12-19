@@ -1,6 +1,6 @@
 # Personal Agent (`personal-agent`) — Repository Guidelines
 
-This repository implements the **Jojo Technical Architecture** (Lightweight Routing & Orchestration × Dual-Track Four-Layer Memory) on top of `@mariozechner/pi-coding-agent`, `sedna` v0.5.0, and `herdr` 0.9.5.
+This repository implements **Nano** (Lightweight Routing & Orchestration × Dual-Track Four-Layer Memory) on top of `@mariozechner/pi-coding-agent`, `sedna` v0.5.0, and `herdr` 0.9.5.
 
 ## Dependency DAG (Strict One-Way)
 

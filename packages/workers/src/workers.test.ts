@@ -1,14 +1,18 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import {
   AuthStorage,
   type ExtensionAPI,
   ModelRegistry,
   type ToolDefinition,
 } from "@mariozechner/pi-coding-agent";
-import { WorkerDoneReceiptSchema, type WorkerTaskSpec } from "@pa/protocol";
+import { WorkerDoneReceiptSchema, type WorkerMessage, type WorkerTaskSpec } from "@pa/protocol";
 import { HerdrAdapter, type WorkerContext } from "@pa/supervisor";
 import { describe, expect, it } from "vitest";
 import {
   type ExecFn,
+  HeadlessWorker,
   HerdrAgentWorker,
   PA_LEDGER_GUIDANCE,
   type PiSessionRunInput,
@@ -25,18 +29,27 @@ function makeCtx(overrides: Partial<WorkerContext> = {}): {
   ctx: WorkerContext;
   states: Array<{ phase: string; summary: string }>;
   blocks: Array<Record<string, unknown>>;
+  askedQuestions: Array<{ question: string; choices?: string[] }>;
   triggerResume: (payload?: unknown) => void;
+  sendSteering: (text: string, mode?: WorkerMessage["mode"]) => Promise<void>;
+  inspect: (tailLines: number) => Promise<string>;
 } {
   const states: Array<{ phase: string; summary: string }> = [];
   const blocks: Array<Record<string, unknown>> = [];
+  const askedQuestions: Array<{ question: string; choices?: string[] }> = [];
+  const steeringInbox: WorkerMessage[] = [];
+  let steeringHandler: ((msg: WorkerMessage) => Promise<void> | void) | undefined;
+  let inspectorFn: ((tailLines: number) => Promise<string> | string) | undefined;
+  let msgSeq = 0;
   let resolveResume: ((val: unknown) => void) | undefined;
   const resumePromise = new Promise<unknown>((resolve) => {
     resolveResume = resolve;
   });
 
   const controller = new AbortController();
+  const taskId = overrides.taskId ?? "task-1";
   const ctx: WorkerContext = {
-    taskId: "task-1",
+    taskId,
     emitState: (phase, summary) => {
       states.push({ phase, summary });
     },
@@ -44,6 +57,22 @@ function makeCtx(overrides: Partial<WorkerContext> = {}): {
       blocks.push(block as Record<string, unknown>);
     },
     waitForResume: () => resumePromise,
+    askRouter: async (question, choices) => {
+      askedQuestions.push({ question, ...(choices ? { choices } : {}) });
+      return `router-answer:${question}`;
+    },
+    onSteeringMessage: (handler) => {
+      steeringHandler = handler;
+      if (steeringInbox.length > 0) {
+        const pending = steeringInbox.splice(0, steeringInbox.length);
+        for (const msg of pending) {
+          void handler(msg);
+        }
+      }
+    },
+    registerInspector: (fn) => {
+      inspectorFn = fn;
+    },
     signal: controller.signal,
     ...overrides,
   };
@@ -52,9 +81,27 @@ function makeCtx(overrides: Partial<WorkerContext> = {}): {
     ctx,
     states,
     blocks,
+    askedQuestions,
     triggerResume: (payload?: unknown) => {
       resolveResume?.(payload);
     },
+    sendSteering: async (text, mode = "steer") => {
+      msgSeq += 1;
+      const msg: WorkerMessage = {
+        id: `msg-${msgSeq}`,
+        taskId,
+        direction: "router_to_worker",
+        mode,
+        text,
+        createdAt: new Date().toISOString(),
+      };
+      if (steeringHandler) {
+        await steeringHandler(msg);
+      } else {
+        steeringInbox.push(msg);
+      }
+    },
+    inspect: async (tailLines) => (inspectorFn ? await inspectorFn(tailLines) : ""),
   };
 }
 
@@ -330,6 +377,7 @@ describe("PiWorker", () => {
     expect(capturedInput?.cwd).toBe("/tmp/worktree-pi-1");
     expect(capturedInput?.systemPromptGuidance).toBe(PA_LEDGER_GUIDANCE);
     expect(capturedInput?.systemPromptGuidance).toContain("pa-ledger search");
+    expect(capturedInput?.systemPromptGuidance).toContain('obelisk --search "<query>" --limit 5');
     expect(states.map((s) => s.phase)).toEqual(["starting", "running", "verifying"]);
 
     expect(receipt.status).toBe("completed");
@@ -576,5 +624,435 @@ describe("Sedna DeepSeek model registration and resolution", () => {
     });
     expect(invalidThinking.model?.id).toBe("deepseek-v4-flash");
     expect(invalidThinking.thinkingLevel).toBe("off");
+  });
+});
+
+describe("Worker bidirectional comms and inspector", () => {
+  it("PiWorker exposes ask_router, forwards steering messages, and inspects output tail lines", async () => {
+    const receivedSteering: WorkerMessage[] = [];
+    let toolAnswer = "";
+
+    const worker = new PiWorker({
+      exec: async () => ({ exitCode: 0, stdout: "false\n", stderr: "" }),
+      sessionRunner: async (input) => {
+        const askTool = input.customTools?.find((t) => t.name === "ask_router");
+        expect(askTool).toBeDefined();
+        if (!askTool) {
+          throw new Error("Expected ask_router tool");
+        }
+        const askResult = await askTool.execute(
+          "tc-ask-1",
+          { question: "Proceed with refactor?", choices: ["yes", "no"] },
+          undefined,
+          undefined,
+          {} as never,
+        );
+        toolAnswer = askResult.content[0]?.type === "text" ? askResult.content[0].text : "";
+
+        input.onSteeringSubscribe?.((msg) => {
+          receivedSteering.push(msg);
+        });
+        input.onOutputChunk?.("line-1\nline-2\n");
+        input.onOutputChunk?.("line-3\nline-4\n");
+
+        return {
+          ok: true,
+          summary: "Done",
+          outputText: "final output",
+        };
+      },
+    });
+
+    const { ctx, askedQuestions, sendSteering, inspect } = makeCtx({ taskId: "pi-comms-1" });
+    await sendSteering("Keep public exports intact", "steer");
+
+    const receipt = await worker.execute(
+      {
+        taskId: "pi-comms-1",
+        workerKind: "pi",
+        goal: "Refactor worker comms",
+        instructions: "Add steering support",
+      },
+      ctx,
+    );
+
+    expect(receipt.status).toBe("completed");
+    expect(askedQuestions).toEqual([
+      { question: "Proceed with refactor?", choices: ["yes", "no"] },
+    ]);
+    expect(toolAnswer).toBe("router-answer:Proceed with refactor?");
+    expect(receivedSteering.map((m) => [m.mode, m.text])).toEqual([
+      ["steer", "Keep public exports intact"],
+    ]);
+    expect(await inspect(2)).toBe("line-3\nline-4");
+  });
+
+  it("HerdrAgentWorker forwards steering via promptAgent and inspects readAgent tail lines", async () => {
+    const prompted: Array<{ target: string; text: string }> = [];
+    const herdr = new HerdrAdapter({
+      env: { HERDR_ENV: "1" },
+      exec: async (_file, args) => {
+        if (args[0] === "status") {
+          return { stdout: JSON.stringify({ server: { running: true } }), stderr: "" };
+        }
+        if (args[0] === "pane" && args[1] === "split") {
+          return { stdout: JSON.stringify({ result: { pane: { pane_id: "w1:p2" } } }), stderr: "" };
+        }
+        if (args[0] === "agent" && args[1] === "prompt") {
+          prompted.push({ target: args[2] ?? "", text: args[3] ?? "" });
+          if (prompted.length === 1) {
+            return { stdout: "blocked waiting for input", stderr: "" };
+          }
+          return { stdout: "steering applied", stderr: "" };
+        }
+        if (args[0] === "agent" && args[1] === "read") {
+          return { stdout: "out-1\nout-2\nout-3\nout-4\n", stderr: "" };
+        }
+        return { stdout: "", stderr: "" };
+      },
+    });
+
+    const worker = new HerdrAgentWorker({
+      herdr,
+      exec: async () => ({ exitCode: 0, stdout: "false\n", stderr: "" }),
+    });
+    const { ctx, blocks, triggerResume, sendSteering, inspect } = makeCtx({
+      taskId: "herdr-comms-1",
+    });
+
+    const execPromise = worker.execute(
+      {
+        taskId: "herdr-comms-1",
+        workerKind: "herdr",
+        herdrAgent: "codex",
+        goal: "Check steering",
+        instructions: "Run checks",
+      },
+      ctx,
+    );
+
+    await new Promise((r) => setTimeout(r, 20));
+    expect(blocks).toHaveLength(1);
+    await sendSteering("Switch to targeted test file", "steer");
+    expect(prompted).toHaveLength(2);
+    expect(prompted[1]).toEqual({
+      target: "pa-codex-herdr-comms-1",
+      text: "Switch to targeted test file",
+    });
+    expect(await inspect(2)).toBe("out-3\nout-4");
+
+    triggerResume();
+    const receipt = await execPromise;
+    expect(receipt.status).toBe("completed");
+
+    // Once the pane finishes, steering messages should no longer forward to promptAgent.
+    await sendSteering("Too late steering note", "followup");
+    expect(prompted).toHaveLength(2);
+  });
+
+  it("SednaWorker provides ask_router, injects steering notes into sedna_run and resume verification, and inspects summaries", async () => {
+    let runCount = 0;
+    const runner = new SednaRunner({
+      exec: async () => {
+        runCount += 1;
+        if (runCount === 1) {
+          return {
+            exitCode: 0,
+            stdout: JSON.stringify({ value: { step: 1 }, logs: [], duration_ms: 10 }),
+            stderr: "",
+          };
+        }
+        if (runCount === 2) {
+          return {
+            exitCode: 0,
+            stdout: JSON.stringify({
+              __pa_handoff__: true,
+              reason: "Verify login",
+              spaceId: "sp-comms",
+            }),
+            stderr: "",
+          };
+        }
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({ resumed: true, verified: true }),
+          stderr: "",
+        };
+      },
+    });
+
+    const { ctx, askedQuestions, blocks, triggerResume, sendSteering, inspect } = makeCtx({
+      taskId: "sedna-comms-1",
+    });
+
+    let firstRunSteering: string[] | undefined;
+    let handoffFollowUpSteering: string[] | undefined;
+    let askRouterText = "";
+
+    const worker = new SednaWorker({
+      runner,
+      agentRunner: async (input) => {
+        const askTool = input.tools.find((t) => t.name === "ask_router");
+        expect(askTool).toBeDefined();
+        if (!askTool) {
+          throw new Error("Expected ask_router tool");
+        }
+        const askRes = await askTool.execute(
+          "tc-ask-sedna",
+          { question: "Use staging account?", choices: ["staging", "prod"] },
+          undefined,
+          undefined,
+          {} as never,
+        );
+        askRouterText = askRes.content[0]?.type === "text" ? askRes.content[0].text : "";
+
+        const sednaRunTool = input.tools.find((t) => t.name === "sedna_run");
+        expect(sednaRunTool).toBeDefined();
+        if (!sednaRunTool) {
+          throw new Error("Expected sedna_run tool");
+        }
+
+        await sendSteering("Skip archived folders", "steer");
+        const firstRes = await sednaRunTool.execute(
+          "tc-run-1",
+          { sessionId: input.sessionId, script: "return { step: 1 };" },
+          undefined,
+          undefined,
+          {} as never,
+        );
+        firstRunSteering = (firstRes.details as { steeringNotes?: string[] }).steeringNotes;
+
+        const secondPromise = sednaRunTool.execute(
+          "tc-run-2",
+          { sessionId: input.sessionId, script: "return await orbit.handOff('Verify login');" },
+          undefined,
+          undefined,
+          {} as never,
+        );
+        await new Promise((r) => setTimeout(r, 20));
+        expect(blocks).toHaveLength(1);
+        await sendSteering("Confirm badge count after login", "followup");
+        triggerResume({ resumed: true });
+
+        const secondRes = await secondPromise;
+        handoffFollowUpSteering = (secondRes.details as { followUp?: { steeringNotes?: string[] } })
+          .followUp?.steeringNotes;
+
+        return {
+          ok: true,
+          summary: "Finished agentic flow",
+          evidence: "verified",
+          spaceId: "sp-comms",
+        };
+      },
+    });
+
+    const receipt = await worker.execute(
+      {
+        taskId: "sedna-comms-1",
+        workerKind: "sedna",
+        goal: "Inspect account portal",
+        instructions: "Open the portal and collect summary metrics.",
+      },
+      ctx,
+    );
+
+    expect(receipt.status).toBe("completed");
+    expect(askedQuestions).toEqual([
+      { question: "Use staging account?", choices: ["staging", "prod"] },
+    ]);
+    expect(askRouterText).toBe("router-answer:Use staging account?");
+    expect(firstRunSteering).toEqual(["[steer] Skip archived folders"]);
+    expect(handoffFollowUpSteering).toEqual(["[followup] Confirm badge count after login"]);
+
+    const tail = await inspect(2);
+    const tailLines = tail.split("\n");
+    expect(tailLines).toHaveLength(2);
+    expect(tail).toContain("verify(pa-sedna-comms-1)");
+    expect(tail).toContain("Finished agentic flow");
+  });
+});
+
+describe("HeadlessWorker", () => {
+  it("runs shell command, buffers stdout+stderr for inspect tail lines, collects fileTrails, and passes verification", async () => {
+    const exec: ExecFn = async (_cmd, args) => {
+      if (args[0] === "rev-parse") {
+        return { exitCode: 0, stdout: "true\n", stderr: "" };
+      }
+      if (args[0] === "status") {
+        return { exitCode: 0, stdout: " M audit.log\n", stderr: "" };
+      }
+      if (args[0] === "diff" && args[1] === "--stat") {
+        return { exitCode: 0, stdout: " audit.log | 2 ++\n", stderr: "" };
+      }
+      return { exitCode: 0, stdout: "", stderr: "" };
+    };
+
+    const worker = new HeadlessWorker({ exec });
+    const { ctx, states, inspect } = makeCtx({ taskId: "hl-ok-1" });
+
+    const receipt = await worker.execute(
+      {
+        taskId: "hl-ok-1",
+        workerKind: "headless",
+        goal: "Run stateless audit",
+        instructions: "printf 'line-1\\nline-2\\nline-3\\n'; printf 'err-4\\n' >&2",
+        cwd: os.tmpdir(),
+      },
+      ctx,
+    );
+
+    expect(worker.workerKind).toBe("headless");
+    expect(states.map((s) => s.phase)).toEqual(["starting", "running", "verifying"]);
+    expect(receipt.workerKind).toBe("headless");
+    expect(receipt.status).toBe("completed");
+    expect(receipt.verification.passed).toBe(true);
+    expect(receipt.verification.evidence).toContain("line-1");
+    expect(receipt.verification.evidence).toContain("err-4");
+    expect(await inspect(2)).toBe("line-3\nerr-4");
+    expect(receipt.fileTrails).toEqual([
+      {
+        path: "audit.log",
+        changeType: "modify",
+        diffSummary: "2 ++",
+      },
+    ]);
+    expect(receipt.artifacts).toEqual([
+      {
+        kind: "file",
+        location: "audit.log",
+        description: "modify: 2 ++",
+      },
+    ]);
+  });
+
+  it("supports metadata.command with metadata.args via execFile", async () => {
+    const worker = new HeadlessWorker({
+      exec: async () => ({ exitCode: 0, stdout: "false\n", stderr: "" }),
+    });
+    const { ctx, inspect } = makeCtx({ taskId: "hl-args-1" });
+
+    const receipt = await worker.execute(
+      {
+        taskId: "hl-args-1",
+        workerKind: "headless",
+        goal: "Print args output",
+        instructions: "ignored fallback",
+        cwd: os.tmpdir(),
+        metadata: {
+          command: process.execPath,
+          args: ["-e", "console.log('alpha'); console.log('beta');"],
+        },
+      },
+      ctx,
+    );
+
+    expect(receipt.status).toBe("completed");
+    expect(receipt.verification.passed).toBe(true);
+    expect(await inspect(1)).toBe("beta");
+  });
+
+  it("returns failed receipt with verification.passed === false on non-zero exit", async () => {
+    const worker = new HeadlessWorker({
+      exec: async () => ({ exitCode: 0, stdout: "false\n", stderr: "" }),
+    });
+    const { ctx, inspect } = makeCtx({ taskId: "hl-fail-1" });
+
+    const receipt = await worker.execute(
+      {
+        taskId: "hl-fail-1",
+        workerKind: "headless",
+        goal: "Run failing check",
+        instructions: "printf 'check failed\\n' >&2; exit 7",
+        cwd: os.tmpdir(),
+      },
+      ctx,
+    );
+
+    expect(receipt.workerKind).toBe("headless");
+    expect(receipt.status).toBe("failed");
+    expect(receipt.verification.passed).toBe(false);
+    expect(receipt.summary).toContain("exit 7");
+    expect(receipt.verification.evidence).toContain("check failed");
+    expect(await inspect(1)).toBe("check failed");
+  });
+
+  it("blocks and denies high-risk command without executing it", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pa-headless-deny-"));
+    const markerFile = path.join(tmpDir, "executed.marker");
+
+    try {
+      const worker = new HeadlessWorker({
+        exec: async () => ({ exitCode: 0, stdout: "false\n", stderr: "" }),
+      });
+      const { ctx, blocks, triggerResume } = makeCtx({ taskId: "hl-deny-1" });
+
+      const execPromise = worker.execute(
+        {
+          taskId: "hl-deny-1",
+          workerKind: "headless",
+          goal: "Remove build directory",
+          instructions: `touch "${markerFile}" && rm -rf "${path.join(tmpDir, "missing")}"`,
+          cwd: tmpDir,
+        },
+        ctx,
+      );
+
+      await new Promise((r) => setTimeout(r, 20));
+      expect(blocks).toHaveLength(1);
+      expect(blocks[0]?.blockKind).toBe("approval_required");
+
+      triggerResume({ approved: false });
+      const receipt = await execPromise;
+
+      expect(receipt.status).toBe("failed");
+      expect(receipt.verification.passed).toBe(false);
+      expect(receipt.verification.evidence).toContain("denied");
+      expect(fs.existsSync(markerFile)).toBe(false);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("cancels execution cleanly on timeoutMs and AbortSignal", async () => {
+    const worker = new HeadlessWorker({
+      exec: async () => ({ exitCode: 0, stdout: "false\n", stderr: "" }),
+    });
+
+    const timeoutCtx = makeCtx({ taskId: "hl-timeout-1" });
+    const timeoutReceipt = await worker.execute(
+      {
+        taskId: "hl-timeout-1",
+        workerKind: "headless",
+        goal: "Slow command timeout",
+        instructions: "node -e \"setTimeout(() => console.log('late'), 5000)\"",
+        cwd: os.tmpdir(),
+        timeoutMs: 80,
+      },
+      timeoutCtx.ctx,
+    );
+
+    expect(timeoutReceipt.status).toBe("failed");
+    expect(timeoutReceipt.verification.passed).toBe(false);
+    expect(timeoutReceipt.summary).toContain("timed out");
+
+    const controller = new AbortController();
+    const abortCtx = makeCtx({ taskId: "hl-abort-1", signal: controller.signal });
+    const abortPromise = worker.execute(
+      {
+        taskId: "hl-abort-1",
+        workerKind: "headless",
+        goal: "Abortable command",
+        instructions: "node -e \"setTimeout(() => console.log('late'), 5000)\"",
+        cwd: os.tmpdir(),
+      },
+      abortCtx.ctx,
+    );
+    setTimeout(() => controller.abort(), 50);
+    const abortReceipt = await abortPromise;
+
+    expect(abortReceipt.status).toBe("failed");
+    expect(abortReceipt.verification.passed).toBe(false);
+    expect(abortReceipt.summary).toContain("aborted");
   });
 });

@@ -19,12 +19,13 @@ import {
   LayeredCardSchema,
   type MemoryProvenance,
   MemoryProvenanceSchema,
+  type WorkerInspectResult,
   type WorkerKind,
   WorkerTaskSpecSchema,
 } from "@pa/protocol";
 import { createDeepSeekDreamPatchGenerator, hasConfiguredLlmKey, ThinRouter } from "@pa/router";
 import { defaultSocketPath, HerdrAdapter, SocketBusClient, TaskSupervisor } from "@pa/supervisor";
-import { HerdrAgentWorker, PiWorker, SednaRunner, SednaWorker } from "@pa/workers";
+import { HeadlessWorker, HerdrAgentWorker, PiWorker, SednaRunner, SednaWorker } from "@pa/workers";
 import { z } from "zod";
 import type { ChannelAdapter, ChannelInboundMessage, ChannelMessageHandler } from "./adapter.js";
 import { CronScheduler, computeNextRunAt } from "./cron-scheduler.js";
@@ -161,6 +162,41 @@ function makeSystemCard(title: string, body: string): LayeredCard {
   });
 }
 
+export function formatInspectBody(snapshot: WorkerInspectResult): string {
+  const lines: string[] = [
+    `Worker: ${snapshot.workerKind} | Status: ${snapshot.status}`,
+    `Goal: ${snapshot.goal}`,
+  ];
+  if (snapshot.blockKind || snapshot.blockReason) {
+    lines.push(
+      `Block: ${snapshot.blockKind ?? "blocked"}${snapshot.blockReason ? ` — ${snapshot.blockReason}` : ""}`,
+    );
+  }
+  if (snapshot.recentEvents.length > 0) {
+    lines.push("Recent Events:");
+    for (const ev of snapshot.recentEvents) {
+      lines.push(`  - [${ev.eventType}] ${ev.summary}`);
+    }
+  } else {
+    lines.push("Recent Events: none");
+  }
+  if (snapshot.recentMessages.length > 0) {
+    lines.push("Recent Messages:");
+    for (const msg of snapshot.recentMessages) {
+      lines.push(`  - [${msg.direction}/${msg.mode}] ${msg.text}`);
+    }
+  } else {
+    lines.push("Recent Messages: none");
+  }
+  if (snapshot.outputTail !== undefined) {
+    lines.push(`Output Tail (truncated=${snapshot.truncated}):`);
+    lines.push(snapshot.outputTail.trimEnd() || "(empty)");
+  } else {
+    lines.push(`Output Tail: (none, truncated=${snapshot.truncated})`);
+  }
+  return lines.join("\n");
+}
+
 export interface CliRuntime {
   memory: MemoryStore;
   supervisor: TaskSupervisor;
@@ -217,6 +253,7 @@ export async function createCliRuntime(options: CliChannelOptions = {}): Promise
     storePath: path.join(dataDir, "supervisor.db"),
   });
   supervisor.registerRunner("pi", new PiWorker());
+  supervisor.registerRunner("headless", new HeadlessWorker());
   supervisor.registerRunner("sedna", new SednaWorker());
   supervisor.registerRunner("herdr", new HerdrAgentWorker({ herdr }));
   const recovery = supervisor.recover();
@@ -359,6 +396,14 @@ export async function createCliRuntime(options: CliChannelOptions = {}): Promise
 
   const socketClient = new SocketBusClient(supervisor.socketPath);
   socketClient.onEvent((event) => {
+    if (event.type === "block" && event.blockKind === "need_input") {
+      void router.tryAutoAnswerNeedInput(event).catch((err) => {
+        void channel.sendCard(
+          makeSystemCard("Auto-Answer Error", err instanceof Error ? err.message : String(err)),
+        );
+      });
+      return;
+    }
     router.socketEventToCards(event);
   });
   await socketClient.connect();
@@ -497,20 +542,30 @@ export async function createCliRuntime(options: CliChannelOptions = {}): Promise
       return true;
     }
 
-    if (line.startsWith("/resume ")) {
-      const taskId = line.slice("/resume ".length).trim();
+    if (line === "/resume" || line.startsWith("/resume ")) {
+      const rest = line.slice("/resume".length).trim();
+      const match = /^(\S+)(?:\s+([\s\S]+))?$/.exec(rest);
+      const taskId = match?.[1] ?? "";
+      const answer = match?.[2]?.trim() ?? "";
       if (!taskId) {
-        await channel.sendCard(makeSystemCard("Usage", "/resume <taskId>"));
+        await channel.sendCard(makeSystemCard("Usage", "/resume <taskId> [answer...]"));
         return true;
       }
       try {
-        supervisor.resumeTask(taskId);
+        if (answer.length > 0) {
+          supervisor.resumeTask(taskId, { answer });
+        } else {
+          supervisor.resumeTask(taskId);
+        }
         await channel.sendCard(
           LayeredCardSchema.parse({
             id: randomUUID(),
             kind: "task",
             title: "Task Resumed",
-            body: `Resumed blocked task ${taskId}.`,
+            body:
+              answer.length > 0
+                ? `Resumed blocked task ${taskId} with answer: ${answer}`
+                : `Resumed blocked task ${taskId}.`,
             taskId,
             status: "running",
             provenance: [],
@@ -520,6 +575,66 @@ export async function createCliRuntime(options: CliChannelOptions = {}): Promise
       } catch (err) {
         await channel.sendCard(
           makeSystemCard("Resume Failed", err instanceof Error ? err.message : String(err)),
+        );
+      }
+      return true;
+    }
+
+    if (line === "/msg" || line.startsWith("/msg ")) {
+      const rest = line.slice("/msg".length).trim();
+      const match = /^(\S+)\s+([\s\S]+)$/.exec(rest);
+      const taskId = match?.[1] ?? "";
+      const text = match?.[2]?.trim() ?? "";
+      if (!taskId || !text) {
+        await channel.sendCard(makeSystemCard("Usage", "/msg <taskId> <text>"));
+        return true;
+      }
+      try {
+        await supervisor.sendMessage(taskId, text, "steer");
+        const taskStatus = supervisor.getTask(taskId)?.status;
+        await channel.sendCard(
+          LayeredCardSchema.parse({
+            id: randomUUID(),
+            kind: "task",
+            title: "Message Sent to Worker",
+            body: `Sent steer message to ${taskId}: ${text}`,
+            taskId,
+            ...(taskStatus ? { status: taskStatus } : {}),
+            provenance: [],
+            createdAt: new Date().toISOString(),
+          }),
+        );
+      } catch (err) {
+        await channel.sendCard(
+          makeSystemCard("Message Failed", err instanceof Error ? err.message : String(err)),
+        );
+      }
+      return true;
+    }
+
+    if (line === "/inspect" || line.startsWith("/inspect ")) {
+      const taskId = line.slice("/inspect".length).trim();
+      if (!taskId) {
+        await channel.sendCard(makeSystemCard("Usage", "/inspect <taskId>"));
+        return true;
+      }
+      try {
+        const snapshot = await supervisor.inspectTask(taskId);
+        await channel.sendCard(
+          LayeredCardSchema.parse({
+            id: randomUUID(),
+            kind: "task",
+            title: `Task Snapshot (${snapshot.taskId})`,
+            body: formatInspectBody(snapshot),
+            taskId: snapshot.taskId,
+            status: snapshot.status,
+            provenance: [],
+            createdAt: new Date().toISOString(),
+          }),
+        );
+      } catch (err) {
+        await channel.sendCard(
+          makeSystemCard("Inspect Failed", err instanceof Error ? err.message : String(err)),
         );
       }
       return true;
@@ -850,7 +965,10 @@ export async function createCliRuntime(options: CliChannelOptions = {}): Promise
       const spaceIdx = rest.indexOf(" ");
       if (spaceIdx === -1) {
         await channel.sendCard(
-          makeSystemCard("Usage", "/dispatch <pi|sedna|herdr> [gemini|codex|devin] <goal>"),
+          makeSystemCard(
+            "Usage",
+            "/dispatch <pi|headless|sedna|herdr> [gemini|codex|devin] <goal>",
+          ),
         );
         return true;
       }
@@ -877,11 +995,11 @@ export async function createCliRuntime(options: CliChannelOptions = {}): Promise
           return true;
         }
       }
-      if (kind !== "pi" && kind !== "sedna" && kind !== "herdr") {
+      if (kind !== "pi" && kind !== "headless" && kind !== "sedna" && kind !== "herdr") {
         await channel.sendCard(
           makeSystemCard(
             "Invalid Worker",
-            `Unsupported workerKind "${kind}". Use "pi", "sedna", or "herdr".`,
+            `Unsupported workerKind "${kind}". Use "pi", "headless", "sedna", or "herdr".`,
           ),
         );
         return true;
@@ -914,7 +1032,7 @@ export async function createCliRuntime(options: CliChannelOptions = {}): Promise
       await channel.sendCard(
         makeSystemCard(
           "No LLM API Key Configured",
-          "Set DEEPSEEK_API_KEY, ANTHROPIC_API_KEY, OPENAI_API_KEY, GEMINI_API_KEY, or OPENROUTER_API_KEY for natural-language Router triage.\nYou can still use /slots, /recap, /tasks, /dream, /cron, /prompt-budget, /obelisk <query>, /resume <taskId>, /sedna, /ledger <query>, /dispatch <pi|sedna> <goal>, and /quit.",
+          "Set DEEPSEEK_API_KEY, ANTHROPIC_API_KEY, OPENAI_API_KEY, GEMINI_API_KEY, or OPENROUTER_API_KEY for natural-language Router triage.\nYou can still use /slots, /recap, /tasks, /dream, /cron, /prompt-budget, /obelisk <query>, /resume <taskId> [answer...], /msg <id> <text>, /inspect <id>, /sedna, /ledger <query>, /dispatch <pi|headless|sedna|herdr> [agent] <goal>, and /quit.",
         ),
       );
       return true;
@@ -965,14 +1083,14 @@ export async function runCli(options: CliChannelOptions = {}): Promise<void> {
     await runtime.channel.sendCard(
       makeSystemCard(
         "Personal Agent CLI (Offline Triage Mode)",
-        "No LLM API key detected (DEEPSEEK_API_KEY / ANTHROPIC_API_KEY / OPENAI_API_KEY / GEMINI_API_KEY / OPENROUTER_API_KEY).\nCommands available: /slots, /recap, /tasks, /new, /compact, /dream [status|diff|rollback|now], /cron [list|add|del], /prompt-budget, /obelisk <query>, /approve <id>, /deny <id>, /resume <id>, /herdr, /sedna, /ledger <query>, /dispatch <pi|sedna|herdr> [agent] <goal>, /quit.",
+        "No LLM API key detected (DEEPSEEK_API_KEY / ANTHROPIC_API_KEY / OPENAI_API_KEY / GEMINI_API_KEY / OPENROUTER_API_KEY).\nCommands available: /slots, /recap, /tasks, /new, /compact, /dream [status|diff|rollback|now], /cron [list|add|del], /prompt-budget, /obelisk <query>, /approve <id>, /deny <id>, /resume <id> [answer...], /msg <id> <text>, /inspect <id>, /herdr, /sedna, /ledger <query>, /dispatch <pi|headless|sedna|herdr> [agent] <goal>, /quit.",
       ),
     );
   } else {
     await runtime.channel.sendCard(
       makeSystemCard(
         "Personal Agent CLI Ready",
-        "Commands: /slots, /recap, /tasks, /new, /compact, /dream [status|diff|rollback|now], /cron [list|add|del], /prompt-budget, /obelisk <query>, /approve <id>, /deny <id>, /resume <id>, /herdr, /sedna, /ledger <query>, /dispatch <pi|sedna|herdr> [agent] <goal>, /quit.",
+        "Commands: /slots, /recap, /tasks, /new, /compact, /dream [status|diff|rollback|now], /cron [list|add|del], /prompt-budget, /obelisk <query>, /approve <id>, /deny <id>, /resume <id> [answer...], /msg <id> <text>, /inspect <id>, /herdr, /sedna, /ledger <query>, /dispatch <pi|headless|sedna|herdr> [agent] <goal>, /quit.",
       ),
     );
   }

@@ -16,8 +16,11 @@ import {
   type WorkerContext,
   type WorkerRunner,
 } from "@pa/supervisor";
+import { createAskRouterTool, sliceTailLines } from "./pi-worker.js";
 import { createSednaTools } from "./sedna-pi-extension.js";
 import { type SednaHandoffPayload, SednaRunner, type SednaRunResult } from "./sedna-runner.js";
+
+const MAX_RUN_SUMMARY_LINES = 100;
 
 export interface SednaAgentRunInput {
   taskId: string;
@@ -308,6 +311,24 @@ export class SednaWorker implements WorkerRunner {
 
   async execute(spec: WorkerTaskSpec, ctx: WorkerContext): Promise<WorkerDoneReceipt> {
     const sessionId = ctx.sednaSessionId ?? spec.sednaSessionId ?? `pa-${spec.taskId}`;
+    const steeringNotes: string[] = [];
+    const runSummaries: string[] = [];
+    const appendSummary = (line: string): void => {
+      const cleaned = line.trim();
+      if (!cleaned) return;
+      runSummaries.push(cleaned);
+      if (runSummaries.length > MAX_RUN_SUMMARY_LINES) {
+        runSummaries.splice(0, runSummaries.length - MAX_RUN_SUMMARY_LINES);
+      }
+    };
+    const drainSteeringNotes = (): string[] => steeringNotes.splice(0, steeringNotes.length);
+
+    ctx.onSteeringMessage((msg) => {
+      const entry = `[${msg.mode}] ${msg.text}`;
+      steeringNotes.push(entry);
+      appendSummary(`steering ${entry}`);
+    });
+    ctx.registerInspector((tailLines) => sliceTailLines(runSummaries.join("\n"), tailLines));
 
     ctx.emitState("starting", `Initializing Sedna session ${sessionId}`);
 
@@ -338,8 +359,10 @@ export class SednaWorker implements WorkerRunner {
 
     if (!this.shouldUseScriptMode(spec)) {
       ctx.emitState("running", `Starting agentic Sedna browser loop in ${sessionId}`);
-      const tools = createSednaTools(this.runner, {
+      const sednaTools = createSednaTools(this.runner, {
         defaultSessionId: sessionId,
+        drainSteeringNotes,
+        onRunSummary: appendSummary,
         onHandOff: async (handOff) => {
           const spaceId = handOff.spaceId ?? spec.sednaSpace;
           ctx.emitBlock({
@@ -351,13 +374,25 @@ export class SednaWorker implements WorkerRunner {
           });
           const resumePayload = await ctx.waitForResume();
           ctx.emitState("resumed", `Resumed Sedna session ${sessionId} after human handoff`);
+          const pendingNotes = drainSteeringNotes();
+          if (pendingNotes.length > 0) {
+            appendSummary(`resume steering notes: ${pendingNotes.join(" | ")}`);
+          }
           const verifyScript = this.buildVerifyScript(spec, resumePayload, handOff);
-          return this.runner.run(sessionId, verifyScript, {
+          const verifyRes = await this.runner.run(sessionId, verifyScript, {
             timeoutMs: spec.timeoutMs,
             signal: ctx.signal,
           });
+          appendSummary(
+            `verify(${sessionId}): ok=${verifyRes.ok} ${summarizeRunResult(verifyRes).slice(0, 160)}`,
+          );
+          if (pendingNotes.length > 0) {
+            return { ...verifyRes, steeringNotes: pendingNotes };
+          }
+          return verifyRes;
         },
       });
+      const tools: ToolDefinition[] = [...sednaTools, createAskRouterTool(ctx)];
 
       const runAgent = this.agentRunner ?? defaultSednaAgentRunner;
       const agentOut = await runAgent({
@@ -369,6 +404,7 @@ export class SednaWorker implements WorkerRunner {
         tools,
         signal: ctx.signal,
       });
+      appendSummary(`agent(${sessionId}): ok=${agentOut.ok} ${agentOut.summary}`);
 
       return WorkerDoneReceiptSchema.parse({
         taskId: spec.taskId,
@@ -398,6 +434,9 @@ export class SednaWorker implements WorkerRunner {
       timeoutMs: spec.timeoutMs,
       signal: ctx.signal,
     });
+    appendSummary(
+      `run(${sessionId}): ok=${initial.ok} ${summarizeRunResult(initial).slice(0, 160)}`,
+    );
 
     if (initial.handOff) {
       const spaceId = initial.handOff.spaceId ?? spec.sednaSpace;
@@ -413,13 +452,22 @@ export class SednaWorker implements WorkerRunner {
       ctx.emitState("resumed", `Resumed Sedna session ${sessionId} after human handoff`);
       ctx.emitState("verifying", `Running orbit.waitForControl verification in ${sessionId}`);
 
+      const pendingNotes = drainSteeringNotes();
+      if (pendingNotes.length > 0) {
+        appendSummary(`resume steering notes: ${pendingNotes.join(" | ")}`);
+      }
       const verifyScript = this.buildVerifyScript(spec, resumePayload, initial.handOff);
       const followUp = await this.runner.run(sessionId, verifyScript, {
         timeoutMs: spec.timeoutMs,
         signal: ctx.signal,
       });
 
-      const evidence = summarizeRunResult(followUp);
+      const baseEvidence = summarizeRunResult(followUp);
+      appendSummary(`verify(${sessionId}): ok=${followUp.ok} ${baseEvidence.slice(0, 160)}`);
+      const evidence =
+        pendingNotes.length > 0
+          ? `${baseEvidence}\nSteering notes:\n${pendingNotes.join("\n")}`
+          : baseEvidence;
       return WorkerDoneReceiptSchema.parse({
         taskId: spec.taskId,
         workerKind: "sedna",
@@ -443,7 +491,12 @@ export class SednaWorker implements WorkerRunner {
       });
     }
 
-    const evidence = summarizeRunResult(initial);
+    const pendingNotes = drainSteeringNotes();
+    const baseEvidence = summarizeRunResult(initial);
+    const evidence =
+      pendingNotes.length > 0
+        ? `${baseEvidence}\nSteering notes:\n${pendingNotes.join("\n")}`
+        : baseEvidence;
     return WorkerDoneReceiptSchema.parse({
       taskId: spec.taskId,
       workerKind: "sedna",

@@ -1,3 +1,4 @@
+import { type Static, Type } from "@mariozechner/pi-ai";
 import {
   createAgentSession,
   DefaultResourceLoader,
@@ -11,6 +12,7 @@ import {
   type FileTrail,
   type WorkerDoneReceipt,
   WorkerDoneReceiptSchema,
+  type WorkerMessage,
   type WorkerTaskSpec,
 } from "@pa/protocol";
 import {
@@ -22,14 +24,58 @@ import {
 } from "@pa/supervisor";
 import { defaultExec, type ExecFn } from "./sedna-runner.js";
 
+const MAX_OUTPUT_BUFFER_CHARS = 32_768;
+
+const AskRouterParams = Type.Object({
+  question: Type.String({
+    description: "Concise question to ask the Router or user when clarification is needed.",
+  }),
+  choices: Type.Optional(
+    Type.Array(Type.String(), {
+      maxItems: 6,
+      description: "Optional suggested answer choices (up to 6).",
+    }),
+  ),
+});
+
+export function createAskRouterTool(ctx: WorkerContext): ToolDefinition {
+  const tool: ToolDefinition<typeof AskRouterParams> = {
+    name: "ask_router",
+    label: "Ask Router",
+    description:
+      "Ask the Router (or human operator) a question and wait for the answer before continuing.",
+    parameters: AskRouterParams,
+    async execute(_toolCallId, params: Static<typeof AskRouterParams>) {
+      const answer = await ctx.askRouter(params.question, params.choices);
+      return {
+        content: [{ type: "text" as const, text: answer }],
+        details: { answer },
+      };
+    },
+  };
+  return tool as unknown as ToolDefinition;
+}
+
+export function sliceTailLines(text: string, tailLines: number): string {
+  if (!text || tailLines <= 0) {
+    return "";
+  }
+  const lines = text.split(/\r?\n/);
+  if (lines.length > 0 && lines[lines.length - 1] === "") {
+    lines.pop();
+  }
+  return lines.slice(-tailLines).join("\n");
+}
+
 export const PA_LEDGER_GUIDANCE = [
   "Read-only L3 Ledger Query Guidance:",
   "When you need historical context, past file changes, or prior failure resolutions,",
-  "you may run read-only `pa-ledger` CLI commands via bash:",
+  "you may run read-only `pa-ledger` and `obelisk` CLI commands via bash:",
   "  - pa-ledger search <query>",
   "  - pa-ledger drilldown <sessionId>",
   "  - pa-ledger trails [--path <p>] [--task <id>]",
   "  - pa-ledger failures <query>",
+  '  - obelisk --search "<query>" --limit 5',
   "Do not mutate L0/L1/L2 memory stores directly; return a structured result.",
 ].join("\n");
 
@@ -41,6 +87,8 @@ export interface PiSessionRunInput {
   customTools?: ToolDefinition[];
   signal?: AbortSignal;
   onApprovalRequired?: (action: ApprovalAction) => Promise<boolean>;
+  onSteeringSubscribe?: (handler: (msg: WorkerMessage) => Promise<void> | void) => void;
+  onOutputChunk?: (chunk: string) => void;
 }
 
 export interface PiSessionRunOutput {
@@ -101,9 +149,61 @@ export async function defaultPiSessionRunner(
     ...(input.customTools ? { customTools: input.customTools } : {}),
   });
 
+  let disposed = false;
+  let promptActive = false;
+  const pendingFallbackPrompts: string[] = [];
+  const sessionWithSteering = session as typeof session & {
+    steer?: (text: string) => Promise<void>;
+    followUp?: (text: string) => Promise<void>;
+  };
+
+  let unsubscribe: (() => void) | undefined;
+  if (input.onOutputChunk && typeof session.subscribe === "function") {
+    const emitChunk = input.onOutputChunk;
+    unsubscribe = session.subscribe((event) => {
+      if (event.type === "message_update" && event.assistantMessageEvent.type === "text_delta") {
+        emitChunk(event.assistantMessageEvent.delta);
+      } else if (event.type === "tool_execution_start") {
+        emitChunk(`\n[tool:${event.toolName}]\n`);
+      }
+    });
+  }
+
+  const forwardSteering = async (msg: WorkerMessage): Promise<void> => {
+    if (disposed) return;
+    if (msg.mode === "steer") {
+      if (typeof sessionWithSteering.steer === "function") {
+        await sessionWithSteering.steer(msg.text);
+      } else if (promptActive) {
+        pendingFallbackPrompts.push(msg.text);
+      } else {
+        await session.prompt(msg.text);
+      }
+      return;
+    }
+    if (msg.mode === "followup") {
+      if (typeof sessionWithSteering.followUp === "function") {
+        await sessionWithSteering.followUp(msg.text);
+      } else if (promptActive) {
+        pendingFallbackPrompts.push(msg.text);
+      } else {
+        await session.prompt(msg.text);
+      }
+    }
+  };
+
   try {
+    promptActive = true;
+    input.onSteeringSubscribe?.(forwardSteering);
     const fullPrompt = `${input.systemPromptGuidance}\n\n${input.prompt}`;
     await session.prompt(fullPrompt);
+    promptActive = false;
+    while (pendingFallbackPrompts.length > 0 && !disposed) {
+      const nextPrompt = pendingFallbackPrompts.shift();
+      if (nextPrompt !== undefined) {
+        await session.prompt(nextPrompt);
+      }
+    }
     const outputText = session.getLastAssistantText() ?? "";
     return {
       ok: true,
@@ -121,6 +221,9 @@ export async function defaultPiSessionRunner(
       verificationEvidence: msg,
     };
   } finally {
+    promptActive = false;
+    disposed = true;
+    unsubscribe?.();
     session.dispose();
   }
 }
@@ -235,6 +338,18 @@ export class PiWorker implements WorkerRunner {
       });
     }
 
+    let outputBuffer = "";
+    const appendOutput = (chunk: string): void => {
+      if (!chunk) return;
+      outputBuffer += chunk;
+      if (outputBuffer.length > MAX_OUTPUT_BUFFER_CHARS) {
+        outputBuffer = outputBuffer.slice(-MAX_OUTPUT_BUFFER_CHARS);
+      }
+    };
+    ctx.registerInspector((tailLines) => sliceTailLines(outputBuffer, tailLines));
+
+    const customTools: ToolDefinition[] = [...(this.customTools ?? []), createAskRouterTool(ctx)];
+
     const prompt = [
       `Task ID: ${spec.taskId}`,
       `Goal: ${spec.goal}`,
@@ -247,13 +362,20 @@ export class PiWorker implements WorkerRunner {
       cwd,
       prompt,
       systemPromptGuidance: PA_LEDGER_GUIDANCE,
-      customTools: this.customTools,
+      customTools,
       signal: ctx.signal,
       onApprovalRequired: async (action) => {
         const res = await requestApprovalIfNeeded(ctx, action, this.approvalConfig);
         return res.approved;
       },
+      onSteeringSubscribe: (handler) => ctx.onSteeringMessage(handler),
+      onOutputChunk: appendOutput,
     });
+    if (outputBuffer.length === 0 && runOutput.outputText) {
+      appendOutput(runOutput.outputText);
+    } else if (outputBuffer.length === 0 && runOutput.stderr) {
+      appendOutput(runOutput.stderr);
+    }
 
     ctx.emitState("verifying", `Collecting git file trails in ${cwd}`);
     const fileTrails = await collectGitFileTrails(cwd, this.exec);

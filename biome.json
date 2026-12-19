@@ -28,7 +28,8 @@
       "!**/dist",
       "!**/node_modules",
       "!data",
-      "!.worktrees"
+      "!.worktrees",
+      "!.pa-worktrees"
     ]
   }
 }

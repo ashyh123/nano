@@ -20,16 +20,21 @@ import {
 } from "@pa/protocol";
 import { createDeepSeekDreamPatchGenerator, hasConfiguredLlmKey, ThinRouter } from "@pa/router";
 import { defaultSocketPath, HerdrAdapter, SocketBusClient, TaskSupervisor } from "@pa/supervisor";
-import { HerdrAgentWorker, PiWorker, SednaWorker } from "@pa/workers";
+import { HeadlessWorker, HerdrAgentWorker, PiWorker, SednaWorker } from "@pa/workers";
 import { z } from "zod";
 import type {
   ChannelInboundMessage,
   FeishuAdapterConfig,
   TelegramAdapterConfig,
 } from "./adapter.js";
-import { loadDotEnv } from "./cli.js";
+import { formatInspectBody, loadDotEnv } from "./cli.js";
 import { CronScheduler } from "./cron-scheduler.js";
-import { FeishuAdapter, type FeishuReceiveIdType } from "./feishu-adapter.js";
+import {
+  FeishuAdapter,
+  type FeishuConnectionMode,
+  type FeishuReceiveIdType,
+  type FeishuWsClientFactory,
+} from "./feishu-adapter.js";
 import { TelegramAdapter } from "./telegram-adapter.js";
 import { DEFAULT_WEBHOOK_HOST, SednaWebhookServer } from "./webhook-server.js";
 
@@ -61,6 +66,7 @@ export interface DaemonFeishuOptions extends FeishuAdapterConfig {
   receiveIdType?: FeishuReceiveIdType;
   fetchImpl?: typeof fetch;
   apiBaseUrl?: string;
+  wsClientFactory?: FeishuWsClientFactory;
 }
 
 export interface DaemonOptions {
@@ -73,6 +79,7 @@ export interface DaemonOptions {
   webhookSecret?: string;
   enableDreamScheduler?: boolean;
   enableCronScheduler?: boolean;
+  startImAdapters?: boolean;
   cronPollIntervalMs?: number;
   dreamGenerator?: DreamPatchGenerator;
   telegram?: DaemonTelegramOptions;
@@ -99,6 +106,14 @@ export interface DaemonRuntime {
     reply: (card: LayeredCard) => Promise<void>,
   ) => Promise<void>;
   stop: () => Promise<void>;
+}
+
+function isNeedInputDecisionCard(card: LayeredCard): boolean {
+  return (
+    Boolean(card.taskId) &&
+    ((card.kind === "memory" && card.title === "Auto-Answered Worker Input") ||
+      (card.kind === "task" && card.title === "Task Blocked (need_input)"))
+  );
 }
 
 function makeSystemCard(title: string, body: string): LayeredCard {
@@ -137,6 +152,20 @@ function parseCsvList(raw: string | undefined): string[] | undefined {
 function extractChatId(message: ChannelInboundMessage): string | undefined {
   const chatId = message.metadata?.chatId;
   return typeof chatId === "string" && chatId.length > 0 ? chatId : undefined;
+}
+
+function extractFeishuChatId(message: ChannelInboundMessage): string | undefined {
+  const metadataChatId = extractChatId(message);
+  if (metadataChatId) {
+    return metadataChatId;
+  }
+  if (typeof message.sessionId === "string" && message.sessionId.length > 0) {
+    const stripped = message.sessionId.startsWith("feishu:")
+      ? message.sessionId.slice("feishu:".length)
+      : message.sessionId;
+    return stripped.length > 0 ? stripped : undefined;
+  }
+  return undefined;
 }
 
 function parseJsonPayload(raw: string): unknown {
@@ -194,10 +223,14 @@ function resolveFeishuOptions(
   const receiveIdTypeRaw = process.env.FEISHU_RECEIVE_ID_TYPE?.trim();
   const receiveIdType: FeishuReceiveIdType | undefined =
     receiveIdTypeRaw === "chat_id" || receiveIdTypeRaw === "open_id" ? receiveIdTypeRaw : undefined;
+  const connectionModeRaw = process.env.FEISHU_CONNECTION_MODE?.trim();
+  const connectionMode: FeishuConnectionMode =
+    connectionModeRaw === "webhook" ? "webhook" : "websocket";
 
   return {
     appId,
     appSecret,
+    connectionMode,
     ...(verificationToken ? { verificationToken } : {}),
     ...(encryptKey ? { encryptKey } : {}),
     ...(defaultReceiveId ? { defaultReceiveId } : {}),
@@ -251,6 +284,7 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
     storePath: supervisorStorePath,
   });
   supervisor.registerRunner("pi", new PiWorker());
+  supervisor.registerRunner("headless", new HeadlessWorker());
   supervisor.registerRunner("sedna", new SednaWorker());
   supervisor.registerRunner("herdr", new HerdrAgentWorker({ herdr }));
 
@@ -283,11 +317,18 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
           verificationToken: feishuOpts.verificationToken,
           encryptKey: feishuOpts.encryptKey,
           webhookPath: feishuOpts.webhookPath,
+          connectionMode: feishuOpts.connectionMode,
         },
         fetchImpl: feishuOpts.fetchImpl,
         defaultReceiveId: feishuOpts.defaultReceiveId,
         receiveIdType: feishuOpts.receiveIdType,
         apiBaseUrl: feishuOpts.apiBaseUrl,
+        wsClientFactory: feishuOpts.wsClientFactory,
+        onError: (ctx, err) => {
+          log(
+            `[pa-daemon] feishu error (${ctx}): ${err instanceof Error ? err.message : String(err)}`,
+          );
+        },
       })
     : null;
 
@@ -323,6 +364,7 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
   const dreamGenerator = options.dreamGenerator ?? createDeepSeekDreamPatchGenerator();
   let dreamScheduler!: DreamScheduler;
 
+  const activeNeedInputTaskIds = new Map<string, number>();
   const sessionDir = path.join(dataDir, "sessions");
   const router = new ThinRouter({
     memory,
@@ -334,6 +376,9 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
     },
     onCard: (card) => {
       options.onCard?.(card);
+      if (card.taskId && activeNeedInputTaskIds.has(card.taskId) && isNeedInputDecisionCard(card)) {
+        void broadcastToIm(card);
+      }
     },
   });
 
@@ -494,20 +539,30 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
       return;
     }
 
-    if (line.startsWith("/resume ")) {
-      const taskId = line.slice("/resume ".length).trim();
+    if (line === "/resume" || line.startsWith("/resume ")) {
+      const rest = line.slice("/resume".length).trim();
+      const match = /^(\S+)(?:\s+([\s\S]+))?$/.exec(rest);
+      const taskId = match?.[1] ?? "";
+      const answer = match?.[2]?.trim() ?? "";
       if (!taskId) {
-        await sendReply(makeSystemCard("Usage", "/resume <taskId>"));
+        await sendReply(makeSystemCard("Usage", "/resume <taskId> [answer...]"));
         return;
       }
       try {
-        supervisor.resumeTask(taskId);
+        if (answer.length > 0) {
+          supervisor.resumeTask(taskId, { answer });
+        } else {
+          supervisor.resumeTask(taskId);
+        }
         await sendReply(
           LayeredCardSchema.parse({
             id: randomUUID(),
             kind: "task",
             title: "Task Resumed",
-            body: `Resumed blocked task ${taskId}.`,
+            body:
+              answer.length > 0
+                ? `Resumed blocked task ${taskId} with answer: ${answer}`
+                : `Resumed blocked task ${taskId}.`,
             taskId,
             status: "running",
             provenance: [],
@@ -517,6 +572,66 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
       } catch (err) {
         await sendReply(
           makeSystemCard("Resume Failed", err instanceof Error ? err.message : String(err)),
+        );
+      }
+      return;
+    }
+
+    if (line === "/msg" || line.startsWith("/msg ")) {
+      const rest = line.slice("/msg".length).trim();
+      const match = /^(\S+)\s+([\s\S]+)$/.exec(rest);
+      const taskId = match?.[1] ?? "";
+      const text = match?.[2]?.trim() ?? "";
+      if (!taskId || !text) {
+        await sendReply(makeSystemCard("Usage", "/msg <taskId> <text>"));
+        return;
+      }
+      try {
+        await supervisor.sendMessage(taskId, text, "steer");
+        const taskStatus = supervisor.getTask(taskId)?.status;
+        await sendReply(
+          LayeredCardSchema.parse({
+            id: randomUUID(),
+            kind: "task",
+            title: "Message Sent to Worker",
+            body: `Sent steer message to ${taskId}: ${text}`,
+            taskId,
+            ...(taskStatus ? { status: taskStatus } : {}),
+            provenance: [],
+            createdAt: new Date().toISOString(),
+          }),
+        );
+      } catch (err) {
+        await sendReply(
+          makeSystemCard("Message Failed", err instanceof Error ? err.message : String(err)),
+        );
+      }
+      return;
+    }
+
+    if (line === "/inspect" || line.startsWith("/inspect ")) {
+      const taskId = line.slice("/inspect".length).trim();
+      if (!taskId) {
+        await sendReply(makeSystemCard("Usage", "/inspect <taskId>"));
+        return;
+      }
+      try {
+        const snapshot = await supervisor.inspectTask(taskId);
+        await sendReply(
+          LayeredCardSchema.parse({
+            id: randomUUID(),
+            kind: "task",
+            title: `Task Snapshot (${snapshot.taskId})`,
+            body: formatInspectBody(snapshot),
+            taskId: snapshot.taskId,
+            status: snapshot.status,
+            provenance: [],
+            createdAt: new Date().toISOString(),
+          }),
+        );
+      } catch (err) {
+        await sendReply(
+          makeSystemCard("Inspect Failed", err instanceof Error ? err.message : String(err)),
         );
       }
       return;
@@ -566,7 +681,7 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
       await sendReply(
         makeSystemCard(
           "No LLM API Key Configured",
-          "Set an LLM API key for natural-language Router triage. Available commands: /approve <id>, /deny <id>, /resume <id>, /tasks, /dream status, /cron list.",
+          "Set an LLM API key for natural-language Router triage. Available commands: /approve <id>, /deny <id>, /resume <id> [answer...], /msg <id> <text>, /inspect <id>, /tasks, /dream status, /cron list.",
         ),
       );
       return;
@@ -592,9 +707,18 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
   }
 
   if (feishu) {
-    feishu.onMessage((msg) => {
-      const chatId = extractChatId(msg);
-      return handleInboundMessage(msg, (card) => feishu.sendCard(card, chatId));
+    feishu.onMessage(async (msg) => {
+      const chatId = extractFeishuChatId(msg);
+      log(`[pa-daemon] inbound channel=${msg.channel} len=${msg.text.length}`);
+      await handleInboundMessage(msg, async (card) => {
+        try {
+          await feishu.sendCard(card, chatId);
+        } catch (err) {
+          log(
+            `[pa-daemon] feishu sendCard error: ${err instanceof Error ? err.message : String(err)}`,
+          );
+        }
+      });
     });
   }
 
@@ -668,6 +792,26 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
 
   const socketClient = new SocketBusClient(supervisor.socketPath);
   socketClient.onEvent((event) => {
+    if (event.type === "block" && event.blockKind === "need_input") {
+      const prev = activeNeedInputTaskIds.get(event.taskId) ?? 0;
+      activeNeedInputTaskIds.set(event.taskId, prev + 1);
+      void router
+        .tryAutoAnswerNeedInput(event)
+        .catch((err) => {
+          log(
+            `[pa-daemon] tryAutoAnswerNeedInput error: ${err instanceof Error ? err.message : String(err)}`,
+          );
+        })
+        .finally(() => {
+          const current = activeNeedInputTaskIds.get(event.taskId) ?? 1;
+          if (current <= 1) {
+            activeNeedInputTaskIds.delete(event.taskId);
+          } else {
+            activeNeedInputTaskIds.set(event.taskId, current - 1);
+          }
+        });
+      return;
+    }
     const cards = router.socketEventToCards(event);
     for (const card of cards) {
       void broadcastToIm(card);
@@ -688,10 +832,11 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
     );
   }
 
-  if (telegram) {
+  const startImAdapters = options.startImAdapters ?? true;
+  if (startImAdapters && telegram) {
     await telegram.start();
   }
-  if (feishu) {
+  if (startImAdapters && feishu) {
     await feishu.start();
   }
 
@@ -747,6 +892,7 @@ export async function runDaemon(options: DaemonOptions = {}): Promise<DaemonRunt
   const runtime = await createDaemonRuntime({
     enableDreamScheduler: true,
     enableCronScheduler: true,
+    startImAdapters: true,
     ...options,
     logger,
   });
@@ -760,7 +906,7 @@ export async function runDaemon(options: DaemonOptions = {}): Promise<DaemonRunt
       "started",
       `webhook=${webhookSummary}`,
       `telegram=${runtime.telegram ? "enabled" : "disabled"}`,
-      `feishu=${runtime.feishu ? "enabled" : "disabled"}`,
+      `feishu=${runtime.feishu ? `enabled(${runtime.feishu.getConnectionMode()})` : "disabled"}`,
       `recoveredBlocked=${runtime.recovery.recoveredBlockedCount}`,
       `markedInterrupted=${runtime.recovery.markedInterruptedCount}`,
     ].join(" "),

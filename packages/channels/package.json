@@ -23,6 +23,7 @@
     "test": "vitest run"
   },
   "dependencies": {
+    "@larksuiteoapi/node-sdk": "^1.78.0",
     "@pa/memory": "workspace:*",
     "@pa/protocol": "workspace:*",
     "@pa/router": "workspace:*",

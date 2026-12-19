@@ -1,7 +1,16 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import type { EventDispatcher } from "@larksuiteoapi/node-sdk";
 import type { LayeredCard } from "@pa/protocol";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ChannelInboundMessage } from "./adapter.js";
-import { FeishuAdapter, formatFeishuInteractiveCard } from "./feishu-adapter.js";
+import { createDaemonRuntime } from "./daemon.js";
+import {
+  FeishuAdapter,
+  type FeishuWsClientFactory,
+  formatFeishuInteractiveCard,
+} from "./feishu-adapter.js";
 import { formatTelegramCard, TelegramAdapter } from "./telegram-adapter.js";
 
 function jsonResponse(body: unknown, status = 200): Response {
@@ -505,5 +514,335 @@ describe("FeishuAdapter", () => {
       sessionId: "feishu:oc_chat_1",
       metadata: { isCardAction: true },
     });
+  });
+
+  it("accepts null optional fields in Feishu receive payloads and deduplicates repeated message_id", async () => {
+    let capturedDispatcher: EventDispatcher | null = null;
+    const adapter = new FeishuAdapter({
+      config: { appId: "cli_null_test", appSecret: "null-secret" },
+      fetchImpl: async () => jsonResponse({ code: 0 }),
+      wsClientFactory: () => ({
+        start: async ({ eventDispatcher }) => {
+          capturedDispatcher = eventDispatcher;
+        },
+        close: () => {},
+      }),
+    });
+
+    const received: ChannelInboundMessage[] = [];
+    adapter.onMessage((msg) => {
+      received.push(msg);
+    });
+
+    await adapter.start();
+    const receiveHandler = (capturedDispatcher as unknown as EventDispatcher).handles.get(
+      "im.message.receive_v1",
+    );
+
+    const payload = {
+      event_id: "evt-null-1",
+      sender: {
+        sender_id: { open_id: "ou_real", user_id: null, union_id: null },
+      },
+      message: {
+        message_id: "om_dup_1",
+        chat_id: "oc_p2p_real",
+        chat_type: "p2p",
+        message_type: "text",
+        content: JSON.stringify({ text: "hello with nulls" }),
+        create_time: 1700000000000,
+        mentions: null,
+      },
+    };
+
+    await receiveHandler?.(payload);
+    // Duplicate retry with same message_id must be ignored
+    await receiveHandler?.({ ...payload, event_id: "evt-null-2" });
+
+    expect(received).toHaveLength(1);
+    expect(received[0]).toMatchObject({
+      id: "feishu-msg-om_dup_1",
+      senderId: "ou_real",
+      text: "hello with nulls",
+      sessionId: "feishu:oc_p2p_real",
+    });
+
+    await adapter.stop();
+  });
+
+  it("connects via WebSocket by default, normalizes SDK events, strips mentions, tracks lastReceiveId, and closes cleanly", async () => {
+    let capturedDispatcher: EventDispatcher | null = null;
+    const startSpy = vi.fn(async (params: { eventDispatcher: EventDispatcher }) => {
+      capturedDispatcher = params.eventDispatcher;
+    });
+    const closeSpy = vi.fn();
+    const factoryCalls: Array<{ appId: string; appSecret: string; loggerLevel: number }> = [];
+
+    const wsClientFactory: FeishuWsClientFactory = (params) => {
+      factoryCalls.push(params);
+      return {
+        start: startSpy,
+        close: closeSpy,
+      };
+    };
+
+    const messageCalls: Array<Record<string, unknown>> = [];
+    const fetchMock: typeof fetch = async (input, init) => {
+      const url = String(input);
+      if (url.endsWith("/open-apis/auth/v3/tenant_access_token/internal")) {
+        return jsonResponse({ code: 0, tenant_access_token: "ws-token-1", expire: 3600 });
+      }
+      if (url.includes("/open-apis/im/v1/messages")) {
+        messageCalls.push(JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>);
+        return jsonResponse({ code: 0, data: { message_id: "om_reply" } });
+      }
+      return jsonResponse({ code: 404, msg: "not found" }, 404);
+    };
+
+    const adapter = new FeishuAdapter({
+      config: { appId: "cli_ws_test", appSecret: "ws-secret-never-log" },
+      fetchImpl: fetchMock,
+      apiBaseUrl: "https://feishu.test.local",
+      wsClientFactory,
+    });
+
+    expect(adapter.getConnectionMode()).toBe("websocket");
+
+    const received: ChannelInboundMessage[] = [];
+    adapter.onMessage((msg) => {
+      received.push(msg);
+    });
+
+    await adapter.start();
+    // Idempotent second start
+    await adapter.start();
+    expect(adapter.isRunning()).toBe(true);
+    expect(factoryCalls).toHaveLength(1);
+    expect(factoryCalls[0]).toMatchObject({
+      appId: "cli_ws_test",
+      appSecret: "ws-secret-never-log",
+    });
+    expect(startSpy).toHaveBeenCalledTimes(1);
+    expect(capturedDispatcher).not.toBeNull();
+
+    const handles = (capturedDispatcher as unknown as EventDispatcher).handles;
+    const receiveHandler = handles.get("im.message.receive_v1");
+    const cardActionHandler = handles.get("card.action.trigger");
+    expect(typeof receiveHandler).toBe("function");
+    expect(typeof cardActionHandler).toBe("function");
+
+    // Non-text and empty/mention-only messages should be ignored gracefully
+    await receiveHandler?.({
+      event_id: "ws-evt-img",
+      sender: { sender_id: { open_id: "ou_1" } },
+      message: {
+        message_id: "om_img",
+        chat_id: "oc_group_1",
+        chat_type: "group",
+        message_type: "image",
+        content: JSON.stringify({ image_key: "img_1" }),
+      },
+    });
+    await receiveHandler?.({
+      event_id: "ws-evt-empty",
+      sender: { sender_id: { open_id: "ou_1" } },
+      message: {
+        message_id: "om_empty",
+        chat_id: "oc_group_1",
+        chat_type: "group",
+        message_type: "text",
+        content: JSON.stringify({ text: "@_user_1   " }),
+        mentions: [{ key: "@_user_1" }],
+      },
+    });
+    expect(received).toHaveLength(0);
+
+    // Group chat text with @_user_1 mention prefix stripped
+    await receiveHandler?.({
+      event_id: "ws-evt-1",
+      event_type: "im.message.receive_v1",
+      sender: { sender_id: { open_id: "ou_group_user" } },
+      message: {
+        message_id: "om_ws_1",
+        chat_id: "oc_group_1",
+        chat_type: "group",
+        message_type: "text",
+        content: JSON.stringify({ text: "@_user_1 /tasks" }),
+        create_time: "1700000001000",
+        mentions: [{ key: "@_user_1" }],
+      },
+    });
+
+    // sendCard without explicit receiveId or defaultReceiveId falls back to lastReceiveId
+    await adapter.sendCard(makeCard({ title: "Fallback Reply" }));
+    expect(messageCalls[0]?.receive_id).toBe("oc_group_1");
+
+    // Card action trigger updates lastReceiveId and dispatches normalized message
+    await cardActionHandler?.({
+      event_id: "ws-act-1",
+      operator: { open_id: "ou_clicker" },
+      context: { open_chat_id: "oc_dm_2", open_message_id: "om_card_2" },
+      action: { tag: "button", value: { command: "/approve task-42" } },
+    });
+
+    await adapter.sendCard(makeCard({ title: "Action Reply" }));
+    expect(messageCalls[1]?.receive_id).toBe("oc_dm_2");
+
+    // Explicit receiveId overrides lastReceiveId
+    await adapter.sendCard(makeCard({ title: "Explicit Reply" }), "oc_explicit_9");
+    expect(messageCalls[2]?.receive_id).toBe("oc_explicit_9");
+
+    expect(received).toHaveLength(2);
+    expect(received[0]).toMatchObject({
+      id: "feishu-msg-om_ws_1",
+      channel: "feishu",
+      senderId: "ou_group_user",
+      text: "/tasks",
+      sessionId: "feishu:oc_group_1",
+      metadata: {
+        eventType: "im.message.receive_v1",
+        messageId: "om_ws_1",
+        chatId: "oc_group_1",
+        chatType: "group",
+      },
+    });
+    expect(received[1]).toMatchObject({
+      id: "feishu-action-ws-act-1",
+      channel: "feishu",
+      senderId: "ou_clicker",
+      text: "/approve task-42",
+      sessionId: "feishu:oc_dm_2",
+      metadata: {
+        isCardAction: true,
+        chatId: "oc_dm_2",
+        messageId: "om_card_2",
+      },
+    });
+
+    await adapter.stop();
+    expect(adapter.isRunning()).toBe(false);
+    expect(closeSpy).toHaveBeenCalledTimes(1);
+    expect(closeSpy).toHaveBeenCalledWith({ force: true });
+  });
+
+  it("does not start WSClient when connectionMode is explicitly webhook", async () => {
+    const wsClientFactory = vi.fn<FeishuWsClientFactory>();
+    const adapter = new FeishuAdapter({
+      config: {
+        appId: "cli_wh_test",
+        appSecret: "wh-secret",
+        connectionMode: "webhook",
+      },
+      fetchImpl: async () => jsonResponse({ code: 0 }),
+      wsClientFactory,
+    });
+
+    expect(adapter.getConnectionMode()).toBe("webhook");
+    await adapter.start();
+    expect(adapter.isRunning()).toBe(true);
+    expect(wsClientFactory).not.toHaveBeenCalled();
+    await adapter.stop();
+    expect(adapter.isRunning()).toBe(false);
+  });
+
+  it("prefers explicit receiveId over defaultReceiveId over lastReceiveId", async () => {
+    const sentTargets: string[] = [];
+    const fetchMock: typeof fetch = async (input, init) => {
+      const url = String(input);
+      if (url.endsWith("/open-apis/auth/v3/tenant_access_token/internal")) {
+        return jsonResponse({ code: 0, tenant_access_token: "tok", expire: 3600 });
+      }
+      const body = JSON.parse(String(init?.body ?? "{}")) as { receive_id: string };
+      sentTargets.push(body.receive_id);
+      return jsonResponse({ code: 0, data: { message_id: "om_ok" } });
+    };
+
+    const adapter = new FeishuAdapter({
+      config: { appId: "cli_prec", appSecret: "sec", connectionMode: "webhook" },
+      defaultReceiveId: "oc_default",
+      apiBaseUrl: "https://feishu.test.local",
+      fetchImpl: fetchMock,
+    });
+
+    await adapter.handleWebhookEvent({
+      header: { event_id: "e1", event_type: "im.message.receive_v1" },
+      event: {
+        sender: { sender_id: { open_id: "ou_1" } },
+        message: {
+          message_id: "m1",
+          chat_id: "oc_last",
+          message_type: "text",
+          content: JSON.stringify({ text: "hello" }),
+        },
+      },
+    });
+
+    await adapter.sendCard(makeCard({ title: "Default wins over last" }));
+    await adapter.sendCard(makeCard({ title: "Explicit wins over default" }), "oc_explicit");
+    expect(sentTargets).toEqual(["oc_default", "oc_explicit"]);
+  });
+
+  it("wires daemon Feishu WebSocket startup, startImAdapters=false, and originating chatId replies", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pa-daemon-feishu-ws-"));
+    const sockPath = path.join("/tmp", `pa-fws-${process.pid}-${Date.now()}.sock`);
+    const l0Dir = path.join(tmpDir, "data", "l0");
+    fs.mkdirSync(l0Dir, { recursive: true });
+    fs.writeFileSync(path.join(l0Dir, "identity.md"), "# Identity\nTest", "utf8");
+    fs.writeFileSync(path.join(l0Dir, "profile.md"), "# Profile\nTest", "utf8");
+    fs.writeFileSync(path.join(l0Dir, "rules.md"), "# Rules\nTest", "utf8");
+
+    const wsStart = vi.fn(async (_params: { eventDispatcher: EventDispatcher }) => {});
+    const wsClose = vi.fn();
+    const sentTargets: string[] = [];
+
+    const fetchMock: typeof fetch = async (input, init) => {
+      const url = String(input);
+      if (url.endsWith("/open-apis/auth/v3/tenant_access_token/internal")) {
+        return jsonResponse({ code: 0, tenant_access_token: "d-tok", expire: 3600 });
+      }
+      const body = JSON.parse(String(init?.body ?? "{}")) as { receive_id: string };
+      sentTargets.push(body.receive_id);
+      return jsonResponse({ code: 0, data: { message_id: "om_d" } });
+    };
+
+    const runtime = await createDaemonRuntime({
+      dataDir: path.join(tmpDir, "data"),
+      socketPath: sockPath,
+      startImAdapters: false,
+      feishu: {
+        appId: "cli_daemon_test",
+        appSecret: "daemon-secret",
+        apiBaseUrl: "https://feishu.test.local",
+        fetchImpl: fetchMock,
+        wsClientFactory: () => ({ start: wsStart, close: wsClose }),
+      },
+    });
+
+    try {
+      expect(runtime.feishu).not.toBeNull();
+      expect(runtime.feishu?.getConnectionMode()).toBe("websocket");
+      expect(wsStart).not.toHaveBeenCalled();
+
+      // Verify daemon passes chatId extracted from sessionId when metadata.chatId is absent
+      await runtime.feishu?.handleWebhookEvent({
+        header: { event_id: "e-d1", event_type: "im.message.receive_v1" },
+        event: {
+          sender: { sender_id: { open_id: "ou_d1" } },
+          message: {
+            message_id: "om_d1",
+            chat_id: "oc_origin_7",
+            message_type: "text",
+            content: JSON.stringify({ text: "/tasks" }),
+          },
+        },
+      });
+      expect(sentTargets).toEqual(["oc_origin_7"]);
+    } finally {
+      await runtime.stop();
+      if (fs.existsSync(sockPath)) {
+        fs.rmSync(sockPath, { force: true });
+      }
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 });
