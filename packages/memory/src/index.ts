@@ -1,3 +1,4 @@
+import type { MemoryWriteBudgetConfig } from "@pa/protocol";
 import type Database from "better-sqlite3";
 import { openMemoryDb } from "./db.js";
 import { DreamConsolidator } from "./dreaming.js";
@@ -6,6 +7,7 @@ import { L1RightBrain, type SemanticVectorAdapter } from "./l1-right-brain.js";
 import { L2Compaction } from "./l2-compaction.js";
 import { L3Ledger } from "./l3-ledger.js";
 import { ObeliskAdapter, type ObeliskAdapterOptions } from "./obelisk-adapter.js";
+import { RoutingRecordStore } from "./routing-records.js";
 import { type RenderDreamedZoneBResult, renderDreamedZoneB } from "./system-prompt-budget.js";
 
 export * from "./db.js";
@@ -15,6 +17,7 @@ export * from "./l1-right-brain.js";
 export * from "./l2-compaction.js";
 export * from "./l3-ledger.js";
 export * from "./obelisk-adapter.js";
+export * from "./routing-records.js";
 export * from "./system-prompt-budget.js";
 export type { Database };
 
@@ -24,12 +27,13 @@ export interface MemoryStoreOptions {
   bootstrapL0FromDir?: string;
   vectorAdapter?: SemanticVectorAdapter;
   obelisk?: ObeliskAdapterOptions;
+  writeBudget?: Partial<MemoryWriteBudgetConfig>;
 }
 
 /**
  * Facade combining all four memory layers (L0 static core, L1 right brain,
- * L2 rolling compaction, L3 lossless ledger), DreamConsolidator, and ObeliskAdapter
- * over a single SQLite database.
+ * L2 rolling compaction, L3 lossless ledger), DreamConsolidator, RoutingRecordStore,
+ * and ObeliskAdapter over a single SQLite database.
  */
 export class MemoryStore {
   readonly db: Database.Database;
@@ -37,6 +41,7 @@ export class MemoryStore {
   readonly l1: L1RightBrain;
   readonly l2: L2Compaction;
   readonly l3: L3Ledger;
+  readonly routing: RoutingRecordStore;
   readonly dream: DreamConsolidator;
   readonly obelisk: ObeliskAdapter;
 
@@ -45,10 +50,11 @@ export class MemoryStore {
       bootstrapFromDir: options.bootstrapL0FromDir,
     });
     this.db = openMemoryDb(options.dbPath);
-    this.l1 = new L1RightBrain(this.db, options.vectorAdapter);
+    this.l1 = new L1RightBrain(this.db, options.vectorAdapter, options.writeBudget);
     this.l2 = new L2Compaction(this.db);
     this.l3 = new L3Ledger(this.db);
-    this.dream = new DreamConsolidator(this.db, this.l1, this.l2, this.l3);
+    this.routing = new RoutingRecordStore(this.db);
+    this.dream = new DreamConsolidator(this.db, this.l1, this.l2, this.l3, this.routing);
     this.obelisk = new ObeliskAdapter(this.l3, options.obelisk);
   }
 

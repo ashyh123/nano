@@ -2,7 +2,7 @@
 
 ## Layers
 
-- **IN/OUT Channels (`@pa/channels`)**: Normalizes user input and renders `LayeredCard` responses (`dialogue`, `task`, `system`, `memory`). Phase 1 ships a local CLI/TUI (`/dispatch <pi|headless|sedna|herdr> [gemini|codex|devin] <goal>`); Phase 3 adds Telegram polling, Feishu interactive cards (official `@larksuiteoapi/node-sdk` WebSocket long connection by default, optional HTTP webhook), and signed Sedna webhooks (`X-Sedna-Signature-256`).
+- **IN/OUT Channels (`@pa/channels`)**: Normalizes user input and renders `LayeredCard` responses (`dialogue`, `task`, `system`, `memory`). Phase 1 ships a local CLI/TUI (`/dispatch <pi|headless|sedna|herdr|dreaming> [gemini|codex|devin|force] <goal>`, `/routes [limit]`); Phase 3 adds Telegram polling, Feishu interactive cards (official `@larksuiteoapi/node-sdk` WebSocket long connection by default, optional HTTP webhook), and signed Sedna webhooks (`X-Sedna-Signature-256`).
 - **T1 Thin Router (`@pa/router`)**: Powered by `@mariozechner/pi-coding-agent` (`createAgentSession`) operating under the **Nano** identity (`data/l0/identity.md`). Pins `L0` at byte 0, injects `DEFAULT_ROUTER_RUNTIME_SKELETON` (`1025B`) inside bounded Zone C (`<= 4096B`) so total prompt always stays `<= 16,384B`, handles fast Q&A directly, routes heavy/audit/browser/code tasks to T2 (`pi`, `headless`, `sedna`, `herdr`), verifies `worker-done` receipts, and runs 6-part post-compaction `L2` relays.
 - **T2 Supervisor (`@pa/supervisor`)**: Zero-polling Unix Domain Socket event bus (`state`, `block`, `exit`) managing task lifecycles, `herdr` / `git worktree` isolation, `sedna` Space isolation, durable task persistence (`supervisor.db`), and automatic L3 failure/trail recording.
 - **T3 Thin Workers (`@pa/workers`)**:
@@ -10,6 +10,7 @@
   - `HeadlessWorker` (`workerKind = "headless"`): Stateless one-shot audits, scripts, and builds via `execFile` (with `metadata.args`) or shell `spawn`, pre-execution approval checks, capped stdout/stderr buffering + `registerInspector` output tail, `git diff` file trails, and strict `WorkerDoneReceiptSchema` receipts. Registered in both CLI and `pa-daemon`.
   - `SednaWorker`: Isolated `sedna run --session pa-<taskId>` execution with `handOff -> block -> resume` human-in-the-loop support, `ask_router`, and steering/run-summary inspection.
   - `HerdrAgentWorker`: Interactive `herdr` coding panes (`gemini`, `codex`, `devin`, `pi`, `agy`) sharing `PA_LEDGER_GUIDANCE` (`pa-ledger` + read-only `obelisk --search`), pane output inspection, and live prompt steering.
+  - `DreamingWorker` (`workerKind = "dreaming"`): Executes nightly/manual/catch-up memory consolidation as a supervised T3 worker (registered in both CLI and `pa-daemon`), exposing bounded JSON inspector snapshots (`<= 1400B`), returning structured `dream_run:<id>` receipt artifacts, and feeding completion events back into `ThinRouter.notifyDreamCompleted()`.
 - **Track A Memory (`@pa/memory`)**:
   - `L0`: Frozen static core (`<= 8KB` Markdown) establishing **Nano** identity, owner profile, and invariants.
   - `L1`: State Slots (single-value authoritative KV) and Narrative Stream (FTS5 + 10-day half-life decay).
@@ -58,7 +59,7 @@
 - **IM Channels**:
   - `TelegramAdapter`: Zero-dependency Node 22 global `fetch` with `getUpdates` polling, fail-closed `allowedChatIds`, `LayeredCard` formatting, and inline Approve/Deny/Resume keyboards.
   - `FeishuAdapter`: Uses the official `@larksuiteoapi/node-sdk` WebSocket long connection (`WSClient` + `EventDispatcher`, default `connectionMode = "websocket"`) so no public callback URL is required, plus Node 22 global `fetch` with cached `tenant_access_token` for sending interactive cards. Also supports optional HTTP webhook mode (`connectionMode = "webhook"` via `POST /webhooks/feishu`, constant-time `verificationToken` checks, `url_verification`, `im.message.receive_v1`, and card action callbacks v1/v2).
-  - Shared daemon inbound command router handles `/approve <id>`, `/deny <id>`, `/resume <id> [answer...]`, `/msg <id> <text>`, `/inspect <id>`, `/tasks`, `/dream status`, `/cron list`, and natural-language prompts via `ThinRouter`.
+  - Shared daemon inbound command router handles `/approve <id>`, `/deny <id>`, `/resume <id> [answer...]`, `/msg <id> <text>`, `/inspect <id>`, `/tasks`, `/routes [limit]`, `/dream status`, `/cron list`, and natural-language prompts via `ThinRouter`.
 
 ## Router ↔ Worker Bidirectional Channel
 
@@ -68,3 +69,22 @@ Four bounded primitives connect `ThinRouter` and running workers via `TaskSuperv
 - **`ask_router` + `need_input` Memory-Backed Auto-Answer**: Workers block with `blockKind: "need_input"` and optional `choices`. `ThinRouter.tryAutoAnswerNeedInput(event)` queries L1 state slots; high-confidence key or choice matches auto-resume the worker and emit a `[Memory]` card with `L1_SLOT` provenance, while misses escalate as a `[Task]` blocked card listing numbered choices and `/resume <taskId> <answer>` / `/msg <taskId> <answer>` hints.
 - **Bounded `inspect_worker <= 2KB`**: Calls `TaskSupervisor.inspectTask(taskId, tailLines)` to return recent events, messages, and a UTF-8-safe output tail strictly capped at `2048B` total JSON so inspection never bloats the Router context window.
 - **Verification Rework Cap `<= 2`**: `ThinRouter.verifyReceiptWithRework(receipt, opts)` checks `receipt.verification.passed` and dispatches a structured `followup` rework message on failure up to `maxAutoReworks = 2` attempts per `taskId`, stopping cleanly once the cap is reached.
+
+## Reliability, Bounded Memory & Staying Calm
+
+- **Write-Bound Memory (`MemoryWriteGuard` + `WriteBudgetTracker`)**:
+  - Enforces `MemoryWriteBudgetConfigSchema` defaults at L1 write boundaries (`slotKeyMaxBytes=128`, `slotValueMaxBytes=512`, `maxSlots=128`, `maxTotalSlotsBytes=32,768`, `narrativeMaxBytes=1024`, `maxNarrativeTags=8`, `narrativeTagMaxBytes=64`, `maxNarratives=500`, `maxOnlineWritesPerTurn=6`), throwing typed `MemoryWriteBoundError` codes on violation.
+  - Rejects forbidden prompt markers via `containsForbiddenPromptMarker()` on slot keys/values and narratives (`FORBIDDEN_PROMPT_MARKER`).
+  - Prunes narratives both via `maxNarratives` cap and Dreaming `pruneNarrativeIds`, while `WriteBudgetTracker` caps online Router memory writes per turn (`WRITE_BUDGET_EXCEEDED`).
+- **Routing Records (`routing_records` + `/routes`)**:
+  - `RoutingRecordStore` (`memory.routing`) persists routing decisions in SQLite (`routing_records`, capped at `DEFAULT_ROUTING_MAX_RECORDS = 1000`, `promptSummary <= 240B`) with `routeType` (`fast_triage`, `worker_dispatch`, `memory_recall`, `blocked_resume`), `workerKind`, `taskId`, `outcome` (`pending`, `completed`, `failed`, `reworked`, `blocked`), `reworkCount`, and `latencyMs`.
+  - Supervisor `exit` events call `ThinRouter.recordSupervisorExit()` to update the latest task record and feed `CalmGuard` circuit state; `/routes [limit]` displays recent entries and aggregate stats (`total`, `byRouteType`, `byOutcome`, `byWorkerKind`, `totalReworks`, `avgLatencyMs`) in both CLI and `pa-daemon`.
+  - Dreaming consolidation reads incremental `routingRecords` (`listSince(lastFinishedAt, 50)` or `listRecent(50)`) to close the routing feedback loop.
+- **`DreamingWorker` ↔ `ThinRouter`**:
+  - `ThinRouter` exposes the `dream_status` tool (status, latest diff, pending L0 proposals) and `notifyDreamCompleted(record)` which marks `pendingMemoryRefresh = true` on completed runs without mutating the active session's pinned Zone B snapshot.
+  - `refreshMemorySnapshotIfIdle()` applies the deferred Zone B refresh only when idle (`activeTurnCount === 0`) or on `/new` / autonomous `router_prompt` boundaries, preserving LLM KV cache stability mid-session.
+  - Both CLI and `pa-daemon` route `DreamScheduler` completion, `/dream now`, and `dreaming` worker `exit` events through `notifyDreamCompleted()`.
+- **Staying Calm (`CalmGuard`)**:
+  - **State Debouncing**: `shouldNotifyState(taskId, state)` coalesces repeated intermediate state transitions within `stateDebounceMs = 3000ms` inside `ThinRouter.socketEventToCards()` while always letting terminal/actionable states (`blocked`, `failed`, `completed`, `cancelled`, `interrupted`) through.
+  - **Quiet Background Completions**: `shouldSurfaceBackgroundEvent()` suppresses routine `dreaming` (no error, 0 pending L0 proposals), `need_input_auto` (on daemon IM), healthy `heartbeat` (on daemon IM), and routine `cron` completions, surfacing only errors, actionable blocks, or pending L0 proposals. (CLI still prints local interactive cards for `/dream now`, startup catch-up, and `need_input_auto`.)
+  - **Worker Failure Circuit Breaker**: `recordWorkerOutcome()` and `checkCircuit()` pause a `workerKind` for `cooldownMs = 60,000ms` after `failureThreshold = 3` failures within `failureWindowMs = 300,000ms`, resetting immediately on a successful completion.

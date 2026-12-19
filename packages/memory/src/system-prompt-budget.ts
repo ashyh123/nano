@@ -128,7 +128,7 @@ export function assertSafeDreamPatch(patch: DreamPatch): void {
   }
 }
 
-function truncateUtf8(input: string, maxBytes: number): string {
+export function truncateUtf8(input: string, maxBytes: number): string {
   if (maxBytes <= 0 || input.length === 0) {
     return "";
   }

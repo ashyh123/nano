@@ -204,6 +204,28 @@ CREATE TABLE IF NOT EXISTS dream_meta (
   value TEXT NOT NULL,
   updated_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS routing_records (
+  id TEXT PRIMARY KEY,
+  session_id TEXT NOT NULL,
+  channel TEXT NOT NULL,
+  prompt_summary TEXT NOT NULL,
+  route_type TEXT NOT NULL,
+  worker_kind TEXT,
+  task_id TEXT,
+  reason TEXT NOT NULL,
+  outcome TEXT NOT NULL,
+  rework_count INTEGER NOT NULL DEFAULT 0,
+  latency_ms REAL,
+  created_at TEXT NOT NULL,
+  completed_at TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_routing_records_created_at
+  ON routing_records(created_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_routing_records_task_id
+  ON routing_records(task_id);
 `;
 
 /**

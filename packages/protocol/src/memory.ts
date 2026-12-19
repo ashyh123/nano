@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { WorkerKindSchema } from "./receipts.js";
 
 export const MemoryLayerSchema = z.enum([
   "L1_SLOT",
@@ -140,3 +141,48 @@ export const SystemPromptBudgetReportSchema = z.object({
   evictedCount: z.number().int().nonnegative(),
 });
 export type SystemPromptBudgetReport = z.infer<typeof SystemPromptBudgetReportSchema>;
+
+export const MemoryWriteBudgetConfigSchema = z.object({
+  slotKeyMaxBytes: z.number().int().positive().default(128),
+  slotValueMaxBytes: z.number().int().positive().default(512),
+  maxSlots: z.number().int().positive().default(128),
+  maxTotalSlotsBytes: z.number().int().positive().default(32_768),
+  narrativeMaxBytes: z.number().int().positive().default(1024),
+  maxNarrativeTags: z.number().int().nonnegative().default(8),
+  narrativeTagMaxBytes: z.number().int().positive().default(64),
+  maxNarratives: z.number().int().positive().default(500),
+  maxOnlineWritesPerTurn: z.number().int().positive().default(6),
+});
+export type MemoryWriteBudgetConfig = z.infer<typeof MemoryWriteBudgetConfigSchema>;
+
+export const RouteTypeSchema = z.enum([
+  "fast_triage",
+  "worker_dispatch",
+  "memory_recall",
+  "blocked_resume",
+]);
+export type RouteType = z.infer<typeof RouteTypeSchema>;
+
+export const RouteOutcomeSchema = z.enum(["pending", "completed", "failed", "reworked", "blocked"]);
+export type RouteOutcome = z.infer<typeof RouteOutcomeSchema>;
+
+const utf8Encoder = new TextEncoder();
+
+export const RoutingRecordSchema = z.object({
+  id: z.string().min(1),
+  sessionId: z.string().min(1),
+  channel: z.string().min(1),
+  promptSummary: z.string().refine((value) => utf8Encoder.encode(value).byteLength <= 240, {
+    message: "promptSummary must be <= 240 UTF-8 bytes",
+  }),
+  routeType: RouteTypeSchema,
+  workerKind: WorkerKindSchema.optional(),
+  taskId: z.string().min(1).optional(),
+  reason: z.string().min(1),
+  outcome: RouteOutcomeSchema,
+  reworkCount: z.number().int().nonnegative().default(0),
+  latencyMs: z.number().nonnegative().optional(),
+  createdAt: z.string().min(1),
+  completedAt: z.string().min(1).optional(),
+});
+export type RoutingRecord = z.infer<typeof RoutingRecordSchema>;

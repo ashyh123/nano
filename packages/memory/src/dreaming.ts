@@ -9,6 +9,7 @@ import {
   type L0Proposal,
   L0ProposalSchema,
   type L2RollingRecap,
+  type RoutingRecord,
   type TopicEntry,
 } from "@pa/protocol";
 import type Database from "better-sqlite3";
@@ -16,6 +17,7 @@ import { ZodError } from "zod";
 import type { L1RightBrain, NarrativeEntry, StateSlot } from "./l1-right-brain.js";
 import type { L2Compaction } from "./l2-compaction.js";
 import type { L3Ledger, L3Session } from "./l3-ledger.js";
+import { RoutingRecordStore } from "./routing-records.js";
 import {
   assertSafeDreamPatch,
   renderDreamedZoneB,
@@ -49,6 +51,7 @@ export interface DreamInputBundle {
   currentSlots: StateSlot[];
   currentTopics: TopicEntry[];
   latestRecap: L2RollingRecap | null;
+  routingRecords?: RoutingRecord[];
 }
 
 export type DreamPatchGenerator = (input: DreamInputBundle) => Promise<DreamPatch>;
@@ -161,12 +164,29 @@ function resolveLogicalRunDate(now: Date, triggerMode: DreamTriggerMode): string
 }
 
 export class DreamConsolidator {
+  private readonly routing: RoutingRecordStore;
+
   constructor(
     private readonly db: Database.Database,
     private readonly l1: L1RightBrain,
     private readonly l2: L2Compaction,
     _l3?: L3Ledger,
-  ) {}
+    routing?: RoutingRecordStore,
+  ) {
+    this.routing = routing ?? new RoutingRecordStore(db);
+  }
+
+  private getLastCompletedFinishedAt(): string | null {
+    const row = this.db
+      .prepare(
+        `SELECT finished_at FROM dream_runs
+         WHERE status = 'completed' AND finished_at IS NOT NULL
+         ORDER BY started_at DESC, rowid DESC
+         LIMIT 1`,
+      )
+      .get() as { finished_at: string } | undefined;
+    return row?.finished_at ?? null;
+  }
 
   private getMeta(key: string): string | null {
     const row = this.db.prepare("SELECT value FROM dream_meta WHERE key = ?").get(key) as
@@ -368,6 +388,10 @@ export class DreamConsolidator {
     const currentSlots = this.l1.slots.listSlots();
     const currentTopics = this.l1.topics.listAll(200);
     const latestRecap = this.l2.getLatestRecap();
+    const lastFinishedAt = this.getLastCompletedFinishedAt();
+    const routingRecords = lastFinishedAt
+      ? this.routing.listSince(lastFinishedAt, 50)
+      : this.routing.listRecent(50);
 
     let validatedPatch: DreamPatch;
     try {
@@ -378,6 +402,7 @@ export class DreamConsolidator {
         currentSlots,
         currentTopics,
         latestRecap,
+        routingRecords,
       });
       validatedPatch = DreamPatchSchema.parse(rawPatch);
       assertSafeDreamPatch(validatedPatch);

@@ -2,15 +2,208 @@ import { randomUUID } from "node:crypto";
 import {
   type MemoryProvenance,
   MemoryProvenanceSchema,
+  type MemoryWriteBudgetConfig,
+  MemoryWriteBudgetConfigSchema,
   type TopicEntry,
   TopicEntrySchema,
   type TopicStatus,
 } from "@pa/protocol";
 import type Database from "better-sqlite3";
 import { sanitizeFtsQuery } from "./db.js";
+import { containsForbiddenPromptMarker } from "./system-prompt-budget.js";
 
 const HALF_LIFE_DAYS = 10;
 const MS_PER_DAY = 86_400_000;
+
+export type MemoryWriteBoundCode =
+  | "SLOT_KEY_TOO_LARGE"
+  | "SLOT_VALUE_TOO_LARGE"
+  | "SLOT_COUNT_EXCEEDED"
+  | "SLOT_TOTAL_BYTES_EXCEEDED"
+  | "NARRATIVE_TOO_LARGE"
+  | "NARRATIVE_TOO_MANY_TAGS"
+  | "NARRATIVE_TAG_TOO_LARGE"
+  | "FORBIDDEN_PROMPT_MARKER"
+  | "WRITE_BUDGET_EXCEEDED";
+
+export class MemoryWriteBoundError extends Error {
+  readonly code: MemoryWriteBoundCode;
+  readonly bytes?: number;
+  readonly maxBytes?: number;
+
+  constructor(
+    code: MemoryWriteBoundCode,
+    message: string,
+    details?: { bytes?: number; maxBytes?: number },
+  ) {
+    super(message);
+    this.name = "MemoryWriteBoundError";
+    this.code = code;
+    this.bytes = details?.bytes;
+    this.maxBytes = details?.maxBytes;
+  }
+}
+
+export function resolveWriteBudgetConfig(
+  partial?: Partial<MemoryWriteBudgetConfig>,
+): MemoryWriteBudgetConfig {
+  return MemoryWriteBudgetConfigSchema.parse(partial ?? {});
+}
+
+export class WriteBudgetTracker {
+  readonly maxOnlineWritesPerTurn: number;
+  private used = 0;
+
+  constructor(maxOnlineWritesPerTurn: number = 6) {
+    if (!Number.isInteger(maxOnlineWritesPerTurn) || maxOnlineWritesPerTurn < 0) {
+      throw new RangeError("maxOnlineWritesPerTurn must be a non-negative integer");
+    }
+    this.maxOnlineWritesPerTurn = maxOnlineWritesPerTurn;
+  }
+
+  resetTurn(): void {
+    this.used = 0;
+  }
+
+  consume(n: number = 1): void {
+    if (!Number.isInteger(n) || n < 0) {
+      throw new RangeError("consume count must be a non-negative integer");
+    }
+    if (this.used + n > this.maxOnlineWritesPerTurn) {
+      throw new MemoryWriteBoundError(
+        "WRITE_BUDGET_EXCEEDED",
+        `Online memory write budget exceeded (${this.used + n}/${this.maxOnlineWritesPerTurn} writes this turn)`,
+        { bytes: this.used + n, maxBytes: this.maxOnlineWritesPerTurn },
+      );
+    }
+    this.used += n;
+  }
+
+  count(): number {
+    return this.used;
+  }
+
+  remaining(): number {
+    return Math.max(0, this.maxOnlineWritesPerTurn - this.used);
+  }
+}
+
+export interface SlotWriteCheckInput {
+  key: string;
+  value: string;
+  existingKeyBytes?: number;
+  existingValueBytes?: number;
+  currentSlotCount: number;
+  currentTotalBytes: number;
+}
+
+export class MemoryWriteGuard {
+  readonly config: MemoryWriteBudgetConfig;
+
+  constructor(config?: Partial<MemoryWriteBudgetConfig>) {
+    this.config = resolveWriteBudgetConfig(config);
+  }
+
+  assertSlotWrite(input: SlotWriteCheckInput): void {
+    const keyBytes = Buffer.byteLength(input.key, "utf8");
+    if (keyBytes > this.config.slotKeyMaxBytes) {
+      throw new MemoryWriteBoundError(
+        "SLOT_KEY_TOO_LARGE",
+        `Slot key exceeds ${this.config.slotKeyMaxBytes} UTF-8 bytes (got ${keyBytes})`,
+        { bytes: keyBytes, maxBytes: this.config.slotKeyMaxBytes },
+      );
+    }
+
+    const valueBytes = Buffer.byteLength(input.value, "utf8");
+    if (valueBytes > this.config.slotValueMaxBytes) {
+      throw new MemoryWriteBoundError(
+        "SLOT_VALUE_TOO_LARGE",
+        `Slot "${input.key}" value exceeds ${this.config.slotValueMaxBytes} UTF-8 bytes (got ${valueBytes})`,
+        { bytes: valueBytes, maxBytes: this.config.slotValueMaxBytes },
+      );
+    }
+
+    if (containsForbiddenPromptMarker(input.key)) {
+      throw new MemoryWriteBoundError(
+        "FORBIDDEN_PROMPT_MARKER",
+        `Forbidden prompt marker detected in slot key "${input.key}"`,
+      );
+    }
+
+    if (containsForbiddenPromptMarker(input.value)) {
+      throw new MemoryWriteBoundError(
+        "FORBIDDEN_PROMPT_MARKER",
+        `Forbidden prompt marker detected in slot "${input.key}" value`,
+      );
+    }
+
+    const hasExisting =
+      input.existingKeyBytes !== undefined && input.existingValueBytes !== undefined;
+    if (!hasExisting && input.currentSlotCount + 1 > this.config.maxSlots) {
+      throw new MemoryWriteBoundError(
+        "SLOT_COUNT_EXCEEDED",
+        `State slots cap reached (${this.config.maxSlots} max slots)`,
+        { bytes: input.currentSlotCount + 1, maxBytes: this.config.maxSlots },
+      );
+    }
+
+    const replacedBytes =
+      input.existingKeyBytes !== undefined && input.existingValueBytes !== undefined
+        ? input.existingKeyBytes + input.existingValueBytes
+        : 0;
+    const projectedTotalBytes = input.currentTotalBytes - replacedBytes + keyBytes + valueBytes;
+    if (projectedTotalBytes > this.config.maxTotalSlotsBytes) {
+      throw new MemoryWriteBoundError(
+        "SLOT_TOTAL_BYTES_EXCEEDED",
+        `Total state slots size exceeds ${this.config.maxTotalSlotsBytes} UTF-8 bytes (projected ${projectedTotalBytes})`,
+        { bytes: projectedTotalBytes, maxBytes: this.config.maxTotalSlotsBytes },
+      );
+    }
+  }
+
+  assertNarrativeWrite(content: string, tags: readonly string[]): void {
+    const contentBytes = Buffer.byteLength(content, "utf8");
+    if (contentBytes > this.config.narrativeMaxBytes) {
+      throw new MemoryWriteBoundError(
+        "NARRATIVE_TOO_LARGE",
+        `Narrative content exceeds ${this.config.narrativeMaxBytes} UTF-8 bytes (got ${contentBytes})`,
+        { bytes: contentBytes, maxBytes: this.config.narrativeMaxBytes },
+      );
+    }
+
+    if (containsForbiddenPromptMarker(content)) {
+      throw new MemoryWriteBoundError(
+        "FORBIDDEN_PROMPT_MARKER",
+        "Forbidden prompt marker detected in narrative content",
+      );
+    }
+
+    if (tags.length > this.config.maxNarrativeTags) {
+      throw new MemoryWriteBoundError(
+        "NARRATIVE_TOO_MANY_TAGS",
+        `Narrative tag count exceeds ${this.config.maxNarrativeTags} (got ${tags.length})`,
+        { bytes: tags.length, maxBytes: this.config.maxNarrativeTags },
+      );
+    }
+
+    for (const tag of tags) {
+      const tagBytes = Buffer.byteLength(tag, "utf8");
+      if (tagBytes > this.config.narrativeTagMaxBytes) {
+        throw new MemoryWriteBoundError(
+          "NARRATIVE_TAG_TOO_LARGE",
+          `Narrative tag exceeds ${this.config.narrativeTagMaxBytes} UTF-8 bytes (got ${tagBytes})`,
+          { bytes: tagBytes, maxBytes: this.config.narrativeTagMaxBytes },
+        );
+      }
+      if (containsForbiddenPromptMarker(tag)) {
+        throw new MemoryWriteBoundError(
+          "FORBIDDEN_PROMPT_MARKER",
+          "Forbidden prompt marker detected in narrative tag",
+        );
+      }
+    }
+  }
+}
 
 export interface StateSlot {
   key: string;
@@ -43,7 +236,14 @@ function escapeLikePrefix(prefix: string): string {
 }
 
 export class StateSlots {
-  constructor(private readonly db: Database.Database) {}
+  readonly guard: MemoryWriteGuard;
+
+  constructor(
+    private readonly db: Database.Database,
+    writeBudget?: Partial<MemoryWriteBudgetConfig>,
+  ) {
+    this.guard = new MemoryWriteGuard(writeBudget);
+  }
 
   getSlot(key: string): StateSlot | null {
     const row = this.db
@@ -54,19 +254,46 @@ export class StateSlots {
 
   setSlot(key: string, value: string, source?: string): StateSlot {
     const updatedAt = new Date().toISOString();
-    const row = this.db
-      .prepare(
-        `INSERT INTO l1_state_slots (key, value, source, updated_at, version)
-         VALUES (?, ?, ?, ?, 1)
-         ON CONFLICT(key) DO UPDATE SET
-           value = excluded.value,
-           source = excluded.source,
-           updated_at = excluded.updated_at,
-           version = l1_state_slots.version + 1
-         RETURNING key, value, source, updated_at, version`,
-      )
-      .get(key, value, source ?? null, updatedAt) as StateSlotRow;
-    return mapSlotRow(row);
+    const run = this.db.transaction(() => {
+      const existingRow = this.db
+        .prepare("SELECT key, value, source, updated_at, version FROM l1_state_slots WHERE key = ?")
+        .get(key) as StateSlotRow | undefined;
+
+      const allSizeRows = this.db.prepare("SELECT key, value FROM l1_state_slots").all() as Array<{
+        key: string;
+        value: string;
+      }>;
+
+      let currentTotalBytes = 0;
+      for (const r of allSizeRows) {
+        currentTotalBytes += Buffer.byteLength(r.key, "utf8") + Buffer.byteLength(r.value, "utf8");
+      }
+
+      this.guard.assertSlotWrite({
+        key,
+        value,
+        existingKeyBytes: existingRow ? Buffer.byteLength(existingRow.key, "utf8") : undefined,
+        existingValueBytes: existingRow ? Buffer.byteLength(existingRow.value, "utf8") : undefined,
+        currentSlotCount: allSizeRows.length,
+        currentTotalBytes,
+      });
+
+      const row = this.db
+        .prepare(
+          `INSERT INTO l1_state_slots (key, value, source, updated_at, version)
+           VALUES (?, ?, ?, ?, 1)
+           ON CONFLICT(key) DO UPDATE SET
+             value = excluded.value,
+             source = excluded.source,
+             updated_at = excluded.updated_at,
+             version = l1_state_slots.version + 1
+           RETURNING key, value, source, updated_at, version`,
+        )
+        .get(key, value, source ?? null, updatedAt) as StateSlotRow;
+      return mapSlotRow(row);
+    });
+
+    return run();
   }
 
   listSlots(prefix?: string): StateSlot[] {
@@ -150,7 +377,14 @@ export function computeHalfLifeDecay(createdAtIso: string, now: Date = new Date(
 }
 
 export class NarrativeStream {
-  constructor(private readonly db: Database.Database) {}
+  readonly guard: MemoryWriteGuard;
+
+  constructor(
+    private readonly db: Database.Database,
+    writeBudget?: Partial<MemoryWriteBudgetConfig>,
+  ) {
+    this.guard = new MemoryWriteGuard(writeBudget);
+  }
 
   append(
     content: string,
@@ -158,14 +392,41 @@ export class NarrativeStream {
     importance: number = 1.0,
     createdAt: string = new Date().toISOString(),
   ): NarrativeEntry {
+    this.guard.assertNarrativeWrite(content, tags);
+
     const id = randomUUID();
     const tagsJson = JSON.stringify(tags);
-    this.db
-      .prepare(
-        `INSERT INTO l1_narrative_stream (id, content, tags, importance, created_at)
-         VALUES (?, ?, ?, ?, ?)`,
-      )
-      .run(id, content, tagsJson, importance, createdAt);
+    const maxNarratives = this.guard.config.maxNarratives;
+
+    const run = this.db.transaction(() => {
+      this.db
+        .prepare(
+          `INSERT INTO l1_narrative_stream (id, content, tags, importance, created_at)
+           VALUES (?, ?, ?, ?, ?)`,
+        )
+        .run(id, content, tagsJson, importance, createdAt);
+
+      const countRow = this.db.prepare("SELECT COUNT(*) AS cnt FROM l1_narrative_stream").get() as {
+        cnt: number;
+      };
+
+      const excess = countRow.cnt - maxNarratives;
+      if (excess > 0) {
+        this.db
+          .prepare(
+            `DELETE FROM l1_narrative_stream
+             WHERE id IN (
+               SELECT id FROM l1_narrative_stream
+               WHERE id != ?
+               ORDER BY importance ASC, created_at ASC, rowid ASC
+               LIMIT ?
+             )`,
+          )
+          .run(id, excess);
+      }
+    });
+
+    run();
 
     return {
       id,
@@ -543,13 +804,16 @@ export class L1RightBrain {
   readonly narratives: NarrativeStream;
   readonly topics: TopicIndex;
   readonly vectorAdapter: SemanticVectorAdapter;
+  readonly writeBudget: MemoryWriteBudgetConfig;
 
   constructor(
     db: Database.Database,
     vectorAdapter: SemanticVectorAdapter = new NoopSemanticVectorAdapter(),
+    writeBudget?: Partial<MemoryWriteBudgetConfig>,
   ) {
-    this.slots = new StateSlots(db);
-    this.narratives = new NarrativeStream(db);
+    this.writeBudget = resolveWriteBudgetConfig(writeBudget);
+    this.slots = new StateSlots(db, this.writeBudget);
+    this.narratives = new NarrativeStream(db, this.writeBudget);
     this.topics = new TopicIndex(db);
     this.vectorAdapter = vectorAdapter;
   }

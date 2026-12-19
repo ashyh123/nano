@@ -3,10 +3,18 @@ import os from "node:os";
 import path from "node:path";
 import { AuthStorage, ModelRegistry } from "@mariozechner/pi-coding-agent";
 import { MemoryStore, SYSTEM_PROMPT_TOTAL_MAX_BYTES, ZONE_C_RUNTIME_MAX_BYTES } from "@pa/memory";
-import type { BlockEvent, LayeredCard, SocketEvent, WorkerDoneReceipt } from "@pa/protocol";
+import type {
+  BlockEvent,
+  DreamRunRecord,
+  LayeredCard,
+  RoutingRecord,
+  SocketEvent,
+  WorkerDoneReceipt,
+} from "@pa/protocol";
 import { SocketBusClient, TaskSupervisor } from "@pa/supervisor";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { extractJsonFromLlmOutput } from "./dream-llm.js";
+import { CalmGuard, DEFAULT_CALM_POLICY } from "./calm-guard.js";
+import { buildDreamConsolidationPrompt, extractJsonFromLlmOutput } from "./dream-llm.js";
 import {
   buildAutoCompactionRecap,
   DEFAULT_ROUTER_RUNTIME_SKELETON,
@@ -331,6 +339,12 @@ describe("ThinRouter", () => {
       "message_worker",
       "inspect_worker",
       "resume_blocked_task",
+      "dreaming",
+      "dream_status",
+      "write-bound",
+      "Routing records",
+      "circuit breaker",
+      "coalesce",
     ]) {
       expect(prompt).toContain(token);
     }
@@ -816,5 +830,468 @@ describe("ThinRouter", () => {
 
     releaseTask();
     await supervisor.waitForTask("task-rework-1");
+  });
+
+  it("enforces CalmGuard state debounce, background quiet policy, and failure circuit breaker", () => {
+    expect(DEFAULT_CALM_POLICY.stateDebounceMs).toBe(3000);
+    expect(DEFAULT_CALM_POLICY.failureThreshold).toBe(3);
+    expect(DEFAULT_CALM_POLICY.failureWindowMs).toBe(300_000);
+    expect(DEFAULT_CALM_POLICY.cooldownMs).toBe(60_000);
+
+    const guard = new CalmGuard();
+
+    // State debounce suppresses rapid intermediate states for same taskId
+    expect(guard.shouldNotifyState("t1", "running", 1_000)).toBe(true);
+    expect(guard.shouldNotifyState("t1", "running", 2_500)).toBe(false);
+    expect(guard.shouldNotifyState("t1", "starting", 3_999)).toBe(false);
+    expect(guard.shouldNotifyState("t1", "running", 4_000)).toBe(true);
+
+    // Other taskId is independent
+    expect(guard.shouldNotifyState("t2", "running", 4_100)).toBe(true);
+
+    // Terminal / actionable states ALWAYS pass through
+    for (const terminal of ["blocked", "failed", "completed", "cancelled", "interrupted"]) {
+      expect(guard.shouldNotifyState("t1", terminal, 4_050)).toBe(true);
+    }
+
+    // Background quiet policy
+    expect(
+      guard.shouldSurfaceBackgroundEvent({
+        kind: "dreaming",
+        status: "completed",
+        pendingL0Proposals: 0,
+      }).surface,
+    ).toBe(false);
+    expect(
+      guard.shouldSurfaceBackgroundEvent({
+        kind: "dreaming",
+        status: "completed",
+        pendingL0Proposals: 2,
+      }).surface,
+    ).toBe(true);
+    expect(
+      guard.shouldSurfaceBackgroundEvent({
+        kind: "dreaming",
+        status: "failed",
+        error: "timeout",
+      }).surface,
+    ).toBe(true);
+    expect(guard.shouldSurfaceBackgroundEvent({ kind: "need_input_auto" }).surface).toBe(false);
+    expect(guard.shouldSurfaceBackgroundEvent({ kind: "heartbeat", status: "ok" }).surface).toBe(
+      false,
+    );
+    expect(
+      guard.shouldSurfaceBackgroundEvent({ kind: "heartbeat", status: "degraded" }).surface,
+    ).toBe(true);
+    expect(
+      guard.shouldSurfaceBackgroundEvent({ kind: "cron", status: "failed", error: "boom" }).surface,
+    ).toBe(true);
+
+    // Circuit breaker opens after 3 failures within window
+    const t0 = 10_000;
+    guard.recordWorkerOutcome("sedna", "failed", t0);
+    guard.recordWorkerOutcome("sedna", "failed", t0 + 1_000);
+    expect(guard.checkCircuit("sedna", t0 + 1_500).open).toBe(false);
+
+    guard.recordWorkerOutcome("sedna", "failed", t0 + 2_000);
+    const openState = guard.checkCircuit("sedna", t0 + 3_000);
+    expect(openState.open).toBe(true);
+    expect(openState.failures).toBe(3);
+    expect(openState.retryAfterMs).toBe(59_000);
+    expect(openState.message).toContain("sedna");
+
+    // Half-open after cooldown expires
+    expect(guard.checkCircuit("sedna", t0 + 62_000).open).toBe(false);
+
+    // Completed resets failure count
+    guard.recordWorkerOutcome("sedna", "completed", t0 + 63_000);
+    expect(guard.checkCircuit("sedna", t0 + 63_500)).toEqual({
+      open: false,
+      failures: 0,
+      retryAfterMs: 0,
+    });
+
+    // Failures outside window expire
+    guard.recordWorkerOutcome("headless", "failed", 0);
+    guard.recordWorkerOutcome("headless", "failed", 10_000);
+    guard.recordWorkerOutcome("headless", "failed", 320_000);
+    expect(guard.checkCircuit("headless", 320_500).open).toBe(false);
+    expect(guard.checkCircuit("headless", 320_500).failures).toBe(1);
+
+    guard.resetTask("t2");
+    guard.resetAll();
+  });
+
+  it("enforces per-turn WriteBudgetTracker without throwing on memory_set_slot and memory_log_narrative", async () => {
+    const toolOutputs: string[] = [];
+    const backend: RouterModelBackend = {
+      async runTurn(ctx) {
+        const setSlot = ctx.tools.find((t) => t.name === "memory_set_slot");
+        const logNarrative = ctx.tools.find((t) => t.name === "memory_log_narrative");
+        if (!setSlot || !logNarrative) {
+          throw new Error("Expected memory write tools to be registered");
+        }
+
+        const r1 = await setSlot.execute(
+          "s1",
+          { key: "k1", value: "v1" },
+          undefined,
+          undefined,
+          {} as never,
+        );
+        const r2 = await logNarrative.execute(
+          "n1",
+          { content: "note 1" },
+          undefined,
+          undefined,
+          {} as never,
+        );
+        const r3 = await setSlot.execute(
+          "s2",
+          { key: "k2", value: "v2" },
+          undefined,
+          undefined,
+          {} as never,
+        );
+        const r4 = await logNarrative.execute(
+          "n2",
+          { content: "note 2" },
+          undefined,
+          undefined,
+          {} as never,
+        );
+        toolOutputs.push(
+          r1.content[0]?.type === "text" ? r1.content[0].text : "",
+          r2.content[0]?.type === "text" ? r2.content[0].text : "",
+          r3.content[0]?.type === "text" ? r3.content[0].text : "",
+          r4.content[0]?.type === "text" ? r4.content[0].text : "",
+        );
+        return { text: "Done with bounded writes." };
+      },
+    };
+
+    const router = new ThinRouter({
+      memory,
+      supervisor,
+      backend,
+      maxOnlineWritesPerTurn: 2,
+    });
+
+    const turn1 = await router.handleMessage("Write too many notes");
+    expect(turn1.reply).toBe("Done with bounded writes.");
+    expect(toolOutputs[0]).toContain('"key": "k1"');
+    expect(toolOutputs[1]).toContain('"content": "note 1"');
+    expect(toolOutputs[2]).toContain("MEMORY_WRITE_BOUND");
+    expect(toolOutputs[2]).toContain("WRITE_BUDGET_EXCEEDED");
+    expect(toolOutputs[3]).toContain("MEMORY_WRITE_BOUND");
+    expect(memory.l1.slots.getSlot("k2")).toBeNull();
+
+    // Next turn resets the budget
+    toolOutputs.length = 0;
+    await router.handleMessage("Second turn");
+    expect(toolOutputs[0]).toContain('"key": "k1"');
+    expect(toolOutputs[1]).toContain('"content": "note 1"');
+  });
+
+  it("auto-instruments routing records and enforces circuit breaker on dispatch", async () => {
+    supervisor.registerRunner("pi", {
+      async execute(spec) {
+        return {
+          taskId: spec.taskId,
+          workerKind: "pi",
+          status: "completed",
+          summary: "ok",
+          artifacts: [],
+          verification: { passed: true, evidence: "green" },
+          fileTrails: [],
+          nextActions: [],
+        };
+      },
+    });
+    supervisor.registerRunner("headless", {
+      async execute(spec) {
+        return {
+          taskId: spec.taskId,
+          workerKind: "headless",
+          status: "completed",
+          summary: "ok",
+          artifacts: [],
+          verification: { passed: true, evidence: "green" },
+          fileTrails: [],
+          nextActions: [],
+        };
+      },
+    });
+
+    const calmGuard = new CalmGuard({ failureThreshold: 2, cooldownMs: 60_000 });
+    let dispatchResultText = "";
+    const backend: RouterModelBackend = {
+      async runTurn(ctx) {
+        if (ctx.userMessage.startsWith("Dispatch:")) {
+          const dispatchTool = ctx.tools.find((t) => t.name === "dispatch_worker");
+          if (!dispatchTool) {
+            throw new Error("Expected dispatch_worker tool to be registered");
+          }
+          const res = await dispatchTool.execute(
+            "d1",
+            {
+              taskId: "task-route-1",
+              workerKind: "pi",
+              goal: "Build module",
+              instructions: "Implement module",
+            },
+            undefined,
+            undefined,
+            {} as never,
+          );
+          dispatchResultText = res.content[0]?.type === "text" ? res.content[0].text : "";
+          return { text: "Dispatched" };
+        }
+        return { text: "Quick reply" };
+      },
+    };
+
+    const router = new ThinRouter({
+      memory,
+      supervisor,
+      backend,
+      calmGuard,
+      sessionId: "sess-r-1",
+      channel: "cli",
+    });
+
+    // Fast triage turn
+    await router.handleMessage("What time is it?");
+    // Worker dispatch turn
+    await router.handleMessage("Dispatch: build module");
+    await supervisor.waitForTask("task-route-1");
+
+    // Direct dispatchTask
+    await router.dispatchTask({
+      taskId: "task-direct-1",
+      workerKind: "headless",
+      goal: "Run audit",
+      instructions: "Run pnpm lint",
+    });
+    await supervisor.waitForTask("task-direct-1");
+
+    const records = memory.routing.listRecent(10);
+    expect(records.some((r) => r.routeType === "fast_triage" && r.outcome === "completed")).toBe(
+      true,
+    );
+    const piRec = records.find((r) => r.taskId === "task-route-1");
+    expect(piRec?.routeType).toBe("worker_dispatch");
+    expect(piRec?.workerKind).toBe("pi");
+    expect(piRec?.sessionId).toBe("sess-r-1");
+    expect(piRec?.channel).toBe("cli");
+
+    const directRec = records.find((r) => r.taskId === "task-direct-1");
+    expect(directRec?.routeType).toBe("worker_dispatch");
+    expect(directRec?.workerKind).toBe("headless");
+
+    // verifyReceiptWithRework updates outcome -> reworked -> failed (and trips circuit after 2 failures)
+    const failingReceipt: WorkerDoneReceipt = {
+      taskId: "task-route-1",
+      workerKind: "pi",
+      status: "completed",
+      summary: "broken",
+      artifacts: [],
+      verification: { passed: false, evidence: "tests failed" },
+      fileTrails: [],
+      nextActions: [],
+    };
+    await router.verifyReceiptWithRework(failingReceipt, { maxAutoReworks: 1 });
+    expect(piRec).toBeDefined();
+    expect(memory.routing.getById(piRec?.id ?? "")?.reworkCount).toBe(1);
+
+    await router.verifyReceiptWithRework(failingReceipt, { maxAutoReworks: 1 });
+    expect(memory.routing.getById(piRec?.id ?? "")?.outcome).toBe("failed");
+
+    // recordSupervisorExit marks another failure and trips circuit breaker (threshold=2)
+    router.recordSupervisorExit("task-direct-1", "completed", { workerKind: "headless" });
+    expect(directRec).toBeDefined();
+    expect(memory.routing.getById(directRec?.id ?? "")?.outcome).toBe("completed");
+    calmGuard.recordWorkerOutcome("pi", "failed");
+
+    // Circuit open: dispatch_worker returns calm CIRCUIT_OPEN notice without throwing
+    await router.handleMessage("Dispatch: build module again");
+    expect(dispatchResultText).toContain("CIRCUIT_OPEN");
+
+    // Circuit open: dispatchTask throws calm diagnostic
+    await expect(
+      router.dispatchTask({
+        taskId: "task-blocked-1",
+        workerKind: "pi",
+        goal: "Should fail fast",
+        instructions: "Blocked by circuit",
+      }),
+    ).rejects.toThrow(/paused/i);
+  });
+
+  it("wires dream_status tool, notifyDreamCompleted quiet/surfaced cards, and deferred Zone B refresh", async () => {
+    memory.l1.slots.setSlot("city", "Beijing", "test");
+
+    const emittedCards: LayeredCard[] = [];
+    const router = new ThinRouter({
+      memory,
+      supervisor,
+      onCard: (card) => emittedCards.push(card),
+    });
+
+    // Active prompt is pinned to Beijing
+    expect(router.buildSystemPrompt()).toContain("city: Beijing");
+
+    // 1. Clean Dreaming run (no pending L0 proposals)
+    const cleanRun = await memory.dream.run({
+      triggerMode: "manual",
+      force: true,
+      generator: async () => ({
+        upsertSlots: [{ key: "city", value: "Tokyo", reason: "moved" }],
+        deleteSlots: [],
+        upsertTopics: [],
+        archiveTopics: [],
+        pruneNarrativeIds: [],
+        l0Proposals: [],
+      }),
+    });
+
+    const cleanNotify = router.notifyDreamCompleted(cleanRun);
+    expect(cleanNotify.pendingMemoryRefresh).toBe(true);
+    expect(cleanNotify.shouldSurface).toBe(false);
+    expect(cleanNotify.pendingL0ProposalCount).toBe(0);
+    expect(cleanNotify.card).toBeUndefined();
+    expect(emittedCards).toHaveLength(0);
+    expect(router.hasPendingMemoryRefresh()).toBe(true);
+
+    // Pinned Zone B MUST still be Beijing until idle refresh or /new
+    expect(router.buildSystemPrompt()).toContain("city: Beijing");
+    expect(router.buildSystemPrompt()).not.toContain("city: Tokyo");
+
+    // dream_status tool returns status, latestDiff, pendingL0Proposals, pendingMemoryRefresh
+    const dreamTool = router.createRouterTools().find((t) => t.name === "dream_status");
+    if (!dreamTool) {
+      throw new Error("Expected dream_status tool to be registered");
+    }
+    const dreamRes = await dreamTool.execute("ds-1", {}, undefined, undefined, {} as never);
+    const dreamDetails = dreamRes.details as {
+      status: { latestRun: { id: string } };
+      latestDiff: { diffSummary: string } | null;
+      pendingL0Proposals: unknown[];
+      pendingMemoryRefresh: boolean;
+    };
+    expect(dreamDetails.status.latestRun.id).toBe(cleanRun.id);
+    expect(dreamDetails.latestDiff).not.toBeNull();
+    expect(dreamDetails.pendingL0Proposals).toHaveLength(0);
+    expect(dreamDetails.pendingMemoryRefresh).toBe(true);
+
+    // refreshMemorySnapshotIfIdle() applies Tokyo and clears pendingMemoryRefresh
+    expect(router.refreshMemorySnapshotIfIdle()).toBe(true);
+    expect(router.hasPendingMemoryRefresh()).toBe(false);
+    expect(router.refreshMemorySnapshotIfIdle()).toBe(false);
+    expect(router.buildSystemPrompt()).toContain("city: Tokyo");
+
+    // 2. Dreaming run with pending L0 proposal surfaces a [Memory] card
+    const proposalRun = await memory.dream.run({
+      triggerMode: "manual",
+      force: true,
+      generator: async () => ({
+        upsertSlots: [{ key: "city", value: "Osaka", reason: "trip" }],
+        deleteSlots: [],
+        upsertTopics: [],
+        archiveTopics: [],
+        pruneNarrativeIds: [],
+        l0Proposals: [
+          {
+            targetFile: "profile.md",
+            rationale: "User relocated",
+            proposedAddition: "Base city: Japan",
+          },
+        ],
+      }),
+    });
+
+    const proposalNotify = router.notifyDreamCompleted(proposalRun);
+    expect(proposalNotify.shouldSurface).toBe(true);
+    expect(proposalNotify.pendingL0ProposalCount).toBe(1);
+    expect(proposalNotify.card?.kind).toBe("memory");
+    expect(proposalNotify.card?.body).toContain("Base city: Japan");
+    expect(router.buildSystemPrompt()).toContain("city: Tokyo");
+
+    // resetSession() refreshes Zone B and clears pendingMemoryRefresh
+    await router.resetSession();
+    expect(router.hasPendingMemoryRefresh()).toBe(false);
+    expect(router.buildSystemPrompt()).toContain("city: Osaka");
+
+    // 3. Failed Dreaming run surfaces a [Memory] card without flipping pendingMemoryRefresh
+    const failedRun: DreamRunRecord = {
+      id: "dream-fail-1",
+      runDate: "2026-12-19",
+      triggerMode: "scheduled",
+      status: "failed",
+      error: "LLM rate limit",
+      startedAt: new Date().toISOString(),
+    };
+    const failNotify = router.notifyDreamCompleted(failedRun);
+    expect(failNotify.shouldSurface).toBe(true);
+    expect(failNotify.pendingMemoryRefresh).toBe(false);
+    expect(failNotify.card?.title).toContain("failed");
+    expect(failNotify.card?.body).toContain("LLM rate limit");
+  });
+
+  it("includes Recent Routing Records section in Dreaming LLM prompt when present", () => {
+    const emptyPrompt = buildDreamConsolidationPrompt({
+      runDate: "2026-12-19",
+      sessions: [],
+      narratives: [],
+      currentSlots: [],
+      currentTopics: [],
+      latestRecap: null,
+    });
+    expect(emptyPrompt).not.toContain("## Recent Routing Records");
+
+    const routingRecords: RoutingRecord[] = [
+      {
+        id: "r1",
+        sessionId: "s1",
+        channel: "cli",
+        promptSummary: "Refactor auth middleware",
+        routeType: "worker_dispatch",
+        workerKind: "pi",
+        taskId: "t1",
+        reason: "code edit",
+        outcome: "reworked",
+        reworkCount: 2,
+        latencyMs: 1200,
+        createdAt: "2026-12-19T10:00:00.000Z",
+      },
+      {
+        id: "r2",
+        sessionId: "s1",
+        channel: "cli",
+        promptSummary: "Check timezone",
+        routeType: "fast_triage",
+        reason: "direct lookup",
+        outcome: "completed",
+        reworkCount: 0,
+        latencyMs: 150,
+        createdAt: "2026-12-19T11:00:00.000Z",
+      },
+    ];
+
+    const prompt = buildDreamConsolidationPrompt({
+      runDate: "2026-12-19",
+      sessions: [],
+      narratives: [],
+      currentSlots: [],
+      currentTopics: [],
+      latestRecap: null,
+      routingRecords,
+    });
+    expect(prompt).toContain("## Recent Routing Records");
+    expect(prompt).toContain("Total: 2");
+    expect(prompt).toContain("totalReworks=2");
+    expect(prompt).toContain("worker_dispatch/pi");
+    expect(prompt).toContain("Refactor auth middleware");
+    expect(prompt).toContain("fast_triage");
   });
 });

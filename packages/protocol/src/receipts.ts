@@ -1,6 +1,6 @@
 import { z } from "zod";
 
-export const WorkerKindSchema = z.enum(["pi", "sedna", "headless", "herdr"]);
+export const WorkerKindSchema = z.enum(["pi", "sedna", "headless", "herdr", "dreaming"]);
 export type WorkerKind = z.infer<typeof WorkerKindSchema>;
 
 export const HerdrAgentKindSchema = z.enum(["gemini", "codex", "devin", "pi", "agy"]);

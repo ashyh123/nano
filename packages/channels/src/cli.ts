@@ -14,18 +14,32 @@ import {
 import {
   type CronJob,
   type DreamRunRecord,
+  type ExitEvent,
   type HerdrAgentKind,
   type LayeredCard,
   LayeredCardSchema,
   type MemoryProvenance,
   MemoryProvenanceSchema,
+  type RouteOutcome,
   type WorkerInspectResult,
   type WorkerKind,
   WorkerTaskSpecSchema,
 } from "@pa/protocol";
-import { createDeepSeekDreamPatchGenerator, hasConfiguredLlmKey, ThinRouter } from "@pa/router";
+import {
+  CalmGuard,
+  createDeepSeekDreamPatchGenerator,
+  hasConfiguredLlmKey,
+  ThinRouter,
+} from "@pa/router";
 import { defaultSocketPath, HerdrAdapter, SocketBusClient, TaskSupervisor } from "@pa/supervisor";
-import { HeadlessWorker, HerdrAgentWorker, PiWorker, SednaRunner, SednaWorker } from "@pa/workers";
+import {
+  DreamingWorker,
+  HeadlessWorker,
+  HerdrAgentWorker,
+  PiWorker,
+  SednaRunner,
+  SednaWorker,
+} from "@pa/workers";
 import { z } from "zod";
 import type { ChannelAdapter, ChannelInboundMessage, ChannelMessageHandler } from "./adapter.js";
 import { CronScheduler, computeNextRunAt } from "./cron-scheduler.js";
@@ -108,6 +122,7 @@ export interface CliChannelOptions {
   enableDreamScheduler?: boolean;
   enableCronScheduler?: boolean;
   dreamGenerator?: DreamPatchGenerator;
+  calmGuard?: CalmGuard;
 }
 
 export class CliChannel implements ChannelAdapter {
@@ -160,6 +175,88 @@ function makeSystemCard(title: string, body: string): LayeredCard {
     provenance: [],
     createdAt: new Date().toISOString(),
   });
+}
+
+export function mapExitEventToRouteOutcome(event: ExitEvent): RouteOutcome {
+  if (event.receipt) {
+    if (event.receipt.status === "blocked") {
+      return "blocked";
+    }
+    if (event.receipt.status === "failed" || !event.receipt.verification.passed) {
+      return "failed";
+    }
+    return "completed";
+  }
+  return event.exitCode === 0 ? "completed" : "failed";
+}
+
+export function findDreamRunFromExit(memory: MemoryStore, event: ExitEvent): DreamRunRecord | null {
+  const artifactLoc = event.receipt?.artifacts.find((a) =>
+    a.location.startsWith("dream_run:"),
+  )?.location;
+  const runId = artifactLoc?.slice("dream_run:".length);
+  if (runId) {
+    const matched = memory.dream.listRuns(10).find((r) => r.id === runId);
+    if (matched) {
+      return matched;
+    }
+  }
+  if (event.exitCode === 0 && event.receipt?.status === "completed") {
+    return memory.dream.getStatus().latestRun ?? null;
+  }
+  return null;
+}
+
+export function parseRoutesLimit(rawArg: string, defaultLimit: number = 10): number | null {
+  const trimmed = rawArg.trim();
+  if (!trimmed) {
+    return defaultLimit;
+  }
+  if (!/^\d+$/.test(trimmed)) {
+    return null;
+  }
+  const parsed = Number.parseInt(trimmed, 10);
+  if (parsed < 1 || parsed > 100) {
+    return null;
+  }
+  return parsed;
+}
+
+export function formatRoutesBody(memory: MemoryStore, limit: number): string {
+  const stats = memory.routing.getStats();
+  const records = memory.routing.listRecent(limit);
+  const routeTypes = Object.entries(stats.byRouteType)
+    .map(([k, v]) => `${k}=${v}`)
+    .join(", ");
+  const outcomes = Object.entries(stats.byOutcome)
+    .map(([k, v]) => `${k}=${v}`)
+    .join(", ");
+  const workers = Object.entries(stats.byWorkerKind)
+    .map(([k, v]) => `${k}=${v}`)
+    .join(", ");
+
+  const lines: string[] = [
+    `Total: ${stats.total} | Reworks: ${stats.totalReworks} | AvgLatencyMs: ${stats.avgLatencyMs !== null ? Math.round(stats.avgLatencyMs) : "n/a"}`,
+    `ByRouteType: ${routeTypes}`,
+    `ByOutcome: ${outcomes}`,
+  ];
+  if (workers) {
+    lines.push(`ByWorkerKind: ${workers}`);
+  }
+  if (records.length === 0) {
+    lines.push("No routing records yet.");
+    return lines.join("\n");
+  }
+  lines.push(`Recent (${records.length}):`);
+  for (const rec of records) {
+    const workerTag = rec.workerKind ? `[${rec.workerKind}] ` : "";
+    const taskTag = rec.taskId ? `task=${rec.taskId} ` : "";
+    const latency = rec.latencyMs !== undefined ? `${rec.latencyMs}ms` : "n/a";
+    lines.push(
+      `- [${rec.routeType}/${rec.outcome}] ${workerTag}${taskTag}reworks=${rec.reworkCount} latency=${latency} — ${rec.promptSummary} (${rec.reason})`,
+    );
+  }
+  return lines.join("\n");
 }
 
 export function formatInspectBody(snapshot: WorkerInspectResult): string {
@@ -245,6 +342,7 @@ export async function createCliRuntime(options: CliChannelOptions = {}): Promise
   const socketPath = options.socketPath ?? defaultSocketPath("pa-cli");
 
   const memory = new MemoryStore({ dbPath, l0Dir });
+  const dreamGenerator = options.dreamGenerator ?? createDeepSeekDreamPatchGenerator();
   const herdr = new HerdrAdapter();
   const supervisor = new TaskSupervisor({
     socketPath,
@@ -256,6 +354,7 @@ export async function createCliRuntime(options: CliChannelOptions = {}): Promise
   supervisor.registerRunner("headless", new HeadlessWorker());
   supervisor.registerRunner("sedna", new SednaWorker());
   supervisor.registerRunner("herdr", new HerdrAgentWorker({ herdr }));
+  supervisor.registerRunner("dreaming", new DreamingWorker({ memory, generator: dreamGenerator }));
   const recovery = supervisor.recover();
   await supervisor.start();
 
@@ -277,7 +376,7 @@ export async function createCliRuntime(options: CliChannelOptions = {}): Promise
     );
   }
 
-  const dreamGenerator = options.dreamGenerator ?? createDeepSeekDreamPatchGenerator();
+  const calmGuard = options.calmGuard ?? new CalmGuard();
   let dreamScheduler!: DreamScheduler;
 
   const sessionDir = path.join(dataDir, "sessions");
@@ -286,6 +385,8 @@ export async function createCliRuntime(options: CliChannelOptions = {}): Promise
     supervisor,
     sessionDir,
     persistSession: true,
+    calmGuard,
+    channel: "cli",
     onActivity: () => {
       dreamScheduler?.recordUserActivity();
     },
@@ -307,10 +408,12 @@ export async function createCliRuntime(options: CliChannelOptions = {}): Promise
       idleMinutes: DEFAULT_DREAM_IDLE_MINUTES,
     },
     onRunComplete: (record, ctx) => {
-      if (record.status === "completed") {
+      const res = router.notifyDreamCompleted(record);
+      if (ctx.isCatchUp && record.status === "completed" && !res.shouldSurface) {
+        // Keep local interactive CLI notice for startup catch-up when clean.
         void channel.sendCard(
           makeSystemCard(
-            ctx.isCatchUp ? "Dream Catch-Up Completed" : "Scheduled Dream Completed",
+            "Dream Catch-Up Completed",
             [
               `RunDate: ${record.runDate}`,
               `Diff: ${record.diffSummary ?? "none"}`,
@@ -360,6 +463,7 @@ export async function createCliRuntime(options: CliChannelOptions = {}): Promise
         );
         return;
       }
+      router.refreshMemorySnapshotIfIdle();
       await router.handleMessage(payload.prompt);
       return;
     }
@@ -404,6 +508,34 @@ export async function createCliRuntime(options: CliChannelOptions = {}): Promise
       });
       return;
     }
+    if (event.type === "exit") {
+      const outcome = mapExitEventToRouteOutcome(event);
+      const exitReason =
+        event.receipt?.verification.evidence ||
+        event.stderr?.trim() ||
+        `exitCode=${event.exitCode}`;
+      router.recordSupervisorExit(event.taskId, outcome, {
+        workerKind: event.workerKind,
+        latencyMs: event.durationMs,
+        reason: exitReason,
+      });
+      if (event.workerKind === "dreaming") {
+        const dreamRecord = findDreamRunFromExit(memory, event);
+        if (dreamRecord) {
+          router.notifyDreamCompleted(dreamRecord);
+          return;
+        }
+        const decision = router.calm.shouldSurfaceBackgroundEvent({
+          kind: "dreaming",
+          status: outcome,
+          error: outcome === "failed" ? exitReason : undefined,
+        });
+        if (!decision.surface) {
+          return;
+        }
+      }
+    }
+    // Note: router.socketEventToCards already applies router.calm.shouldNotifyState on "state" events.
     router.socketEventToCards(event);
   });
   await socketClient.connect();
@@ -798,6 +930,7 @@ export async function createCliRuntime(options: CliChannelOptions = {}): Promise
           force,
           generator: dreamGenerator,
         });
+        router.notifyDreamCompleted(record);
         await channel.sendCard(
           makeSystemCard(
             `Dream Run (${record.status})`,
@@ -887,6 +1020,16 @@ export async function createCliRuntime(options: CliChannelOptions = {}): Promise
       return true;
     }
 
+    if (line === "/routes" || line.startsWith("/routes ")) {
+      const limit = parseRoutesLimit(line.slice("/routes".length));
+      if (limit === null) {
+        await channel.sendCard(makeSystemCard("Usage", "/routes [limit] (1-100)"));
+        return true;
+      }
+      await channel.sendCard(makeSystemCard("Routing Records", formatRoutesBody(memory, limit)));
+      return true;
+    }
+
     if (line === "/prompt-budget") {
       const report = router.getSystemPromptBudgetReport();
       await channel.sendCard(
@@ -960,19 +1103,56 @@ export async function createCliRuntime(options: CliChannelOptions = {}): Promise
       return true;
     }
 
-    if (line.startsWith("/dispatch ")) {
-      const rest = line.slice("/dispatch ".length).trim();
+    if (line === "/dispatch" || line.startsWith("/dispatch ")) {
+      const rest = line.slice("/dispatch".length).trim();
       const spaceIdx = rest.indexOf(" ");
+      const kind = (spaceIdx === -1 ? rest : rest.slice(0, spaceIdx)).trim() as WorkerKind;
+
+      if (kind === "dreaming") {
+        if (!options.dreamGenerator && !hasConfiguredLlmKey()) {
+          await channel.sendCard(
+            makeSystemCard(
+              "No LLM API Key Configured",
+              "Set DEEPSEEK_API_KEY (or another configured LLM key) to run Dream consolidation.",
+            ),
+          );
+          return true;
+        }
+        const tail = spaceIdx === -1 ? "" : rest.slice(spaceIdx + 1).trim();
+        const force = tail === "force" || tail === "--force";
+        const goal = tail && !force ? tail : "Run dreaming memory consolidation";
+        const taskId = `dreaming-${randomUUID().slice(0, 8)}`;
+        const record = await supervisor.dispatch({
+          taskId,
+          workerKind: "dreaming",
+          goal,
+          instructions: goal,
+          metadata: { triggerMode: "manual", force },
+        });
+        await channel.sendCard(
+          LayeredCardSchema.parse({
+            id: randomUUID(),
+            kind: "task",
+            title: "Worker Dispatched",
+            body: `Dispatched ${record.taskId} [dreaming]: ${goal}${force ? " (force=true)" : ""}`,
+            taskId: record.taskId,
+            status: record.status,
+            provenance: [],
+            createdAt: new Date().toISOString(),
+          }),
+        );
+        return true;
+      }
+
       if (spaceIdx === -1) {
         await channel.sendCard(
           makeSystemCard(
             "Usage",
-            "/dispatch <pi|headless|sedna|herdr> [gemini|codex|devin] <goal>",
+            "/dispatch <pi|headless|sedna|herdr|dreaming> [gemini|codex|devin|force] <goal>",
           ),
         );
         return true;
       }
-      const kind = rest.slice(0, spaceIdx).trim() as WorkerKind;
       let goal = rest.slice(spaceIdx + 1).trim();
       let herdrAgent: HerdrAgentKind | undefined;
       if (kind === "herdr") {
@@ -999,7 +1179,7 @@ export async function createCliRuntime(options: CliChannelOptions = {}): Promise
         await channel.sendCard(
           makeSystemCard(
             "Invalid Worker",
-            `Unsupported workerKind "${kind}". Use "pi", "headless", "sedna", or "herdr".`,
+            `Unsupported workerKind "${kind}". Use "pi", "headless", "sedna", "herdr", or "dreaming".`,
           ),
         );
         return true;
@@ -1032,7 +1212,7 @@ export async function createCliRuntime(options: CliChannelOptions = {}): Promise
       await channel.sendCard(
         makeSystemCard(
           "No LLM API Key Configured",
-          "Set DEEPSEEK_API_KEY, ANTHROPIC_API_KEY, OPENAI_API_KEY, GEMINI_API_KEY, or OPENROUTER_API_KEY for natural-language Router triage.\nYou can still use /slots, /recap, /tasks, /dream, /cron, /prompt-budget, /obelisk <query>, /resume <taskId> [answer...], /msg <id> <text>, /inspect <id>, /sedna, /ledger <query>, /dispatch <pi|headless|sedna|herdr> [agent] <goal>, and /quit.",
+          "Set DEEPSEEK_API_KEY, ANTHROPIC_API_KEY, OPENAI_API_KEY, GEMINI_API_KEY, or OPENROUTER_API_KEY for natural-language Router triage.\nYou can still use /slots, /recap, /tasks, /routes [limit], /dream, /cron, /prompt-budget, /obelisk <query>, /resume <taskId> [answer...], /msg <id> <text>, /inspect <id>, /sedna, /ledger <query>, /dispatch <pi|headless|sedna|herdr|dreaming> [agent|force] <goal>, and /quit.",
         ),
       );
       return true;
@@ -1083,14 +1263,14 @@ export async function runCli(options: CliChannelOptions = {}): Promise<void> {
     await runtime.channel.sendCard(
       makeSystemCard(
         "Personal Agent CLI (Offline Triage Mode)",
-        "No LLM API key detected (DEEPSEEK_API_KEY / ANTHROPIC_API_KEY / OPENAI_API_KEY / GEMINI_API_KEY / OPENROUTER_API_KEY).\nCommands available: /slots, /recap, /tasks, /new, /compact, /dream [status|diff|rollback|now], /cron [list|add|del], /prompt-budget, /obelisk <query>, /approve <id>, /deny <id>, /resume <id> [answer...], /msg <id> <text>, /inspect <id>, /herdr, /sedna, /ledger <query>, /dispatch <pi|headless|sedna|herdr> [agent] <goal>, /quit.",
+        "No LLM API key detected (DEEPSEEK_API_KEY / ANTHROPIC_API_KEY / OPENAI_API_KEY / GEMINI_API_KEY / OPENROUTER_API_KEY).\nCommands available: /slots, /recap, /tasks, /routes [limit], /new, /compact, /dream [status|diff|rollback|now], /cron [list|add|del], /prompt-budget, /obelisk <query>, /approve <id>, /deny <id>, /resume <id> [answer...], /msg <id> <text>, /inspect <id>, /herdr, /sedna, /ledger <query>, /dispatch <pi|headless|sedna|herdr|dreaming> [agent|force] <goal>, /quit.",
       ),
     );
   } else {
     await runtime.channel.sendCard(
       makeSystemCard(
         "Personal Agent CLI Ready",
-        "Commands: /slots, /recap, /tasks, /new, /compact, /dream [status|diff|rollback|now], /cron [list|add|del], /prompt-budget, /obelisk <query>, /approve <id>, /deny <id>, /resume <id> [answer...], /msg <id> <text>, /inspect <id>, /herdr, /sedna, /ledger <query>, /dispatch <pi|headless|sedna|herdr> [agent] <goal>, /quit.",
+        "Commands: /slots, /recap, /tasks, /routes [limit], /new, /compact, /dream [status|diff|rollback|now], /cron [list|add|del], /prompt-budget, /obelisk <query>, /approve <id>, /deny <id>, /resume <id> [answer...], /msg <id> <text>, /inspect <id>, /herdr, /sedna, /ledger <query>, /dispatch <pi|headless|sedna|herdr|dreaming> [agent|force] <goal>, /quit.",
       ),
     );
   }

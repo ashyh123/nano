@@ -18,16 +18,34 @@ import {
   type SednaWebhookEvent,
   WorkerTaskSpecSchema,
 } from "@pa/protocol";
-import { createDeepSeekDreamPatchGenerator, hasConfiguredLlmKey, ThinRouter } from "@pa/router";
+import {
+  CalmGuard,
+  createDeepSeekDreamPatchGenerator,
+  hasConfiguredLlmKey,
+  ThinRouter,
+} from "@pa/router";
 import { defaultSocketPath, HerdrAdapter, SocketBusClient, TaskSupervisor } from "@pa/supervisor";
-import { HeadlessWorker, HerdrAgentWorker, PiWorker, SednaWorker } from "@pa/workers";
+import {
+  DreamingWorker,
+  HeadlessWorker,
+  HerdrAgentWorker,
+  PiWorker,
+  SednaWorker,
+} from "@pa/workers";
 import { z } from "zod";
 import type {
   ChannelInboundMessage,
   FeishuAdapterConfig,
   TelegramAdapterConfig,
 } from "./adapter.js";
-import { formatInspectBody, loadDotEnv } from "./cli.js";
+import {
+  findDreamRunFromExit,
+  formatInspectBody,
+  formatRoutesBody,
+  loadDotEnv,
+  mapExitEventToRouteOutcome,
+  parseRoutesLimit,
+} from "./cli.js";
 import { CronScheduler } from "./cron-scheduler.js";
 import {
   FeishuAdapter,
@@ -82,6 +100,7 @@ export interface DaemonOptions {
   startImAdapters?: boolean;
   cronPollIntervalMs?: number;
   dreamGenerator?: DreamPatchGenerator;
+  calmGuard?: CalmGuard;
   telegram?: DaemonTelegramOptions;
   feishu?: DaemonFeishuOptions;
   onCard?: (card: LayeredCard) => void;
@@ -276,6 +295,7 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
   const cronDbPath = path.join(dataDir, "cron.db");
 
   const memory = new MemoryStore({ dbPath, l0Dir });
+  const dreamGenerator = options.dreamGenerator ?? createDeepSeekDreamPatchGenerator();
   const herdr = new HerdrAdapter();
   const supervisor = new TaskSupervisor({
     socketPath,
@@ -287,6 +307,7 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
   supervisor.registerRunner("headless", new HeadlessWorker());
   supervisor.registerRunner("sedna", new SednaWorker());
   supervisor.registerRunner("herdr", new HerdrAgentWorker({ herdr }));
+  supervisor.registerRunner("dreaming", new DreamingWorker({ memory, generator: dreamGenerator }));
 
   const recovered = supervisor.recover();
   await supervisor.start();
@@ -361,7 +382,7 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
     await broadcastToIm(card);
   }
 
-  const dreamGenerator = options.dreamGenerator ?? createDeepSeekDreamPatchGenerator();
+  const calmGuard = options.calmGuard ?? new CalmGuard();
   let dreamScheduler!: DreamScheduler;
 
   const activeNeedInputTaskIds = new Map<string, number>();
@@ -371,13 +392,21 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
     supervisor,
     sessionDir,
     persistSession: true,
+    calmGuard,
+    channel: "daemon",
     onActivity: () => {
       dreamScheduler?.recordUserActivity();
     },
     onCard: (card) => {
       options.onCard?.(card);
       if (card.taskId && activeNeedInputTaskIds.has(card.taskId) && isNeedInputDecisionCard(card)) {
-        void broadcastToIm(card);
+        const isAutoAnswer = card.kind === "memory" && card.title === "Auto-Answered Worker Input";
+        if (
+          !isAutoAnswer ||
+          router.calm.shouldSurfaceBackgroundEvent({ kind: "need_input_auto" }).surface
+        ) {
+          void broadcastToIm(card);
+        }
       }
     },
   });
@@ -394,18 +423,11 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
       scheduleMinute: DEFAULT_DREAM_SCHEDULE_MINUTE,
       idleMinutes: DEFAULT_DREAM_IDLE_MINUTES,
     },
-    onRunComplete: (record, ctx) => {
-      if (record.status === "completed") {
-        void broadcastCard(
-          makeSystemCard(
-            ctx.isCatchUp ? "Dream Catch-Up Completed" : "Scheduled Dream Completed",
-            [
-              `RunDate: ${record.runDate}`,
-              `Diff: ${record.diffSummary ?? "none"}`,
-              `ZoneBBytes: ${record.zoneBBytes ?? "n/a"}`,
-            ].join("\n"),
-          ),
-        );
+    onRunComplete: (record) => {
+      const res = router.notifyDreamCompleted(record);
+      // router.emitCard already invoked options.onCard; only forward surfaced cards to IM.
+      if (res.shouldSurface && res.card) {
+        void broadcastToIm(res.card);
       }
     },
   });
@@ -415,11 +437,11 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
 
     if (job.actionKind === "heartbeat") {
       const payload = HeartbeatPayloadSchema.parse(rawPayload);
-      const activeCount = supervisor
-        .listTasks()
-        .filter(
-          (t) => t.status === "running" || t.status === "blocked" || t.status === "queued",
-        ).length;
+      const tasks = supervisor.listTasks();
+      const activeCount = tasks.filter(
+        (t) => t.status === "running" || t.status === "blocked" || t.status === "queued",
+      ).length;
+      const hasBlocked = tasks.some((t) => t.status === "blocked");
       const lines = [
         `Job: ${job.name}`,
         `Timestamp: ${new Date().toISOString()}`,
@@ -428,7 +450,15 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
       if (payload.message) {
         lines.push(`Message: ${payload.message}`);
       }
-      await broadcastCard(makeSystemCard("Daemon Heartbeat", lines.join("\n")));
+      const heartbeatCard = makeSystemCard("Daemon Heartbeat", lines.join("\n"));
+      options.onCard?.(heartbeatCard);
+      const decision = router.calm.shouldSurfaceBackgroundEvent({
+        kind: "heartbeat",
+        status: hasBlocked ? "blocked" : "ok",
+      });
+      if (decision.surface) {
+        await broadcastToIm(heartbeatCard);
+      }
       return;
     }
 
@@ -443,6 +473,7 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
         );
         return;
       }
+      router.refreshMemorySnapshotIfIdle();
       const result = await router.handleMessage(payload.prompt);
       for (const card of result.cards) {
         await broadcastToIm(card);
@@ -651,6 +682,16 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
       return;
     }
 
+    if (line === "/routes" || line.startsWith("/routes ")) {
+      const limit = parseRoutesLimit(line.slice("/routes".length));
+      if (limit === null) {
+        await sendReply(makeSystemCard("Usage", "/routes [limit] (1-100)"));
+        return;
+      }
+      await sendReply(makeSystemCard("Routing Records", formatRoutesBody(memory, limit)));
+      return;
+    }
+
     if (line === "/dream" || line === "/dream status") {
       const status = memory.dream.getStatus();
       const latest = status.latestRun
@@ -681,7 +722,7 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
       await sendReply(
         makeSystemCard(
           "No LLM API Key Configured",
-          "Set an LLM API key for natural-language Router triage. Available commands: /approve <id>, /deny <id>, /resume <id> [answer...], /msg <id> <text>, /inspect <id>, /tasks, /dream status, /cron list.",
+          "Set an LLM API key for natural-language Router triage. Available commands: /approve <id>, /deny <id>, /resume <id> [answer...], /msg <id> <text>, /inspect <id>, /tasks, /routes [limit], /dream status, /cron list.",
         ),
       );
       return;
@@ -812,6 +853,37 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
         });
       return;
     }
+    if (event.type === "exit") {
+      const outcome = mapExitEventToRouteOutcome(event);
+      const exitReason =
+        event.receipt?.verification.evidence ||
+        event.stderr?.trim() ||
+        `exitCode=${event.exitCode}`;
+      router.recordSupervisorExit(event.taskId, outcome, {
+        workerKind: event.workerKind,
+        latencyMs: event.durationMs,
+        reason: exitReason,
+      });
+      if (event.workerKind === "dreaming") {
+        const dreamRecord = findDreamRunFromExit(memory, event);
+        if (dreamRecord) {
+          const res = router.notifyDreamCompleted(dreamRecord);
+          if (res.shouldSurface && res.card) {
+            void broadcastToIm(res.card);
+          }
+          return;
+        }
+        const decision = router.calm.shouldSurfaceBackgroundEvent({
+          kind: "dreaming",
+          status: outcome,
+          error: outcome === "failed" ? exitReason : undefined,
+        });
+        if (!decision.surface) {
+          return;
+        }
+      }
+    }
+    // Note: router.socketEventToCards already applies router.calm.shouldNotifyState on "state" events.
     const cards = router.socketEventToCards(event);
     for (const card of cards) {
       void broadcastToIm(card);

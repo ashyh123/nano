@@ -21,19 +21,24 @@ import {
   type CompactionRecapInput,
   type L0CoreResult,
   type MemoryStore,
+  MemoryWriteBoundError,
   type RecordCompactionResult,
   type RenderDreamedZoneBResult,
   type StateSlot,
   SYSTEM_PROMPT_TOTAL_MAX_BYTES,
+  WriteBudgetTracker,
   ZONE_C_RUNTIME_MAX_BYTES,
 } from "@pa/memory";
 import {
   type BlockEvent,
+  type DreamRunRecord,
   type HerdrAgentKind,
   type LayeredCard,
   LayeredCardSchema,
   type MemoryProvenance,
   MemoryProvenanceSchema,
+  type RouteOutcome,
+  type RouteType,
   type SocketEvent,
   type SystemPromptBudgetReport,
   type WorkerDoneReceipt,
@@ -42,6 +47,7 @@ import {
   type WorkerTaskSpec,
 } from "@pa/protocol";
 import type { TaskRecord, TaskSupervisor } from "@pa/supervisor";
+import { CalmGuard } from "./calm-guard.js";
 
 export const ENV_LLM_API_KEYS = [
   "DEEPSEEK_API_KEY",
@@ -59,11 +65,17 @@ You are Nano's Thin Router. Follow Fast Triage: answer lightweight Q&A, memory l
 - headless: stateless audits, scripts & builds (one-shot commands).
 - sedna: live browser automation; uses handOff on login/2FA/CAPTCHA.
 - herdr: interactive coding panes (codex / gemini / devin).
+- dreaming: nightly memory consolidation into Zone B (check via dream_status).
 
 ### Tool Routing
-- Memory L1: memory_recall (slots, topics, narratives), memory_set_slot (overwrite key/value slot), memory_log_narrative (append event note).
-- Archive L3: obelisk_search (cross-tool L3 ledger with fallback), ledger_search (FTS5 archived sessions), ledger_drilldown (full session transcript).
-- Workers: dispatch_worker (start pi/headless/sedna/herdr task), message_worker (steer/followup mid-task or answer need_input), inspect_worker (bounded status/output tail <= 2KB), resume_blocked_task (resume blocked task with optional payload).`;
+- Memory L1: memory_recall, memory_set_slot (concise high-signal slots; write-bound per-turn cap), memory_log_narrative.
+- Archive L3: obelisk_search, ledger_search, ledger_drilldown.
+- Dreaming: dream_status (status, latest diff, pending L0 proposals).
+- Workers: dispatch_worker, message_worker, inspect_worker (<=2KB tail), resume_blocked_task.
+
+### Routing Records & Staying Calm
+- Routing records track route type, workerKind, latency, reworks, and outcomes; prefer reliable routes.
+- Stay calm: coalesce noisy state updates, avoid silent background spam (dreaming/heartbeat/auto need_input), and respect the worker circuit breaker.`;
 
 function composeBoundedRuntimeSkeleton(
   l0: L0CoreResult,
@@ -252,6 +264,17 @@ export interface ThinRouterOptions {
   persistSession?: boolean;
   onCard?: (card: LayeredCard) => void;
   onActivity?: () => void;
+  calmGuard?: CalmGuard;
+  maxOnlineWritesPerTurn?: number;
+  sessionId?: string;
+  channel?: string;
+}
+
+export interface DreamCompletionResult {
+  pendingMemoryRefresh: boolean;
+  shouldSurface: boolean;
+  pendingL0ProposalCount: number;
+  card?: LayeredCard;
 }
 
 export function serializeSessionEntries(entries: readonly SessionEntry[]): string {
@@ -350,6 +373,13 @@ export class PiRouterModelBackend implements RouterModelBackend {
       return null;
     }
     return { l0: this.pinnedL0, zoneB: this.pinnedZoneB };
+  }
+
+  /**
+   * Updates the pinned Zone B snapshot on an idle/session boundary.
+   */
+  setPinnedZoneB(zoneB: RenderDreamedZoneBResult): void {
+    this.pinnedZoneB = zoneB;
   }
 
   /**
@@ -721,20 +751,33 @@ function formatNeedInputBody(event: BlockEvent): string {
 export class ThinRouter {
   readonly memory: MemoryStore;
   readonly supervisor?: TaskSupervisor;
+  readonly calm: CalmGuard;
   private readonly backend: RouterModelBackend;
   private readonly l0Snapshot: L0CoreResult;
   private readonly onCard?: (card: LayeredCard) => void;
   private readonly onActivity?: () => void;
+  private readonly writeBudgetTracker: WriteBudgetTracker;
+  private readonly channel: string;
+  private sessionId: string;
+  private pinnedZoneB: RenderDreamedZoneBResult;
+  private pendingMemoryRefresh = false;
+  private activeTurnCount = 0;
   private readonly turnProvenance: MemoryProvenance[] = [];
   private readonly turnDispatchedTaskIds: string[] = [];
+  private readonly turnDispatchedRecordIds: string[] = [];
   private readonly reworkAttempts = new Map<string, number>();
 
   constructor(options: ThinRouterOptions) {
     this.memory = options.memory;
     this.supervisor = options.supervisor;
+    this.calm = options.calmGuard ?? new CalmGuard();
     this.l0Snapshot = options.memory.l0;
     this.onCard = options.onCard;
     this.onActivity = options.onActivity;
+    this.writeBudgetTracker = new WriteBudgetTracker(options.maxOnlineWritesPerTurn);
+    this.channel = options.channel ?? "router";
+    this.sessionId = options.sessionId ?? `router-${randomUUID().slice(0, 8)}`;
+    this.pinnedZoneB = options.memory.renderZoneB();
     this.backend =
       options.backend ??
       new PiRouterModelBackend({
@@ -779,9 +822,121 @@ export class ThinRouter {
   }
 
   async newSession(): Promise<void> {
+    await this.resetSession();
+  }
+
+  async resetSession(): Promise<void> {
     if (this.backend instanceof PiRouterModelBackend) {
       await this.backend.resetSession();
     }
+    this.pinnedZoneB = this.memory.renderZoneB();
+    this.pendingMemoryRefresh = false;
+    this.sessionId = `router-${randomUUID().slice(0, 8)}`;
+  }
+
+  hasPendingMemoryRefresh(): boolean {
+    return this.pendingMemoryRefresh;
+  }
+
+  /**
+   * Refreshes the pinned Zone B snapshot when a Dreaming update is pending and
+   * no turn is actively running. Preserves KV-cache stability mid-session.
+   */
+  refreshMemorySnapshotIfIdle(): boolean {
+    if (!this.pendingMemoryRefresh || this.activeTurnCount > 0) {
+      return false;
+    }
+    const nextZoneB = this.memory.renderZoneB();
+    this.pinnedZoneB = nextZoneB;
+    if (this.backend instanceof PiRouterModelBackend) {
+      this.backend.setPinnedZoneB(nextZoneB);
+    }
+    this.pendingMemoryRefresh = false;
+    return true;
+  }
+
+  /**
+   * Handles completion of a background Dreaming run without mutating the active
+   * session's pinned Zone B snapshot (preserving KV cache). Surfaces a [Memory]
+   * card only on errors or pending L0 proposals per CalmGuard policy.
+   */
+  notifyDreamCompleted(record: DreamRunRecord): DreamCompletionResult {
+    if (record.status === "completed") {
+      this.pendingMemoryRefresh = true;
+    }
+
+    const pendingProposals = this.memory.dream.listPendingL0Proposals();
+    const pendingL0ProposalCount = pendingProposals.length;
+    const decision = this.calm.shouldSurfaceBackgroundEvent({
+      kind: "dreaming",
+      status: record.status,
+      pendingL0Proposals: pendingL0ProposalCount,
+      error: record.error,
+    });
+
+    if (!decision.surface) {
+      return {
+        pendingMemoryRefresh: this.pendingMemoryRefresh,
+        shouldSurface: false,
+        pendingL0ProposalCount,
+      };
+    }
+
+    const now = new Date().toISOString();
+    const lines = [`Status: ${record.status}`, `Reason: ${decision.reason}`];
+    if (record.diffSummary) {
+      lines.push(`Diff: ${record.diffSummary}`);
+    }
+    if (record.error) {
+      lines.push(`Error: ${record.error}`);
+    }
+    if (pendingL0ProposalCount > 0) {
+      lines.push(`Pending L0 proposals: ${pendingL0ProposalCount}`);
+      for (const prop of pendingProposals.slice(0, 3)) {
+        lines.push(`- ${prop.targetFile}: ${prop.proposedAddition}`);
+      }
+    }
+
+    const card = LayeredCardSchema.parse({
+      id: randomUUID(),
+      kind: "memory",
+      title:
+        record.error || record.status === "failed" || record.status === "rejected"
+          ? `Dreaming ${record.status}`
+          : "Dreaming L0 Proposals Pending",
+      body: lines.join("\n"),
+      provenance: [],
+      createdAt: now,
+    });
+    this.emitCard(card);
+
+    return {
+      pendingMemoryRefresh: this.pendingMemoryRefresh,
+      shouldSurface: true,
+      pendingL0ProposalCount,
+      card,
+    };
+  }
+
+  /**
+   * Updates routing records and CalmGuard circuit state when a supervised task exits.
+   */
+  recordSupervisorExit(
+    taskId: string,
+    outcome: RouteOutcome,
+    options?: { workerKind?: WorkerKind; latencyMs?: number; reason?: string },
+  ): void {
+    const updated = this.memory.routing.updateByTaskId(taskId, {
+      outcome,
+      workerKind: options?.workerKind,
+      latencyMs: options?.latencyMs,
+      reason: options?.reason,
+    });
+    const workerKind = options?.workerKind ?? updated?.workerKind;
+    if (workerKind && (outcome === "completed" || outcome === "failed")) {
+      this.calm.recordWorkerOutcome(workerKind, outcome);
+    }
+    this.calm.resetTask(taskId);
   }
 
   async triggerAutoCompaction(customInstructions?: string): Promise<RecordCompactionResult | null> {
@@ -817,7 +972,7 @@ export class ThinRouter {
     assembled: AssembleSystemPromptResult;
     zoneB: RenderDreamedZoneBResult;
   } {
-    const zoneB = this.memory.renderZoneB();
+    const zoneB = this.pinnedZoneB;
     const runtimeSkeleton = composeBoundedRuntimeSkeleton(this.l0Snapshot, zoneB, extraContext);
     const assembled = assembleSystemPrompt({
       l0: this.l0Snapshot,
@@ -881,20 +1036,36 @@ export class ThinRouter {
         source: Type.Optional(Type.String({ description: "Optional source label" })),
       }),
       execute: async (_toolCallId, params) => {
-        const slot = this.memory.l1.slots.setSlot(
-          params.key,
-          params.value,
-          params.source ?? "router",
-        );
-        this.turnProvenance.push(
-          MemoryProvenanceSchema.parse({
-            layer: "L1_SLOT",
-            refId: slot.key,
-            label: `${slot.key}=${slot.value}`,
-            timestamp: slot.updatedAt,
-          }),
-        );
-        return makeToolTextResult(slot);
+        try {
+          this.writeBudgetTracker.consume();
+          const slot = this.memory.l1.slots.setSlot(
+            params.key,
+            params.value,
+            params.source ?? "router",
+          );
+          this.turnProvenance.push(
+            MemoryProvenanceSchema.parse({
+              layer: "L1_SLOT",
+              refId: slot.key,
+              label: `${slot.key}=${slot.value}`,
+              timestamp: slot.updatedAt,
+            }),
+          );
+          return makeToolTextResult(slot);
+        } catch (err) {
+          if (err instanceof MemoryWriteBoundError) {
+            const payload = {
+              error: "MEMORY_WRITE_BOUND",
+              code: err.code,
+              message: err.message,
+              bytes: err.bytes,
+              maxBytes: err.maxBytes,
+              remainingWritesThisTurn: this.writeBudgetTracker.remaining(),
+            };
+            return makeToolTextResult(payload);
+          }
+          throw err;
+        }
       },
     });
 
@@ -908,20 +1079,55 @@ export class ThinRouter {
         importance: Type.Optional(Type.Number()),
       }),
       execute: async (_toolCallId, params) => {
-        const entry = this.memory.l1.narratives.append(
-          params.content,
-          params.tags,
-          params.importance,
-        );
-        this.turnProvenance.push(
-          MemoryProvenanceSchema.parse({
-            layer: "L1_NARRATIVE",
-            refId: entry.id,
-            label: entry.content.slice(0, 80),
-            timestamp: entry.createdAt,
-          }),
-        );
-        return makeToolTextResult(entry);
+        try {
+          this.writeBudgetTracker.consume();
+          const entry = this.memory.l1.narratives.append(
+            params.content,
+            params.tags,
+            params.importance,
+          );
+          this.turnProvenance.push(
+            MemoryProvenanceSchema.parse({
+              layer: "L1_NARRATIVE",
+              refId: entry.id,
+              label: entry.content.slice(0, 80),
+              timestamp: entry.createdAt,
+            }),
+          );
+          return makeToolTextResult(entry);
+        } catch (err) {
+          if (err instanceof MemoryWriteBoundError) {
+            const payload = {
+              error: "MEMORY_WRITE_BOUND",
+              code: err.code,
+              message: err.message,
+              bytes: err.bytes,
+              maxBytes: err.maxBytes,
+              remainingWritesThisTurn: this.writeBudgetTracker.remaining(),
+            };
+            return makeToolTextResult(payload);
+          }
+          throw err;
+        }
+      },
+    });
+
+    const dreamStatusTool = defineTool({
+      name: "dream_status",
+      label: "Dream Status",
+      description:
+        "Inspect Dreaming memory consolidation status, latest diff summary, pending L0 proposals, and pending Zone B refresh flag.",
+      parameters: Type.Object({}),
+      execute: async () => {
+        const status = this.memory.dream.getStatus();
+        const latestDiff = this.memory.dream.getLatestDiff();
+        const pendingL0Proposals = this.memory.dream.listPendingL0Proposals();
+        return makeToolTextResult({
+          status,
+          latestDiff,
+          pendingL0Proposals,
+          pendingMemoryRefresh: this.pendingMemoryRefresh,
+        });
       },
     });
 
@@ -1021,9 +1227,32 @@ export class ThinRouter {
           throw new Error("TaskSupervisor is not configured on ThinRouter");
         }
         const taskId = params.taskId ?? `task-${randomUUID().slice(0, 8)}`;
+        const workerKind = params.workerKind as WorkerKind;
+        const circuit = this.calm.checkCircuit(workerKind);
+        if (circuit.open) {
+          const routingEntry = this.memory.routing.record({
+            sessionId: this.sessionId,
+            channel: this.channel,
+            promptSummary: params.goal,
+            routeType: "worker_dispatch",
+            workerKind,
+            taskId,
+            reason: circuit.message ?? `circuit_open:${workerKind}`,
+            outcome: "blocked",
+          });
+          this.turnDispatchedRecordIds.push(routingEntry.id);
+          return makeToolTextResult({
+            error: "CIRCUIT_OPEN",
+            workerKind,
+            taskId,
+            failures: circuit.failures,
+            retryAfterMs: circuit.retryAfterMs,
+            message: circuit.message,
+          });
+        }
         const spec: WorkerTaskSpec = {
           taskId,
-          workerKind: params.workerKind as WorkerKind,
+          workerKind,
           herdrAgent: params.herdrAgent as HerdrAgentKind | undefined,
           goal: params.goal,
           instructions: params.instructions,
@@ -1032,7 +1261,18 @@ export class ThinRouter {
           sednaSpace: params.sednaSpace,
         };
         const record = await this.supervisor.dispatch(spec);
+        const routingEntry = this.memory.routing.record({
+          sessionId: this.sessionId,
+          channel: this.channel,
+          promptSummary: spec.goal,
+          routeType: "worker_dispatch",
+          workerKind,
+          taskId: record.taskId,
+          reason: `dispatch_worker:${workerKind}:${spec.goal.slice(0, 80)}`,
+          outcome: "pending",
+        });
         this.turnDispatchedTaskIds.push(record.taskId);
+        this.turnDispatchedRecordIds.push(routingEntry.id);
         return makeToolTextResult(record);
       },
     });
@@ -1106,6 +1346,7 @@ export class ThinRouter {
       memoryRecallTool,
       memorySetSlotTool,
       memoryLogNarrativeTool,
+      dreamStatusTool,
       obeliskSearchTool,
       ledgerSearchTool,
       ledgerDrilldownTool,
@@ -1121,25 +1362,46 @@ export class ThinRouter {
    */
   async handleMessage(userMessage: string): Promise<RouterTurnResult> {
     this.onActivity?.();
+    this.writeBudgetTracker.resetTurn();
     this.turnProvenance.length = 0;
     this.turnDispatchedTaskIds.length = 0;
+    this.turnDispatchedRecordIds.length = 0;
+    this.activeTurnCount += 1;
 
+    const startedAt = Date.now();
     const systemPromptPrefix = this.buildSystemPromptPrefix();
     const { assembled, zoneB } = this.assembleBudgetedSystemPrompt();
     const systemPrompt = assembled.text;
     const tools = this.createRouterTools();
 
-    const response = await this.backend.runTurn({
-      userMessage,
-      systemPrompt,
-      systemPromptPrefix,
-      l0: this.l0Snapshot,
-      zoneB,
-      tools,
-      memory: this.memory,
-      supervisor: this.supervisor,
-    });
+    let response: RouterModelResponse;
+    try {
+      response = await this.backend.runTurn({
+        userMessage,
+        systemPrompt,
+        systemPromptPrefix,
+        l0: this.l0Snapshot,
+        zoneB,
+        tools,
+        memory: this.memory,
+        supervisor: this.supervisor,
+      });
+    } catch (err) {
+      this.memory.routing.record({
+        sessionId: this.sessionId,
+        channel: this.channel,
+        promptSummary: userMessage,
+        routeType: "fast_triage",
+        reason: err instanceof Error ? err.message.slice(0, 120) : "turn_error",
+        outcome: "failed",
+        latencyMs: Date.now() - startedAt,
+      });
+      throw err;
+    } finally {
+      this.activeTurnCount -= 1;
+    }
 
+    const latencyMs = Date.now() - startedAt;
     const cards: LayeredCard[] = [];
     const now = new Date().toISOString();
 
@@ -1172,6 +1434,30 @@ export class ThinRouter {
       new Set([...this.turnDispatchedTaskIds, ...(response.dispatchedTaskIds ?? [])]),
     );
 
+    if (this.turnDispatchedRecordIds.length === 0) {
+      const routeType: RouteType = dispatchedTaskIds.length > 0 ? "worker_dispatch" : "fast_triage";
+      this.memory.routing.record({
+        sessionId: this.sessionId,
+        channel: this.channel,
+        promptSummary: userMessage,
+        routeType,
+        taskId: dispatchedTaskIds[0],
+        reason: routeType === "worker_dispatch" ? "worker_dispatch_turn" : "fast_triage_reply",
+        outcome: "completed",
+        latencyMs,
+      });
+    } else {
+      for (const recId of this.turnDispatchedRecordIds) {
+        const existing = this.memory.routing.getById(recId);
+        if (existing) {
+          this.memory.routing.updateOutcome(recId, {
+            outcome: existing.outcome,
+            latencyMs,
+          });
+        }
+      }
+    }
+
     return {
       reply: response.text,
       cards,
@@ -1189,7 +1475,32 @@ export class ThinRouter {
     if (!this.supervisor) {
       throw new Error("TaskSupervisor is not configured on ThinRouter");
     }
-    return this.supervisor.dispatch(spec);
+    const circuit = this.calm.checkCircuit(spec.workerKind);
+    if (circuit.open) {
+      this.memory.routing.record({
+        sessionId: this.sessionId,
+        channel: this.channel,
+        promptSummary: spec.goal,
+        routeType: "worker_dispatch",
+        workerKind: spec.workerKind,
+        taskId: spec.taskId,
+        reason: circuit.message ?? `circuit_open:${spec.workerKind}`,
+        outcome: "blocked",
+      });
+      throw new Error(circuit.message ?? `Circuit breaker open for worker "${spec.workerKind}"`);
+    }
+    const record = await this.supervisor.dispatch(spec);
+    this.memory.routing.record({
+      sessionId: this.sessionId,
+      channel: this.channel,
+      promptSummary: spec.goal,
+      routeType: "worker_dispatch",
+      workerKind: spec.workerKind,
+      taskId: record.taskId,
+      reason: `dispatchTask:${spec.workerKind}:${spec.goal.slice(0, 80)}`,
+      outcome: "pending",
+    });
+    return record;
   }
 
   /**
@@ -1343,6 +1654,11 @@ export class ThinRouter {
     const previous = this.reworkAttempts.get(receipt.taskId) ?? 0;
 
     if (receipt.verification.passed) {
+      this.memory.routing.updateByTaskId(receipt.taskId, {
+        outcome: "completed",
+        workerKind: receipt.workerKind,
+      });
+      this.calm.recordWorkerOutcome(receipt.workerKind, "completed");
       return {
         cards,
         needsRework: false,
@@ -1354,6 +1670,11 @@ export class ThinRouter {
     const nextAttempt = previous + 1;
     if (nextAttempt <= maxAutoReworks && this.supervisor) {
       this.reworkAttempts.set(receipt.taskId, nextAttempt);
+      this.memory.routing.updateByTaskId(receipt.taskId, {
+        outcome: "reworked",
+        workerKind: receipt.workerKind,
+        reason: `Rework attempt ${nextAttempt}/${maxAutoReworks}: ${receipt.verification.evidence.slice(0, 80)}`,
+      });
       const goalLine = opts?.originalSpec?.goal ? `\nGoal: ${opts.originalSpec.goal}` : "";
       const nextLine =
         receipt.nextActions.length > 0 ? `\nNext actions: ${receipt.nextActions.join("; ")}` : "";
@@ -1379,6 +1700,13 @@ export class ThinRouter {
       };
     }
 
+    this.memory.routing.updateByTaskId(receipt.taskId, {
+      outcome: "failed",
+      workerKind: receipt.workerKind,
+      reason: receipt.verification.evidence.slice(0, 120),
+    });
+    this.calm.recordWorkerOutcome(receipt.workerKind, "failed");
+
     return {
       cards,
       needsRework: false,
@@ -1394,6 +1722,9 @@ export class ThinRouter {
     const now = event.timestamp ?? new Date().toISOString();
 
     if (event.type === "state") {
+      if (!this.calm.shouldNotifyState(event.taskId, event.phase)) {
+        return [];
+      }
       const card = LayeredCardSchema.parse({
         id: randomUUID(),
         kind: "task",
@@ -1464,12 +1795,14 @@ export class ThinRouter {
    * Archives pre-compaction transcript to L3 and stores validated 6-part L2RollingRecap.
    */
   compactSession(input: CompactSessionInput): RecordCompactionResult {
-    return this.memory.l2.recordCompaction({
+    const result = this.memory.l2.recordCompaction({
       sessionId: input.sessionId,
       channel: input.channel,
       transcriptJsonl: input.transcriptJsonl,
       recap: input.recap,
     });
+    this.pinnedZoneB = this.memory.renderZoneB();
+    return result;
   }
 
   private emitCard(card: LayeredCard): void {
