@@ -6,7 +6,8 @@
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
   "bin": {
-    "pa-dream": "./dist/dream-cli.js"
+    "pa-dream": "./dist/dream-cli.js",
+    "pa-daemon": "./dist/daemon.js"
   },
   "exports": {
     ".": {
@@ -17,6 +18,7 @@
   "scripts": {
     "build": "tsc -b",
     "dev": "tsx src/cli.ts",
+    "daemon": "tsx src/daemon.ts",
     "dream": "tsx src/dream-cli.ts",
     "test": "vitest run"
   },

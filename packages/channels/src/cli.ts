@@ -12,6 +12,7 @@ import {
   MemoryStore,
 } from "@pa/memory";
 import {
+  type CronJob,
   type DreamRunRecord,
   type HerdrAgentKind,
   type LayeredCard,
@@ -19,12 +20,82 @@ import {
   type MemoryProvenance,
   MemoryProvenanceSchema,
   type WorkerKind,
+  WorkerTaskSpecSchema,
 } from "@pa/protocol";
 import { createDeepSeekDreamPatchGenerator, hasConfiguredLlmKey, ThinRouter } from "@pa/router";
 import { defaultSocketPath, HerdrAdapter, SocketBusClient, TaskSupervisor } from "@pa/supervisor";
 import { HerdrAgentWorker, PiWorker, SednaRunner, SednaWorker } from "@pa/workers";
+import { z } from "zod";
 import type { ChannelAdapter, ChannelInboundMessage, ChannelMessageHandler } from "./adapter.js";
+import { CronScheduler, computeNextRunAt } from "./cron-scheduler.js";
 import { formatLayeredCard } from "./formatter.js";
+
+const CliCronRouterPromptPayloadSchema = z.object({
+  prompt: z.string().min(1),
+});
+
+const CliCronHeartbeatPayloadSchema = z
+  .object({
+    message: z.string().optional(),
+  })
+  .default({});
+
+const CliCronWorkerDispatchPayloadSchema = WorkerTaskSpecSchema.extend({
+  taskId: z.string().min(1).optional(),
+  instructions: z.string().min(1).optional(),
+});
+
+function parseCronAddArgs(rawArgs: string): { name: string; expr: string; prompt: string } | null {
+  const nameMatch = /^(\S+)\s+([\s\S]+)$/.exec(rawArgs.trim());
+  if (!nameMatch) {
+    return null;
+  }
+  const name = nameMatch[1] ?? "";
+  const rest = (nameMatch[2] ?? "").trim();
+  if (!name || !rest) {
+    return null;
+  }
+
+  // Quoted schedule expression: /cron add <name> "<expr>" <prompt>
+  if (rest.startsWith('"') || rest.startsWith("'")) {
+    const quote = rest[0] ?? '"';
+    const endQuoteIdx = rest.indexOf(quote, 1);
+    if (endQuoteIdx <= 1) {
+      return null;
+    }
+    const expr = rest.slice(1, endQuoteIdx).trim();
+    const prompt = rest.slice(endQuoteIdx + 1).trim();
+    if (!expr || !prompt) {
+      return null;
+    }
+    return { name, expr, prompt };
+  }
+
+  const tokens = rest.split(/\s+/);
+  // Try unquoted 5-field cron expression first when at least 6 tokens exist.
+  if (tokens.length >= 6) {
+    const fiveField = tokens.slice(0, 5).join(" ");
+    try {
+      computeNextRunAt(fiveField, new Date());
+      const prompt = tokens.slice(5).join(" ").trim();
+      if (prompt) {
+        return { name, expr: fiveField, prompt };
+      }
+    } catch {
+      // Fall back to single-token schedule expression.
+    }
+  }
+
+  if (tokens.length >= 2) {
+    const expr = tokens[0] ?? "";
+    const prompt = tokens.slice(1).join(" ").trim();
+    if (expr && prompt) {
+      return { name, expr, prompt };
+    }
+  }
+
+  return null;
+}
 
 export interface CliChannelOptions {
   dataDir?: string;
@@ -34,6 +105,7 @@ export interface CliChannelOptions {
   color?: boolean;
   output?: (text: string) => void;
   enableDreamScheduler?: boolean;
+  enableCronScheduler?: boolean;
   dreamGenerator?: DreamPatchGenerator;
 }
 
@@ -94,6 +166,7 @@ export interface CliRuntime {
   supervisor: TaskSupervisor;
   router: ThinRouter;
   dreamScheduler: DreamScheduler;
+  cronScheduler: CronScheduler;
   startupCatchUpPromise?: Promise<DreamRunRecord | null>;
   socketClient: SocketBusClient;
   channel: CliChannel;
@@ -141,16 +214,31 @@ export async function createCliRuntime(options: CliChannelOptions = {}): Promise
     socketPath,
     ledger: memory.l3,
     herdr,
+    storePath: path.join(dataDir, "supervisor.db"),
   });
   supervisor.registerRunner("pi", new PiWorker());
   supervisor.registerRunner("sedna", new SednaWorker());
   supervisor.registerRunner("herdr", new HerdrAgentWorker({ herdr }));
+  const recovery = supervisor.recover();
   await supervisor.start();
 
   const channel = new CliChannel({
     color: options.color,
     output: options.output,
   });
+
+  if (recovery.recoveredBlocked.length > 0) {
+    const lines = recovery.recoveredBlocked.map(
+      (t) =>
+        `- ${t.taskId} [${t.workerKind}] ${t.blockReason ?? "blocked"} — /approve ${t.taskId} | /deny ${t.taskId} | /resume ${t.taskId}`,
+    );
+    await channel.sendCard(
+      makeSystemCard(
+        `Recovered ${recovery.recoveredBlocked.length} Blocked Task(s)`,
+        lines.join("\n"),
+      ),
+    );
+  }
 
   const dreamGenerator = options.dreamGenerator ?? createDeepSeekDreamPatchGenerator();
   let dreamScheduler!: DreamScheduler;
@@ -203,6 +291,70 @@ export async function createCliRuntime(options: CliChannelOptions = {}): Promise
     if (options.dreamGenerator || hasConfiguredLlmKey()) {
       startupCatchUpPromise = dreamScheduler.runStartupCatchUp().catch(() => null);
     }
+  }
+
+  async function executeCronJob(job: CronJob): Promise<void> {
+    const rawPayload = job.payloadJson.trim() ? JSON.parse(job.payloadJson) : {};
+    if (job.actionKind === "heartbeat") {
+      const payload = CliCronHeartbeatPayloadSchema.parse(rawPayload);
+      const activeCount = supervisor
+        .listTasks()
+        .filter(
+          (t) => t.status === "running" || t.status === "blocked" || t.status === "queued",
+        ).length;
+      const lines = [
+        `Job: ${job.name}`,
+        `Timestamp: ${new Date().toISOString()}`,
+        `ActiveTasks: ${activeCount}`,
+        ...(payload.message ? [`Message: ${payload.message}`] : []),
+      ];
+      await channel.sendCard(makeSystemCard("Cron Heartbeat", lines.join("\n")));
+      return;
+    }
+
+    if (job.actionKind === "router_prompt") {
+      const payload = CliCronRouterPromptPayloadSchema.parse(rawPayload);
+      if (!hasConfiguredLlmKey()) {
+        await channel.sendCard(
+          makeSystemCard(
+            `Cron Skipped (${job.name})`,
+            `No LLM API key configured for prompt: "${payload.prompt}"`,
+          ),
+        );
+        return;
+      }
+      await router.handleMessage(payload.prompt);
+      return;
+    }
+
+    const parsedSpec = CliCronWorkerDispatchPayloadSchema.parse(rawPayload);
+    const taskId = parsedSpec.taskId ?? `${parsedSpec.workerKind}-${randomUUID().slice(0, 8)}`;
+    const record = await supervisor.dispatch({
+      ...parsedSpec,
+      taskId,
+      instructions: parsedSpec.instructions ?? parsedSpec.goal,
+      cwd: parsedSpec.cwd ?? process.cwd(),
+    });
+    await channel.sendCard(
+      LayeredCardSchema.parse({
+        id: randomUUID(),
+        kind: "task",
+        title: `Cron Worker Dispatched (${job.name})`,
+        body: `Dispatched ${record.taskId} [${record.workerKind}]: ${record.goal}`,
+        taskId: record.taskId,
+        status: record.status,
+        provenance: [],
+        createdAt: new Date().toISOString(),
+      }),
+    );
+  }
+
+  const cronScheduler = new CronScheduler({
+    dbPath: path.join(dataDir, "cron.db"),
+    onTrigger: executeCronJob,
+  });
+  if (options.enableCronScheduler) {
+    cronScheduler.start();
   }
 
   const socketClient = new SocketBusClient(supervisor.socketPath);
@@ -553,6 +705,73 @@ export async function createCliRuntime(options: CliChannelOptions = {}): Promise
       return true;
     }
 
+    if (line === "/cron" || line.startsWith("/cron ")) {
+      const arg = line.slice("/cron".length).trim();
+
+      if (arg === "" || arg === "list") {
+        const jobs = cronScheduler.listJobs();
+        const body =
+          jobs.length === 0
+            ? "No cron jobs scheduled."
+            : jobs
+                .map(
+                  (job) =>
+                    `${job.name} [${job.actionKind}] expr="${job.scheduleExpr}" enabled=${job.enabled} next=${job.nextRunAt ?? "none"} last=${job.lastStatus ?? "never"}`,
+                )
+                .join("\n");
+        await channel.sendCard(makeSystemCard("Cron Jobs", body));
+        return true;
+      }
+
+      if (arg.startsWith("add ")) {
+        const parsed = parseCronAddArgs(arg.slice("add ".length));
+        if (!parsed) {
+          await channel.sendCard(makeSystemCard("Usage", "/cron add <name> <expr> <prompt>"));
+          return true;
+        }
+        try {
+          const job = cronScheduler.addJob({
+            name: parsed.name,
+            scheduleExpr: parsed.expr,
+            actionKind: "router_prompt",
+            payload: { prompt: parsed.prompt },
+          });
+          await channel.sendCard(
+            makeSystemCard(
+              "Cron Job Added",
+              `Added ${job.name} (${job.scheduleExpr}), nextRunAt=${job.nextRunAt ?? "none"}`,
+            ),
+          );
+        } catch (err) {
+          await channel.sendCard(
+            makeSystemCard("Cron Add Failed", err instanceof Error ? err.message : String(err)),
+          );
+        }
+        return true;
+      }
+
+      if (arg.startsWith("del ")) {
+        const name = arg.slice("del ".length).trim();
+        if (!name) {
+          await channel.sendCard(makeSystemCard("Usage", "/cron del <name>"));
+          return true;
+        }
+        const removed = cronScheduler.removeJob(name);
+        await channel.sendCard(
+          makeSystemCard(
+            removed ? "Cron Job Deleted" : "Cron Job Not Found",
+            removed ? `Deleted cron job "${name}".` : `No cron job named "${name}".`,
+          ),
+        );
+        return true;
+      }
+
+      await channel.sendCard(
+        makeSystemCard("Usage", "Usage: /cron [list | add <name> <expr> <prompt> | del <name>]"),
+      );
+      return true;
+    }
+
     if (line === "/prompt-budget") {
       const report = router.getSystemPromptBudgetReport();
       await channel.sendCard(
@@ -695,7 +914,7 @@ export async function createCliRuntime(options: CliChannelOptions = {}): Promise
       await channel.sendCard(
         makeSystemCard(
           "No LLM API Key Configured",
-          "Set DEEPSEEK_API_KEY, ANTHROPIC_API_KEY, OPENAI_API_KEY, GEMINI_API_KEY, or OPENROUTER_API_KEY for natural-language Router triage.\nYou can still use /slots, /recap, /tasks, /dream, /prompt-budget, /obelisk <query>, /resume <taskId>, /sedna, /ledger <query>, /dispatch <pi|sedna> <goal>, and /quit.",
+          "Set DEEPSEEK_API_KEY, ANTHROPIC_API_KEY, OPENAI_API_KEY, GEMINI_API_KEY, or OPENROUTER_API_KEY for natural-language Router triage.\nYou can still use /slots, /recap, /tasks, /dream, /cron, /prompt-budget, /obelisk <query>, /resume <taskId>, /sedna, /ledger <query>, /dispatch <pi|sedna> <goal>, and /quit.",
         ),
       );
       return true;
@@ -712,10 +931,12 @@ export async function createCliRuntime(options: CliChannelOptions = {}): Promise
   }
 
   async function close(): Promise<void> {
+    cronScheduler.stop();
     dreamScheduler.stop();
     await router.dispose();
     await socketClient.close();
     await supervisor.stop();
+    cronScheduler.close();
     memory.close();
   }
 
@@ -724,6 +945,7 @@ export async function createCliRuntime(options: CliChannelOptions = {}): Promise
     supervisor,
     router,
     dreamScheduler,
+    cronScheduler,
     startupCatchUpPromise,
     socketClient,
     channel,
@@ -735,6 +957,7 @@ export async function createCliRuntime(options: CliChannelOptions = {}): Promise
 export async function runCli(options: CliChannelOptions = {}): Promise<void> {
   const runtime = await createCliRuntime({
     enableDreamScheduler: true,
+    enableCronScheduler: true,
     ...options,
   });
 
@@ -742,14 +965,14 @@ export async function runCli(options: CliChannelOptions = {}): Promise<void> {
     await runtime.channel.sendCard(
       makeSystemCard(
         "Personal Agent CLI (Offline Triage Mode)",
-        "No LLM API key detected (DEEPSEEK_API_KEY / ANTHROPIC_API_KEY / OPENAI_API_KEY / GEMINI_API_KEY / OPENROUTER_API_KEY).\nCommands available: /slots, /recap, /tasks, /new, /compact, /dream [status|diff|rollback|now], /prompt-budget, /obelisk <query>, /approve <id>, /deny <id>, /resume <id>, /herdr, /sedna, /ledger <query>, /dispatch <pi|sedna|herdr> [agent] <goal>, /quit.",
+        "No LLM API key detected (DEEPSEEK_API_KEY / ANTHROPIC_API_KEY / OPENAI_API_KEY / GEMINI_API_KEY / OPENROUTER_API_KEY).\nCommands available: /slots, /recap, /tasks, /new, /compact, /dream [status|diff|rollback|now], /cron [list|add|del], /prompt-budget, /obelisk <query>, /approve <id>, /deny <id>, /resume <id>, /herdr, /sedna, /ledger <query>, /dispatch <pi|sedna|herdr> [agent] <goal>, /quit.",
       ),
     );
   } else {
     await runtime.channel.sendCard(
       makeSystemCard(
         "Personal Agent CLI Ready",
-        "Commands: /slots, /recap, /tasks, /new, /compact, /dream [status|diff|rollback|now], /prompt-budget, /obelisk <query>, /approve <id>, /deny <id>, /resume <id>, /herdr, /sedna, /ledger <query>, /dispatch <pi|sedna|herdr> [agent] <goal>, /quit.",
+        "Commands: /slots, /recap, /tasks, /new, /compact, /dream [status|diff|rollback|now], /cron [list|add|del], /prompt-budget, /obelisk <query>, /approve <id>, /deny <id>, /resume <id>, /herdr, /sedna, /ledger <query>, /dispatch <pi|sedna|herdr> [agent] <goal>, /quit.",
       ),
     );
   }

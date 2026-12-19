@@ -35,3 +35,23 @@
   3. **SQLite Daily Idempotency Lock**: Prevents duplicate dreaming runs within the same logical day (including `00:00–04:59` catch-ups).
   4. **Idle-Deferral Gate**: Enforces the 10-minute idle threshold before executing scheduled dreaming.
   5. **Transparent Adapter Fallback**: `ObeliskAdapter` degrades cleanly to `L3Ledger` on unavailability or error without interrupting memory reads.
+
+## Phase 3: Daemon, Durable Supervisor, Cron & IM Channels
+
+- **Always-On Daemon (`pa-daemon`)**:
+  - Orchestrates `MemoryStore`, durable `TaskSupervisor`, `ThinRouter`, `DreamScheduler` (with startup missed-day catch-up), `CronScheduler`, `SednaWebhookServer`, and optional IM adapters in a single Node 22 process (`packages/channels/src/daemon.ts`).
+  - Handles `SIGINT`/`SIGTERM` with ordered, idempotent shutdown across timers, HTTP server, IM adapters, Unix Domain Socket client, router session, supervisor, cron DB, and memory DB.
+- **Durable Task Supervisor (`supervisor.db`)**:
+  - Persists task records and event logs via `DurableTaskStore` (`packages/supervisor/src/durable-store.ts`).
+  - Calls `supervisor.recover()` on startup in both `pa-daemon` and CLI: `blocked` tasks are restored into memory so `/approve`, `/deny`, `/resume`, or `handoff_resumed` webhooks can unblock them across restarts; interrupted in-flight tasks are marked `interrupted` cleanly.
+- **Persistent Cron Scheduler (`cron.db`)**:
+  - SQLite-backed `CronScheduler` supporting `every:<N>m`, `every:<N>h`, `daily:HH:MM`, and 5-field cron expressions (`computeNextRunAt`).
+  - Executes `heartbeat`, `router_prompt`, and `worker_dispatch` jobs and records run history in `pa_cron_runs`.
+  - Exposed in the CLI via `/cron [list | add <name> <expr> <prompt> | del <name>]` and `/cron list` in IM adapters.
+- **Signed Webhook Server (`SednaWebhookServer`)**:
+  - Defaults to `127.0.0.1:18790` (enabled when `PA_WEBHOOK_SECRET` is configured).
+  - Serves `GET /health`, `POST /webhooks/sedna` (constant-time HMAC-SHA256 verification via `X-Sedna-Signature-256`, resuming blocked tasks on `handoff_resumed` and broadcasting `[Task]`/`[System]` cards), and `POST /webhooks/feishu` when Feishu is configured.
+- **Zero-Dependency IM Channels**:
+  - `TelegramAdapter`: Uses Node 22 global `fetch` with `getUpdates` polling, fail-closed `allowedChatIds`, `LayeredCard` formatting, and inline Approve/Deny/Resume keyboards.
+  - `FeishuAdapter`: Uses Node 22 global `fetch` with cached `tenant_access_token`, interactive card rendering, `verificationToken` constant-time checks, `url_verification`, `im.message.receive_v1`, and card action callbacks (v1/v2).
+  - Shared daemon inbound command router handles `/approve <id>`, `/deny <id>`, `/resume <id>`, `/tasks`, `/dream status`, `/cron list`, and natural-language prompts via `ThinRouter`.

@@ -1,14 +1,16 @@
 import { execFileSync } from "node:child_process";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { MemoryStore } from "@pa/memory";
-import type { SocketEvent } from "@pa/protocol";
+import type { LayeredCard, SocketEvent } from "@pa/protocol";
 import { ThinRouter } from "@pa/router";
 import { SocketBusClient, TaskSupervisor } from "@pa/supervisor";
 import { type ExecFn, SednaRunner, SednaWorker } from "@pa/workers";
 import { afterEach, describe, expect, it } from "vitest";
 import { createCliRuntime } from "./cli.js";
+import { createDaemonRuntime } from "./daemon.js";
 import { formatLayeredCard } from "./formatter.js";
 
 describe("End-to-End Pipeline (CLI/Router -> T2 Socket -> SednaWorker -> handOff -> L1/L2/L3)", () => {
@@ -328,6 +330,132 @@ describe("End-to-End Pipeline (CLI/Router -> T2 Socket -> SednaWorker -> handOff
       await runtime.close();
       const schedulerInternal = runtime.dreamScheduler as unknown as { timer: unknown };
       expect(schedulerInternal.timer).toBeNull();
+      if (fs.existsSync(sockPath)) {
+        fs.rmSync(sockPath, { force: true });
+      }
+    }
+  });
+
+  it("runs Phase 3 daemon with webhook health/signature verification, cron heartbeat tick, and clean shutdown", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pa-daemon-e2e-"));
+    tempDirs.push(tmpDir);
+
+    const dataDir = path.join(tmpDir, "data");
+    const l0Dir = path.join(dataDir, "l0");
+    fs.mkdirSync(l0Dir, { recursive: true });
+    fs.writeFileSync(path.join(l0Dir, "identity.md"), "# Identity\nDaemon E2E", "utf8");
+    fs.writeFileSync(path.join(l0Dir, "profile.md"), "# Profile\nOwner: Test", "utf8");
+    fs.writeFileSync(path.join(l0Dir, "rules.md"), "# Rules\nKeep L0 safe.", "utf8");
+
+    const webhookSecret = crypto.randomBytes(24).toString("hex");
+    const sockPath = path.join("/tmp", `pa-daemon-e2e-${process.pid}-${Date.now()}.sock`);
+    const emittedCards: LayeredCard[] = [];
+
+    const runtime = await createDaemonRuntime({
+      dataDir,
+      socketPath: sockPath,
+      webhookHost: "127.0.0.1",
+      webhookPort: 0,
+      webhookSecret,
+      enableDreamScheduler: true,
+      enableCronScheduler: true,
+      cronPollIntervalMs: 60_000,
+      onCard: (card) => emittedCards.push(card),
+      dreamGenerator: async () => ({
+        upsertSlots: [],
+        deleteSlots: [],
+        upsertTopics: [],
+        archiveTopics: [],
+        pruneNarrativeIds: [],
+        l0Proposals: [],
+      }),
+    });
+
+    try {
+      expect(runtime.webhookAddress).not.toBeNull();
+      const addr = runtime.webhookAddress;
+      if (!addr) {
+        throw new Error("Expected webhook server address to be bound");
+      }
+      const baseUrl = `http://${addr.host}:${addr.port}`;
+
+      // 1. GET /health returns 200
+      const healthRes = await fetch(`${baseUrl}/health`);
+      expect(healthRes.status).toBe(200);
+      const healthBody = (await healthRes.json()) as { ok: boolean; status: string };
+      expect(healthBody.ok).toBe(true);
+      expect(healthBody.status).toBe("ok");
+
+      // 2. Signed POST /webhooks/sedna returns 200 and emits a card; bad signature returns 401
+      const eventBody = JSON.stringify({
+        eventId: "evt-daemon-e2e-1",
+        eventType: "session_updated",
+        sessionId: "pa-sedna-1",
+        spaceId: "space-e2e",
+        taskId: "sedna-e2e-task",
+        payload: { state: "active" },
+        timestamp: new Date().toISOString(),
+      });
+      const validSig = `sha256=${crypto.createHmac("sha256", webhookSecret).update(eventBody).digest("hex")}`;
+
+      const badSigRes = await fetch(`${baseUrl}/webhooks/sedna`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-sedna-signature-256": `sha256=${"0".repeat(64)}`,
+        },
+        body: eventBody,
+      });
+      expect(badSigRes.status).toBe(401);
+
+      const goodSigRes = await fetch(`${baseUrl}/webhooks/sedna`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-sedna-signature-256": validSig,
+        },
+        body: eventBody,
+      });
+      expect(goodSigRes.status).toBe(200);
+      expect(
+        emittedCards.some(
+          (card) =>
+            card.kind === "task" &&
+            card.taskId === "sedna-e2e-task" &&
+            card.title.includes("session_updated"),
+        ),
+      ).toBe(true);
+
+      // 3. CronScheduler addJob + tick executes a due heartbeat job
+      const addedAt = new Date(Date.now() - 120_000);
+      runtime.cronScheduler.addJob({
+        name: "e2e-heartbeat",
+        scheduleExpr: "every:1m",
+        actionKind: "heartbeat",
+        payload: { message: "daemon-alive" },
+        now: addedAt,
+      });
+      const summaries = await runtime.cronScheduler.tick(new Date());
+      expect(summaries).toHaveLength(1);
+      expect(summaries[0]?.jobName).toBe("e2e-heartbeat");
+      expect(summaries[0]?.status).toBe("completed");
+      expect(
+        emittedCards.some(
+          (card) =>
+            card.kind === "system" &&
+            card.title === "Daemon Heartbeat" &&
+            card.body.includes("daemon-alive"),
+        ),
+      ).toBe(true);
+    } finally {
+      // 4. stop() cleanly closes HTTP server, timers, and DBs without leaking handles
+      await runtime.stop();
+      expect(runtime.webhookServer?.address()).toBeNull();
+      const dreamInternal = runtime.dreamScheduler as unknown as { timer: unknown };
+      const cronInternal = runtime.cronScheduler as unknown as { timer: unknown; closed: boolean };
+      expect(dreamInternal.timer).toBeNull();
+      expect(cronInternal.timer).toBeNull();
+      expect(cronInternal.closed).toBe(true);
       if (fs.existsSync(sockPath)) {
         fs.rmSync(sockPath, { force: true });
       }

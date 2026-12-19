@@ -1,0 +1,803 @@
+#!/usr/bin/env node
+import { randomUUID } from "node:crypto";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+import {
+  DEFAULT_DREAM_IDLE_MINUTES,
+  DEFAULT_DREAM_SCHEDULE_HOUR,
+  DEFAULT_DREAM_SCHEDULE_MINUTE,
+  type DreamPatchGenerator,
+  DreamScheduler,
+  MemoryStore,
+} from "@pa/memory";
+import {
+  type CronJob,
+  type DreamRunRecord,
+  type LayeredCard,
+  LayeredCardSchema,
+  type SednaWebhookEvent,
+  WorkerTaskSpecSchema,
+} from "@pa/protocol";
+import { createDeepSeekDreamPatchGenerator, hasConfiguredLlmKey, ThinRouter } from "@pa/router";
+import { defaultSocketPath, HerdrAdapter, SocketBusClient, TaskSupervisor } from "@pa/supervisor";
+import { HerdrAgentWorker, PiWorker, SednaWorker } from "@pa/workers";
+import { z } from "zod";
+import type {
+  ChannelInboundMessage,
+  FeishuAdapterConfig,
+  TelegramAdapterConfig,
+} from "./adapter.js";
+import { loadDotEnv } from "./cli.js";
+import { CronScheduler } from "./cron-scheduler.js";
+import { FeishuAdapter, type FeishuReceiveIdType } from "./feishu-adapter.js";
+import { TelegramAdapter } from "./telegram-adapter.js";
+import { DEFAULT_WEBHOOK_HOST, SednaWebhookServer } from "./webhook-server.js";
+
+const DEFAULT_WEBHOOK_PORT = 18790;
+
+const RouterPromptPayloadSchema = z.object({
+  prompt: z.string().min(1),
+});
+
+const HeartbeatPayloadSchema = z
+  .object({
+    message: z.string().optional(),
+  })
+  .default({});
+
+const CronWorkerDispatchPayloadSchema = WorkerTaskSpecSchema.extend({
+  taskId: z.string().min(1).optional(),
+  instructions: z.string().min(1).optional(),
+});
+
+export interface DaemonTelegramOptions extends TelegramAdapterConfig {
+  defaultChatId?: string;
+  fetchImpl?: typeof fetch;
+  apiBaseUrl?: string;
+}
+
+export interface DaemonFeishuOptions extends FeishuAdapterConfig {
+  defaultReceiveId?: string;
+  receiveIdType?: FeishuReceiveIdType;
+  fetchImpl?: typeof fetch;
+  apiBaseUrl?: string;
+}
+
+export interface DaemonOptions {
+  dataDir?: string;
+  dbPath?: string;
+  l0Dir?: string;
+  socketPath?: string;
+  webhookHost?: string;
+  webhookPort?: number;
+  webhookSecret?: string;
+  enableDreamScheduler?: boolean;
+  enableCronScheduler?: boolean;
+  cronPollIntervalMs?: number;
+  dreamGenerator?: DreamPatchGenerator;
+  telegram?: DaemonTelegramOptions;
+  feishu?: DaemonFeishuOptions;
+  onCard?: (card: LayeredCard) => void;
+  logger?: (message: string) => void;
+}
+
+export interface DaemonRuntime {
+  memory: MemoryStore;
+  supervisor: TaskSupervisor;
+  router: ThinRouter;
+  dreamScheduler: DreamScheduler;
+  cronScheduler: CronScheduler;
+  webhookServer: SednaWebhookServer | null;
+  webhookAddress: { host: string; port: number } | null;
+  telegram: TelegramAdapter | null;
+  feishu: FeishuAdapter | null;
+  socketClient: SocketBusClient;
+  startupCatchUpPromise?: Promise<DreamRunRecord | null>;
+  recovery: { recoveredBlockedCount: number; markedInterruptedCount: number };
+  handleInboundMessage: (
+    message: ChannelInboundMessage,
+    reply: (card: LayeredCard) => Promise<void>,
+  ) => Promise<void>;
+  stop: () => Promise<void>;
+}
+
+function makeSystemCard(title: string, body: string): LayeredCard {
+  return LayeredCardSchema.parse({
+    id: randomUUID(),
+    kind: "system",
+    title,
+    body,
+    provenance: [],
+    createdAt: new Date().toISOString(),
+  });
+}
+
+function parsePort(raw: string | undefined, fallback: number): number {
+  if (raw === undefined || raw.trim() === "") {
+    return fallback;
+  }
+  const parsed = Number(raw);
+  if (!Number.isInteger(parsed) || parsed < 0 || parsed > 65535) {
+    return fallback;
+  }
+  return parsed;
+}
+
+function parseCsvList(raw: string | undefined): string[] | undefined {
+  if (!raw) {
+    return undefined;
+  }
+  const items = raw
+    .split(",")
+    .map((entry) => entry.trim())
+    .filter((entry) => entry.length > 0);
+  return items.length > 0 ? items : undefined;
+}
+
+function extractChatId(message: ChannelInboundMessage): string | undefined {
+  const chatId = message.metadata?.chatId;
+  return typeof chatId === "string" && chatId.length > 0 ? chatId : undefined;
+}
+
+function parseJsonPayload(raw: string): unknown {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return {};
+  }
+  return JSON.parse(trimmed);
+}
+
+function resolveTelegramOptions(
+  explicit: DaemonTelegramOptions | undefined,
+): DaemonTelegramOptions | null {
+  if (explicit) {
+    return explicit;
+  }
+  const botToken = process.env.TELEGRAM_BOT_TOKEN?.trim();
+  if (!botToken) {
+    return null;
+  }
+  const allowedChatIds = parseCsvList(process.env.TELEGRAM_ALLOWED_CHAT_IDS);
+  const pollingIntervalRaw = process.env.TELEGRAM_POLLING_INTERVAL_MS?.trim();
+  const pollingIntervalMs =
+    pollingIntervalRaw && /^\d+$/.test(pollingIntervalRaw)
+      ? Number.parseInt(pollingIntervalRaw, 10)
+      : undefined;
+  const defaultChatId =
+    process.env.TELEGRAM_CHAT_ID?.trim() ||
+    process.env.TELEGRAM_DEFAULT_CHAT_ID?.trim() ||
+    allowedChatIds?.[0];
+
+  return {
+    botToken,
+    ...(allowedChatIds ? { allowedChatIds } : {}),
+    ...(pollingIntervalMs && pollingIntervalMs > 0 ? { pollingIntervalMs } : {}),
+    ...(defaultChatId ? { defaultChatId } : {}),
+  };
+}
+
+function resolveFeishuOptions(
+  explicit: DaemonFeishuOptions | undefined,
+): DaemonFeishuOptions | null {
+  if (explicit) {
+    return explicit;
+  }
+  const appId = process.env.FEISHU_APP_ID?.trim();
+  const appSecret = process.env.FEISHU_APP_SECRET?.trim();
+  if (!appId || !appSecret) {
+    return null;
+  }
+  const verificationToken = process.env.FEISHU_VERIFICATION_TOKEN?.trim();
+  const encryptKey = process.env.FEISHU_ENCRYPT_KEY?.trim();
+  const defaultReceiveId =
+    process.env.FEISHU_RECEIVE_ID?.trim() || process.env.FEISHU_DEFAULT_RECEIVE_ID?.trim();
+  const receiveIdTypeRaw = process.env.FEISHU_RECEIVE_ID_TYPE?.trim();
+  const receiveIdType: FeishuReceiveIdType | undefined =
+    receiveIdTypeRaw === "chat_id" || receiveIdTypeRaw === "open_id" ? receiveIdTypeRaw : undefined;
+
+  return {
+    appId,
+    appSecret,
+    ...(verificationToken ? { verificationToken } : {}),
+    ...(encryptKey ? { encryptKey } : {}),
+    ...(defaultReceiveId ? { defaultReceiveId } : {}),
+    ...(receiveIdType ? { receiveIdType } : {}),
+  };
+}
+
+function formatTasksBody(supervisor: TaskSupervisor): string {
+  const tasks = supervisor.listTasks();
+  if (tasks.length === 0) {
+    return "No tasks dispatched yet.";
+  }
+  return tasks
+    .map(
+      (t) =>
+        `${t.taskId} [${t.workerKind}] status=${t.status} goal="${t.goal}"${t.blockReason ? ` (${t.blockReason})` : ""}`,
+    )
+    .join("\n");
+}
+
+function formatCronJobsBody(cronScheduler: CronScheduler): string {
+  const jobs = cronScheduler.listJobs();
+  if (jobs.length === 0) {
+    return "No cron jobs scheduled.";
+  }
+  return jobs
+    .map(
+      (job) =>
+        `${job.name} [${job.actionKind}] expr="${job.scheduleExpr}" enabled=${job.enabled} next=${job.nextRunAt ?? "none"} last=${job.lastStatus ?? "never"}`,
+    )
+    .join("\n");
+}
+
+export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<DaemonRuntime> {
+  loadDotEnv(process.cwd());
+
+  const log = options.logger ?? (() => {});
+  const dataDir = options.dataDir ?? path.resolve(process.cwd(), "data");
+  const dbPath = options.dbPath ?? path.join(dataDir, "memory.db");
+  const l0Dir = options.l0Dir ?? path.join(dataDir, "l0");
+  const socketPath = options.socketPath ?? defaultSocketPath("pa-daemon");
+  const supervisorStorePath = path.join(dataDir, "supervisor.db");
+  const cronDbPath = path.join(dataDir, "cron.db");
+
+  const memory = new MemoryStore({ dbPath, l0Dir });
+  const herdr = new HerdrAdapter();
+  const supervisor = new TaskSupervisor({
+    socketPath,
+    ledger: memory.l3,
+    herdr,
+    storePath: supervisorStorePath,
+  });
+  supervisor.registerRunner("pi", new PiWorker());
+  supervisor.registerRunner("sedna", new SednaWorker());
+  supervisor.registerRunner("herdr", new HerdrAgentWorker({ herdr }));
+
+  const recovered = supervisor.recover();
+  await supervisor.start();
+
+  const telegramOpts = resolveTelegramOptions(options.telegram);
+  const feishuOpts = resolveFeishuOptions(options.feishu);
+
+  const telegram = telegramOpts
+    ? new TelegramAdapter({
+        config: {
+          botToken: telegramOpts.botToken,
+          allowedChatIds: telegramOpts.allowedChatIds,
+          webhookUrl: telegramOpts.webhookUrl,
+          webhookSecret: telegramOpts.webhookSecret,
+          pollingIntervalMs: telegramOpts.pollingIntervalMs,
+        },
+        fetchImpl: telegramOpts.fetchImpl,
+        defaultChatId: telegramOpts.defaultChatId,
+        apiBaseUrl: telegramOpts.apiBaseUrl,
+      })
+    : null;
+
+  const feishu = feishuOpts
+    ? new FeishuAdapter({
+        config: {
+          appId: feishuOpts.appId,
+          appSecret: feishuOpts.appSecret,
+          verificationToken: feishuOpts.verificationToken,
+          encryptKey: feishuOpts.encryptKey,
+          webhookPath: feishuOpts.webhookPath,
+        },
+        fetchImpl: feishuOpts.fetchImpl,
+        defaultReceiveId: feishuOpts.defaultReceiveId,
+        receiveIdType: feishuOpts.receiveIdType,
+        apiBaseUrl: feishuOpts.apiBaseUrl,
+      })
+    : null;
+
+  const telegramHasDefaultTarget = Boolean(telegramOpts?.defaultChatId);
+  const feishuHasDefaultTarget = Boolean(feishuOpts?.defaultReceiveId);
+
+  async function broadcastToIm(card: LayeredCard): Promise<void> {
+    const sends: Promise<void>[] = [];
+    if (telegram && telegramHasDefaultTarget) {
+      sends.push(
+        telegram.sendCard(card).catch((err) => {
+          log(`Telegram broadcast error: ${err instanceof Error ? err.message : String(err)}`);
+        }),
+      );
+    }
+    if (feishu && feishuHasDefaultTarget) {
+      sends.push(
+        feishu.sendCard(card).catch((err) => {
+          log(`Feishu broadcast error: ${err instanceof Error ? err.message : String(err)}`);
+        }),
+      );
+    }
+    if (sends.length > 0) {
+      await Promise.all(sends);
+    }
+  }
+
+  async function broadcastCard(card: LayeredCard): Promise<void> {
+    options.onCard?.(card);
+    await broadcastToIm(card);
+  }
+
+  const dreamGenerator = options.dreamGenerator ?? createDeepSeekDreamPatchGenerator();
+  let dreamScheduler!: DreamScheduler;
+
+  const sessionDir = path.join(dataDir, "sessions");
+  const router = new ThinRouter({
+    memory,
+    supervisor,
+    sessionDir,
+    persistSession: true,
+    onActivity: () => {
+      dreamScheduler?.recordUserActivity();
+    },
+    onCard: (card) => {
+      options.onCard?.(card);
+    },
+  });
+
+  dreamScheduler = new DreamScheduler({
+    consolidator: memory.dream,
+    generator: dreamGenerator,
+    hasActiveTasks: () =>
+      supervisor
+        .listTasks()
+        .some((t) => t.status === "running" || t.status === "blocked" || t.status === "queued"),
+    config: {
+      scheduleHour: DEFAULT_DREAM_SCHEDULE_HOUR,
+      scheduleMinute: DEFAULT_DREAM_SCHEDULE_MINUTE,
+      idleMinutes: DEFAULT_DREAM_IDLE_MINUTES,
+    },
+    onRunComplete: (record, ctx) => {
+      if (record.status === "completed") {
+        void broadcastCard(
+          makeSystemCard(
+            ctx.isCatchUp ? "Dream Catch-Up Completed" : "Scheduled Dream Completed",
+            [
+              `RunDate: ${record.runDate}`,
+              `Diff: ${record.diffSummary ?? "none"}`,
+              `ZoneBBytes: ${record.zoneBBytes ?? "n/a"}`,
+            ].join("\n"),
+          ),
+        );
+      }
+    },
+  });
+
+  async function executeCronJob(job: CronJob): Promise<void> {
+    const rawPayload = parseJsonPayload(job.payloadJson);
+
+    if (job.actionKind === "heartbeat") {
+      const payload = HeartbeatPayloadSchema.parse(rawPayload);
+      const activeCount = supervisor
+        .listTasks()
+        .filter(
+          (t) => t.status === "running" || t.status === "blocked" || t.status === "queued",
+        ).length;
+      const lines = [
+        `Job: ${job.name}`,
+        `Timestamp: ${new Date().toISOString()}`,
+        `ActiveTasks: ${activeCount}`,
+      ];
+      if (payload.message) {
+        lines.push(`Message: ${payload.message}`);
+      }
+      await broadcastCard(makeSystemCard("Daemon Heartbeat", lines.join("\n")));
+      return;
+    }
+
+    if (job.actionKind === "router_prompt") {
+      const payload = RouterPromptPayloadSchema.parse(rawPayload);
+      if (!hasConfiguredLlmKey()) {
+        await broadcastCard(
+          makeSystemCard(
+            `Cron Skipped (${job.name})`,
+            `No LLM API key configured for router_prompt: "${payload.prompt}"`,
+          ),
+        );
+        return;
+      }
+      const result = await router.handleMessage(payload.prompt);
+      for (const card of result.cards) {
+        await broadcastToIm(card);
+      }
+      return;
+    }
+
+    const parsedSpec = CronWorkerDispatchPayloadSchema.parse(rawPayload);
+    const taskId = parsedSpec.taskId ?? `${parsedSpec.workerKind}-${randomUUID().slice(0, 8)}`;
+    const record = await supervisor.dispatch({
+      ...parsedSpec,
+      taskId,
+      instructions: parsedSpec.instructions ?? parsedSpec.goal,
+      cwd: parsedSpec.cwd ?? process.cwd(),
+    });
+    await broadcastCard(
+      LayeredCardSchema.parse({
+        id: randomUUID(),
+        kind: "task",
+        title: `Cron Worker Dispatched (${job.name})`,
+        body: `Dispatched ${record.taskId} [${record.workerKind}]: ${record.goal}`,
+        taskId: record.taskId,
+        status: record.status,
+        provenance: [],
+        createdAt: new Date().toISOString(),
+      }),
+    );
+  }
+
+  const cronScheduler = new CronScheduler({
+    dbPath: cronDbPath,
+    onTrigger: executeCronJob,
+    pollIntervalMs: options.cronPollIntervalMs,
+  });
+
+  if (options.enableCronScheduler) {
+    cronScheduler.start(options.cronPollIntervalMs);
+  }
+
+  let startupCatchUpPromise: Promise<DreamRunRecord | null> | undefined;
+  if (options.enableDreamScheduler) {
+    dreamScheduler.start();
+    if (options.dreamGenerator || hasConfiguredLlmKey()) {
+      startupCatchUpPromise = dreamScheduler.runStartupCatchUp().catch(() => null);
+    }
+  }
+
+  async function handleInboundMessage(
+    message: ChannelInboundMessage,
+    reply: (card: LayeredCard) => Promise<void>,
+  ): Promise<void> {
+    dreamScheduler.recordUserActivity();
+    const line = message.text.trim();
+    if (!line) {
+      return;
+    }
+
+    const sendReply = async (card: LayeredCard): Promise<void> => {
+      options.onCard?.(card);
+      await reply(card);
+    };
+
+    if (line.startsWith("/approve ") || line.startsWith("/deny ")) {
+      const isApprove = line.startsWith("/approve ");
+      const taskId = line.slice(isApprove ? "/approve ".length : "/deny ".length).trim();
+      if (!taskId) {
+        await sendReply(
+          makeSystemCard("Usage", isApprove ? "/approve <taskId>" : "/deny <taskId>"),
+        );
+        return;
+      }
+      try {
+        supervisor.resumeTask(taskId, { approved: isApprove });
+        await sendReply(
+          LayeredCardSchema.parse({
+            id: randomUUID(),
+            kind: "task",
+            title: isApprove ? "Task Approved" : "Task Denied",
+            body: `${isApprove ? "Approved" : "Denied"} blocked task ${taskId}.`,
+            taskId,
+            status: "running",
+            provenance: [],
+            createdAt: new Date().toISOString(),
+          }),
+        );
+      } catch (err) {
+        await sendReply(
+          makeSystemCard(
+            isApprove ? "Approve Failed" : "Deny Failed",
+            err instanceof Error ? err.message : String(err),
+          ),
+        );
+      }
+      return;
+    }
+
+    if (line.startsWith("/resume ")) {
+      const taskId = line.slice("/resume ".length).trim();
+      if (!taskId) {
+        await sendReply(makeSystemCard("Usage", "/resume <taskId>"));
+        return;
+      }
+      try {
+        supervisor.resumeTask(taskId);
+        await sendReply(
+          LayeredCardSchema.parse({
+            id: randomUUID(),
+            kind: "task",
+            title: "Task Resumed",
+            body: `Resumed blocked task ${taskId}.`,
+            taskId,
+            status: "running",
+            provenance: [],
+            createdAt: new Date().toISOString(),
+          }),
+        );
+      } catch (err) {
+        await sendReply(
+          makeSystemCard("Resume Failed", err instanceof Error ? err.message : String(err)),
+        );
+      }
+      return;
+    }
+
+    if (line === "/tasks") {
+      await sendReply(
+        LayeredCardSchema.parse({
+          id: randomUUID(),
+          kind: "task",
+          title: "Supervisor Tasks",
+          body: formatTasksBody(supervisor),
+          provenance: [],
+          createdAt: new Date().toISOString(),
+        }),
+      );
+      return;
+    }
+
+    if (line === "/dream" || line === "/dream status") {
+      const status = memory.dream.getStatus();
+      const latest = status.latestRun
+        ? `${status.latestRun.id} (${status.latestRun.status}, mode=${status.latestRun.triggerMode}, diff=${status.latestRun.diffSummary ?? "none"}, zoneB=${status.latestRun.zoneBBytes ?? "n/a"}B)`
+        : "none";
+      await sendReply(
+        makeSystemCard(
+          "Dream Status",
+          [
+            `RunDate: ${status.runDate}`,
+            `CompletedToday: ${status.hasCompletedToday}`,
+            `MissedRunDate: ${status.missedRunDate ?? "none"}`,
+            `HasNewData: ${status.hasNewData}`,
+            `PendingL0Proposals: ${status.pendingL0ProposalCount}`,
+            `LatestRun: ${latest}`,
+          ].join("\n"),
+        ),
+      );
+      return;
+    }
+
+    if (line === "/cron" || line === "/cron list") {
+      await sendReply(makeSystemCard("Cron Jobs", formatCronJobsBody(cronScheduler)));
+      return;
+    }
+
+    if (!hasConfiguredLlmKey()) {
+      await sendReply(
+        makeSystemCard(
+          "No LLM API Key Configured",
+          "Set an LLM API key for natural-language Router triage. Available commands: /approve <id>, /deny <id>, /resume <id>, /tasks, /dream status, /cron list.",
+        ),
+      );
+      return;
+    }
+
+    try {
+      const result = await router.handleMessage(line);
+      for (const card of result.cards) {
+        await reply(card);
+      }
+    } catch (err) {
+      await sendReply(
+        makeSystemCard("Router Error", err instanceof Error ? err.message : String(err)),
+      );
+    }
+  }
+
+  if (telegram) {
+    telegram.onMessage((msg) => {
+      const chatId = extractChatId(msg);
+      return handleInboundMessage(msg, (card) => telegram.sendCard(card, chatId));
+    });
+  }
+
+  if (feishu) {
+    feishu.onMessage((msg) => {
+      const chatId = extractChatId(msg);
+      return handleInboundMessage(msg, (card) => feishu.sendCard(card, chatId));
+    });
+  }
+
+  async function handleSednaWebhookEvent(event: SednaWebhookEvent): Promise<void> {
+    let resumeNote = "";
+    let status: string | undefined;
+
+    if (event.eventType === "handoff_resumed" && event.taskId) {
+      try {
+        supervisor.resumeTask(event.taskId, event.payload);
+        resumeNote = `\nResumed task: ${event.taskId}`;
+        status = "running";
+      } catch (err) {
+        resumeNote = `\nResume skipped: ${err instanceof Error ? err.message : String(err)}`;
+      }
+    }
+
+    const details = [
+      `EventId: ${event.eventId}`,
+      `EventType: ${event.eventType}`,
+      ...(event.taskId ? [`TaskId: ${event.taskId}`] : []),
+      ...(event.sessionId ? [`SessionId: ${event.sessionId}`] : []),
+      ...(event.spaceId ? [`SpaceId: ${event.spaceId}`] : []),
+      ...(event.tabId ? [`TabId: ${event.tabId}`] : []),
+    ].join("\n");
+
+    const card = event.taskId
+      ? LayeredCardSchema.parse({
+          id: randomUUID(),
+          kind: "task",
+          title: `Sedna Webhook (${event.eventType})`,
+          body: `${details}${resumeNote}`,
+          taskId: event.taskId,
+          ...(status ? { status } : {}),
+          provenance: [],
+          createdAt: event.timestamp,
+        })
+      : makeSystemCard(`Sedna Webhook (${event.eventType})`, `${details}${resumeNote}`);
+
+    await broadcastCard(card);
+  }
+
+  const webhookSecret = options.webhookSecret ?? process.env.PA_WEBHOOK_SECRET?.trim();
+  let webhookServer: SednaWebhookServer | null = null;
+  let webhookAddress: { host: string; port: number } | null = null;
+
+  if (webhookSecret) {
+    const webhookHost =
+      options.webhookHost ?? (process.env.PA_WEBHOOK_HOST?.trim() || DEFAULT_WEBHOOK_HOST);
+    const webhookPort =
+      options.webhookPort ?? parsePort(process.env.PA_WEBHOOK_PORT, DEFAULT_WEBHOOK_PORT);
+
+    webhookServer = new SednaWebhookServer({
+      host: webhookHost,
+      port: webhookPort,
+      secret: webhookSecret,
+      onSednaEvent: handleSednaWebhookEvent,
+      ...(feishu ? { onFeishuWebhook: (body) => feishu.handleWebhookEvent(body) } : {}),
+      getHealth: () => ({
+        status: "ok",
+        tasks: supervisor.listTasks().length,
+        cronJobs: cronScheduler.listJobs().length,
+        channels: {
+          telegram: Boolean(telegram),
+          feishu: Boolean(feishu),
+        },
+      }),
+    });
+    webhookAddress = await webhookServer.start();
+  }
+
+  const socketClient = new SocketBusClient(supervisor.socketPath);
+  socketClient.onEvent((event) => {
+    const cards = router.socketEventToCards(event);
+    for (const card of cards) {
+      void broadcastToIm(card);
+    }
+  });
+  await socketClient.connect();
+
+  if (recovered.recoveredBlocked.length > 0) {
+    const lines = recovered.recoveredBlocked.map(
+      (t) =>
+        `- ${t.taskId} [${t.workerKind}] ${t.blockReason ?? "blocked"} — /approve ${t.taskId} | /deny ${t.taskId} | /resume ${t.taskId}`,
+    );
+    await broadcastCard(
+      makeSystemCard(
+        `Recovered ${recovered.recoveredBlocked.length} Blocked Task(s)`,
+        lines.join("\n"),
+      ),
+    );
+  }
+
+  if (telegram) {
+    await telegram.start();
+  }
+  if (feishu) {
+    await feishu.start();
+  }
+
+  let stopPromise: Promise<void> | null = null;
+  function stop(): Promise<void> {
+    if (stopPromise) {
+      return stopPromise;
+    }
+    stopPromise = (async () => {
+      cronScheduler.stop();
+      dreamScheduler.stop();
+      if (webhookServer) {
+        await webhookServer.stop();
+      }
+      if (telegram) {
+        await telegram.stop();
+      }
+      if (feishu) {
+        await feishu.stop();
+      }
+      await socketClient.close();
+      await router.dispose();
+      await supervisor.stop();
+      cronScheduler.close();
+      memory.close();
+    })();
+    return stopPromise;
+  }
+
+  return {
+    memory,
+    supervisor,
+    router,
+    dreamScheduler,
+    cronScheduler,
+    webhookServer,
+    webhookAddress,
+    telegram,
+    feishu,
+    socketClient,
+    startupCatchUpPromise,
+    recovery: {
+      recoveredBlockedCount: recovered.recoveredBlocked.length,
+      markedInterruptedCount: recovered.markedInterrupted.length,
+    },
+    handleInboundMessage,
+    stop,
+  };
+}
+
+export async function runDaemon(options: DaemonOptions = {}): Promise<DaemonRuntime> {
+  const logger = options.logger ?? ((msg: string) => console.log(`[pa-daemon] ${msg}`));
+  const runtime = await createDaemonRuntime({
+    enableDreamScheduler: true,
+    enableCronScheduler: true,
+    ...options,
+    logger,
+  });
+
+  const webhookSummary = runtime.webhookAddress
+    ? `listening on ${runtime.webhookAddress.host}:${runtime.webhookAddress.port}`
+    : "disabled (PA_WEBHOOK_SECRET not set)";
+
+  logger(
+    [
+      "started",
+      `webhook=${webhookSummary}`,
+      `telegram=${runtime.telegram ? "enabled" : "disabled"}`,
+      `feishu=${runtime.feishu ? "enabled" : "disabled"}`,
+      `recoveredBlocked=${runtime.recovery.recoveredBlockedCount}`,
+      `markedInterrupted=${runtime.recovery.markedInterruptedCount}`,
+    ].join(" "),
+  );
+
+  return runtime;
+}
+
+const isMain =
+  typeof process.argv[1] === "string" && import.meta.url === pathToFileURL(process.argv[1]).href;
+
+if (isMain) {
+  runDaemon()
+    .then((runtime) => {
+      let shuttingDown = false;
+      const shutdown = (signal: NodeJS.Signals) => {
+        if (shuttingDown) {
+          return;
+        }
+        shuttingDown = true;
+        console.log(`[pa-daemon] received ${signal}, shutting down...`);
+        runtime
+          .stop()
+          .then(() => {
+            process.exit(0);
+          })
+          .catch((err) => {
+            console.error(err);
+            process.exit(1);
+          });
+      };
+
+      process.on("SIGINT", shutdown);
+      process.on("SIGTERM", shutdown);
+    })
+    .catch((err) => {
+      console.error(err);
+      process.exitCode = 1;
+    });
+}

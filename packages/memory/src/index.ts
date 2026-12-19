@@ -16,6 +16,7 @@ export * from "./l2-compaction.js";
 export * from "./l3-ledger.js";
 export * from "./obelisk-adapter.js";
 export * from "./system-prompt-budget.js";
+export type { Database };
 
 export interface MemoryStoreOptions {
   dbPath: string;

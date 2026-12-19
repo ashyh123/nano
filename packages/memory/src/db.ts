@@ -207,10 +207,14 @@ CREATE TABLE IF NOT EXISTS dream_meta (
 `;
 
 /**
- * Open and initialize the SQLite memory database with WAL mode, foreign keys,
- * and all L1/L2/L3 tables + FTS5 indexes.
+ * Open a general-purpose SQLite database with WAL mode and foreign keys enabled.
+ * Creates parent directories when `dbPath` is not `":memory:"`, and executes `schemaSql` if provided.
  */
-export function openMemoryDb(dbPath: string, options?: { readonly?: boolean }): Database.Database {
+export function openSqliteDb(
+  dbPath: string,
+  schemaSql?: string,
+  options?: { readonly?: boolean },
+): Database.Database {
   const readonly = options?.readonly ?? false;
   if (!readonly && dbPath !== ":memory:") {
     mkdirSync(dirname(dbPath), { recursive: true });
@@ -220,11 +224,21 @@ export function openMemoryDb(dbPath: string, options?: { readonly?: boolean }): 
   if (!readonly) {
     db.pragma("journal_mode = WAL");
     db.pragma("foreign_keys = ON");
-    db.exec(SCHEMA_SQL);
+    if (schemaSql) {
+      db.exec(schemaSql);
+    }
   } else {
     db.pragma("foreign_keys = ON");
   }
   return db;
+}
+
+/**
+ * Open and initialize the SQLite memory database with WAL mode, foreign keys,
+ * and all L1/L2/L3 tables + FTS5 indexes.
+ */
+export function openMemoryDb(dbPath: string, options?: { readonly?: boolean }): Database.Database {
+  return openSqliteDb(dbPath, SCHEMA_SQL, options);
 }
 
 /**
