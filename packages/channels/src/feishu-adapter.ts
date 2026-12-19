@@ -31,6 +31,11 @@ const FeishuTokenResponseSchema = z.object({
 const FeishuApiResponseSchema = z.object({
   code: z.number(),
   msg: z.string().optional(),
+  data: z
+    .object({
+      message_id: z.string().optional(),
+    })
+    .optional(),
 });
 
 const FeishuTextContentSchema = z.object({
@@ -521,6 +526,10 @@ export class FeishuAdapter implements ChannelAdapter {
   }
 
   async sendCard(card: LayeredCard, receiveId?: string): Promise<void> {
+    await this.sendCardWithId(card, receiveId);
+  }
+
+  async sendCardWithId(card: LayeredCard, receiveId?: string): Promise<string | undefined> {
     const targetReceiveId = receiveId ?? this.defaultReceiveId ?? this.lastReceiveId;
     if (!targetReceiveId) {
       throw new Error(
@@ -579,6 +588,54 @@ export class FeishuAdapter implements ChannelAdapter {
         ? (parsed.data.msg ?? `code ${parsed.data.code}`)
         : "invalid body";
       throw new Error(`Feishu sendCard failed: ${this.redactSecret(reason)}`);
+    }
+
+    return parsed.data.data?.message_id;
+  }
+
+  async updateCard(messageId: string, card: LayeredCard): Promise<void> {
+    if (!messageId) {
+      throw new Error("FeishuAdapter.updateCard requires a messageId");
+    }
+
+    const token = await this.getTenantAccessToken();
+    const url = `${this.apiBaseUrl}/open-apis/im/v1/messages/${encodeURIComponent(messageId)}`;
+
+    let response: Response;
+    try {
+      response = await this.fetchImpl(url, {
+        method: "PATCH",
+        headers: {
+          authorization: `Bearer ${token}`,
+          "content-type": "application/json; charset=utf-8",
+        },
+        body: JSON.stringify({
+          content: JSON.stringify(formatFeishuInteractiveCard(card)),
+        }),
+      });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      throw new Error(`Feishu updateCard request failed: ${this.redactSecret(message)}`);
+    }
+
+    if (!response.ok) {
+      throw new Error(`Feishu updateCard HTTP ${response.status}`);
+    }
+
+    let rawJson: unknown;
+    try {
+      rawJson = await response.json();
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      throw new Error(`Feishu updateCard invalid JSON: ${this.redactSecret(message)}`);
+    }
+
+    const parsed = FeishuApiResponseSchema.safeParse(rawJson);
+    if (!parsed.success || parsed.data.code !== 0) {
+      const reason = parsed.success
+        ? (parsed.data.msg ?? `code ${parsed.data.code}`)
+        : "invalid body";
+      throw new Error(`Feishu updateCard failed: ${this.redactSecret(reason)}`);
     }
   }
 

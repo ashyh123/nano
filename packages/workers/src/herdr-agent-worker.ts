@@ -8,10 +8,49 @@ import { HerdrAdapter, type WorkerContext, type WorkerRunner } from "@pa/supervi
 import { collectGitFileTrails, PA_LEDGER_GUIDANCE, sliceTailLines } from "./pi-worker.js";
 import { defaultExec, type ExecFn } from "./sedna-runner.js";
 
+const DEFAULT_PROGRESS_POLL_MS = 2_000;
+
 export interface HerdrAgentWorkerOptions {
   herdr?: HerdrAdapter;
   exec?: ExecFn;
   defaultAgent?: HerdrAgentKind;
+  progressPollMs?: number;
+}
+
+function splitOutputLines(text: string): string[] {
+  const lines = text.split(/\r?\n/);
+  if (lines.length > 0 && lines[lines.length - 1] === "") {
+    lines.pop();
+  }
+  return lines;
+}
+
+function diffHerdrOutput(previous: string, current: string): string {
+  if (!current || current === previous) {
+    return "";
+  }
+  if (!previous) {
+    return current.trim();
+  }
+  if (current.startsWith(previous)) {
+    return current.slice(previous.length).trim();
+  }
+  const prevLines = splitOutputLines(previous);
+  const currLines = splitOutputLines(current);
+  const maxOverlap = Math.min(prevLines.length, currLines.length);
+  for (let overlap = maxOverlap; overlap > 0; overlap--) {
+    let matched = true;
+    for (let i = 0; i < overlap; i++) {
+      if (prevLines[prevLines.length - overlap + i] !== currLines[i]) {
+        matched = false;
+        break;
+      }
+    }
+    if (matched) {
+      return currLines.slice(overlap).join("\n").trim();
+    }
+  }
+  return current.trim();
 }
 
 function sanitizeAgentName(taskId: string, kind: HerdrAgentKind): string {
@@ -27,11 +66,13 @@ export class HerdrAgentWorker implements WorkerRunner {
   private readonly herdr: HerdrAdapter;
   private readonly exec: ExecFn;
   private readonly defaultAgent: HerdrAgentKind;
+  private readonly progressPollMs: number;
 
   constructor(options: HerdrAgentWorkerOptions = {}) {
     this.herdr = options.herdr ?? new HerdrAdapter();
     this.exec = options.exec ?? defaultExec;
     this.defaultAgent = options.defaultAgent ?? "codex";
+    this.progressPollMs = options.progressPollMs ?? DEFAULT_PROGRESS_POLL_MS;
   }
 
   async execute(spec: WorkerTaskSpec, ctx: WorkerContext): Promise<WorkerDoneReceipt> {
@@ -78,11 +119,47 @@ export class HerdrAgentWorker implements WorkerRunner {
       });
       const promptText = `${PA_LEDGER_GUIDANCE}\n\nGoal: ${spec.goal}\n\nInstructions:\n${spec.instructions}`;
 
-      let promptOutput = await this.herdr.promptAgent(
-        agentName,
-        promptText,
-        spec.timeoutMs ?? 120_000,
-      );
+      let promptOutput: string;
+      let pollTimer: ReturnType<typeof setInterval> | undefined;
+      let polling = false;
+      let pollStopped = false;
+      let lastSnapshot = "";
+      if (this.progressPollMs > 0) {
+        pollTimer = setInterval(() => {
+          if (polling || pollStopped) return;
+          polling = true;
+          void this.herdr
+            .readAgent(agentName)
+            .then((snapshot) => {
+              if (pollStopped || !snapshot) return;
+              const delta = diffHerdrOutput(lastSnapshot, snapshot);
+              lastSnapshot = snapshot;
+              if (delta.length > 0) {
+                ctx.emitProgress("output", delta);
+              }
+            })
+            .catch(() => {
+              // Best-effort live progress polling.
+            })
+            .finally(() => {
+              polling = false;
+            });
+        }, this.progressPollMs);
+        pollTimer.unref?.();
+      }
+      try {
+        promptOutput = await this.herdr.promptAgent(
+          agentName,
+          promptText,
+          spec.timeoutMs ?? 120_000,
+        );
+      } finally {
+        pollStopped = true;
+        if (pollTimer !== undefined) {
+          clearInterval(pollTimer);
+          pollTimer = undefined;
+        }
+      }
 
       if (/\bblocked\b/i.test(promptOutput)) {
         ctx.emitBlock({

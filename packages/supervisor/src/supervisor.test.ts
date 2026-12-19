@@ -7,6 +7,7 @@ import { L3Ledger, openMemoryDb } from "@pa/memory";
 import type { SocketEvent } from "@pa/protocol";
 import { afterEach, describe, expect, it } from "vitest";
 import { evaluateActionRisk, requestApprovalIfNeeded } from "./approval.js";
+import { DurableTaskStore } from "./durable-store.js";
 import { createWorktree, removeWorktree } from "./git-worktree.js";
 import { HerdrAdapter } from "./herdr-adapter.js";
 import {
@@ -290,6 +291,87 @@ describe("SocketBus & TaskSupervisor", () => {
     } finally {
       await client.close();
       await supervisor.stop();
+    }
+  });
+
+  it("broadcasts ephemeral UTF-8-truncated progress events over UDS without persisting them", async () => {
+    const socketPath = nextTempSocketPath();
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pa-progress-"));
+    const storePath = path.join(tmpDir, "supervisor.db");
+    cleanupPaths.push(socketPath, tmpDir);
+
+    const store = new DurableTaskStore(storePath);
+    const supervisor = new TaskSupervisor({ socketPath, durableStore: store });
+    const longUtf8 = `${"你".repeat(170)}🚀${"a".repeat(50)}`;
+    expect(Buffer.byteLength(longUtf8, "utf8")).toBeGreaterThan(512);
+
+    supervisor.registerRunner("pi", {
+      async execute(spec, ctx) {
+        ctx.emitProgress("thinking", "");
+        ctx.emitProgress("status", "   \n\t  ");
+        ctx.emitProgress("tool", "  running vitest  ");
+        ctx.emitProgress("output", longUtf8);
+        return {
+          taskId: spec.taskId,
+          workerKind: "pi",
+          status: "completed",
+          summary: "Streamed progress",
+          artifacts: [],
+          verification: { passed: true, evidence: "ok" },
+          fileTrails: [],
+          nextActions: [],
+        };
+      },
+    });
+
+    await supervisor.start();
+    const client = new SocketBusClient(socketPath);
+    const events: SocketEvent[] = [];
+    client.onEvent((ev) => events.push(ev));
+    await client.connect();
+
+    try {
+      await supervisor.dispatch({
+        taskId: "task-progress-1",
+        workerKind: "pi",
+        goal: "Emit progress",
+        instructions: "Stream progress updates",
+      });
+
+      const finalRecord = await supervisor.waitForTask("task-progress-1");
+      expect(finalRecord.status).toBe("completed");
+      await viWaitFor(() => events.some((e) => e.type === "exit"));
+
+      const progressEvents = events.filter((e) => e.type === "progress");
+      expect(progressEvents).toHaveLength(2);
+
+      const first = progressEvents[0];
+      expect(first?.type === "progress" && first.kind).toBe("tool");
+      expect(first?.type === "progress" && first.text).toBe("running vitest");
+      expect(first?.type === "progress" && first.taskId).toBe("task-progress-1");
+      expect(first?.type === "progress" && first.workerKind).toBe("pi");
+
+      const second = progressEvents[1];
+      expect(second?.type === "progress" && second.kind).toBe("output");
+      if (second?.type === "progress") {
+        expect(Buffer.byteLength(second.text, "utf8")).toBeLessThanOrEqual(512);
+        expect(second.text).not.toContain("\uFFFD");
+        expect(longUtf8.startsWith(second.text)).toBe(true);
+        // 170 * 3 = 510 bytes; next char is 4-byte emoji (514 > 512), so it must stop cleanly before emoji.
+        expect(second.text).toBe("你".repeat(170));
+      }
+
+      const persistedEvents = store.listEvents("task-progress-1", 100);
+      expect(persistedEvents.some((ev) => ev.eventType === "progress")).toBe(false);
+      expect(persistedEvents.some((ev) => ev.eventType === "state")).toBe(true);
+      expect(persistedEvents.some((ev) => ev.eventType === "exit")).toBe(true);
+
+      const inspected = await supervisor.inspectTask("task-progress-1");
+      expect(inspected.recentEvents.some((ev) => ev.eventType === "progress")).toBe(false);
+    } finally {
+      await client.close();
+      await supervisor.stop();
+      store.close();
     }
   });
 });

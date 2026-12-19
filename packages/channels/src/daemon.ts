@@ -65,6 +65,7 @@ import {
   type FeishuReceiveIdType,
   type FeishuWsClientFactory,
 } from "./feishu-adapter.js";
+import { TaskProgressTracker } from "./progress-tracker.js";
 import { TelegramAdapter } from "./telegram-adapter.js";
 import { DEFAULT_WEBHOOK_HOST, SednaWebhookServer } from "./webhook-server.js";
 
@@ -343,6 +344,26 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
     : null;
 
   const telegramHasDefaultTarget = Boolean(telegramOpts?.defaultChatId);
+  const progressTracker =
+    feishu && process.env.PA_STREAM_PROGRESS !== "0"
+      ? new TaskProgressTracker({
+          sendCard: async (card) => {
+            const target = feishu.getLastReceiveId() ?? feishuOpts?.defaultReceiveId;
+            if (!target) {
+              return undefined;
+            }
+            return feishu.sendCardWithId(card, target);
+          },
+          updateCard: async (messageId, card) => {
+            await feishu.updateCard(messageId, card);
+          },
+          onError: (err) => {
+            log(
+              `[pa-daemon] progress tracker error: ${err instanceof Error ? err.message : String(err)}`,
+            );
+          },
+        })
+      : null;
 
   async function broadcastToIm(card: LayeredCard): Promise<void> {
     const sends: Promise<void>[] = [];
@@ -1127,6 +1148,20 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
 
   const socketClient = new SocketBusClient(supervisor.socketPath);
   socketClient.onEvent((event) => {
+    if (event.type === "progress") {
+      if (event.workerKind !== "dreaming") {
+        progressTracker?.onProgress(event);
+      }
+      return;
+    }
+    if (event.type === "state" && event.workerKind !== "dreaming") {
+      progressTracker?.onState(event, supervisor.getTask(event.taskId)?.goal);
+    }
+    if (event.type === "block") {
+      if (event.workerKind !== "dreaming") {
+        progressTracker?.onBlock(event);
+      }
+    }
     if (event.type === "block" && event.blockKind === "need_input") {
       const prev = activeNeedInputTaskIds.get(event.taskId) ?? 0;
       activeNeedInputTaskIds.set(event.taskId, prev + 1);
@@ -1158,6 +1193,9 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
         summaryPart && evidencePart && summaryPart !== evidencePart
           ? `${summaryPart} | ${evidencePart}`
           : summaryPart || evidencePart || event.stderr?.trim() || `exitCode=${event.exitCode}`;
+      if (event.workerKind !== "dreaming") {
+        progressTracker?.onExit(event, exitReason);
+      }
       router.recordSupervisorExit(event.taskId, outcome, {
         workerKind: event.workerKind,
         latencyMs: event.durationMs,
@@ -1259,6 +1297,7 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
       return stopPromise;
     }
     stopPromise = (async () => {
+      progressTracker?.close();
       cronScheduler.stop();
       dreamScheduler.stop();
       if (webhookServer) {

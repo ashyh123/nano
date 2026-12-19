@@ -10,6 +10,7 @@ import {
 } from "@mariozechner/pi-coding-agent";
 import {
   type FileTrail,
+  type ProgressKind,
   type WorkerDoneReceipt,
   WorkerDoneReceiptSchema,
   type WorkerMessage,
@@ -22,6 +23,7 @@ import {
   type WorkerContext,
   type WorkerRunner,
 } from "@pa/supervisor";
+import { subscribeSessionProgress } from "./progress.js";
 import { defaultExec, type ExecFn } from "./sedna-runner.js";
 
 const MAX_OUTPUT_BUFFER_CHARS = 32_768;
@@ -89,6 +91,7 @@ export interface PiSessionRunInput {
   onApprovalRequired?: (action: ApprovalAction) => Promise<boolean>;
   onSteeringSubscribe?: (handler: (msg: WorkerMessage) => Promise<void> | void) => void;
   onOutputChunk?: (chunk: string) => void;
+  onProgress?: (kind: ProgressKind, text: string) => void;
 }
 
 export interface PiSessionRunOutput {
@@ -178,17 +181,10 @@ export async function defaultPiSessionRunner(
     followUp?: (text: string) => Promise<void>;
   };
 
-  let unsubscribe: (() => void) | undefined;
-  if (input.onOutputChunk && typeof session.subscribe === "function") {
-    const emitChunk = input.onOutputChunk;
-    unsubscribe = session.subscribe((event) => {
-      if (event.type === "message_update" && event.assistantMessageEvent.type === "text_delta") {
-        emitChunk(event.assistantMessageEvent.delta);
-      } else if (event.type === "tool_execution_start") {
-        emitChunk(`\n[tool:${event.toolName}]\n`);
-      }
-    });
-  }
+  const progressSubscription = subscribeSessionProgress(session, {
+    onOutputChunk: input.onOutputChunk,
+    onProgress: input.onProgress,
+  });
 
   const forwardSteering = async (msg: WorkerMessage): Promise<void> => {
     if (disposed) return;
@@ -298,7 +294,7 @@ export async function defaultPiSessionRunner(
     if (abortListenerAttached && input.signal) {
       input.signal.removeEventListener("abort", onAbort);
     }
-    unsubscribe?.();
+    progressSubscription.dispose();
     session.dispose();
   }
 }
@@ -447,6 +443,7 @@ export class PiWorker implements WorkerRunner {
       },
       onSteeringSubscribe: (handler) => ctx.onSteeringMessage(handler),
       onOutputChunk: appendOutput,
+      onProgress: (kind, text) => ctx.emitProgress(kind, text),
     });
     if (outputBuffer.length === 0 && runOutput.outputText) {
       appendOutput(runOutput.outputText);

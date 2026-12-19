@@ -4,6 +4,8 @@ import {
   type DurableTaskRecord,
   type DurableTaskStatus,
   type ExitEvent,
+  type ProgressEvent,
+  type ProgressKind,
   type StateEvent,
   type WorkerDoneReceipt,
   WorkerDoneReceiptSchema,
@@ -43,6 +45,7 @@ export interface WorkerContext {
   taskId: string;
   emitState: (phase: StateEvent["phase"], summary: string) => void;
   emitBlock: (block: Omit<BlockEvent, "type" | "taskId" | "workerKind" | "timestamp">) => void;
+  emitProgress: (kind: ProgressKind, text: string) => void;
   waitForResume: () => Promise<unknown>;
   askRouter: (question: string, choices?: string[]) => Promise<string>;
   onSteeringMessage: (handler: (msg: WorkerMessage) => Promise<void> | void) => void;
@@ -109,6 +112,7 @@ const MAX_IN_MEMORY_HISTORY = 50;
 const MAX_INSPECT_ITEMS = 10;
 const MAX_INSPECT_OUTPUT_BYTES = 1536;
 const MAX_INSPECT_TOTAL_BYTES = 2048;
+const MAX_PROGRESS_TEXT_BYTES = 512;
 const TERMINAL_TASK_STATUSES = new Set<TaskStatus>([
   "completed",
   "failed",
@@ -811,6 +815,9 @@ export class TaskSupervisor {
         this.durableStore?.appendEvent(event.taskId, event.type, event);
         this.pushInspectEvent(event.taskId, event.type, block.reason, event.timestamp);
       },
+      emitProgress: (kind, text) => {
+        this.emitProgressEvent(spec.taskId, spec.workerKind, kind, text);
+      },
       waitForResume: () => {
         if (state.controller.signal.aborted) {
           return Promise.reject(
@@ -994,6 +1001,31 @@ export class TaskSupervisor {
       event.stderr ? `exit=${event.exitCode}: ${event.stderr}` : `exit=${event.exitCode}`,
       event.timestamp,
     );
+  }
+
+  private emitProgressEvent(
+    taskId: string,
+    workerKind: WorkerKind,
+    kind: ProgressKind,
+    text: string,
+  ): void {
+    const trimmed = text.trim();
+    if (trimmed.length === 0) {
+      return;
+    }
+    const truncated = truncateUtf8Head(trimmed, MAX_PROGRESS_TEXT_BYTES).value;
+    if (truncated.length === 0) {
+      return;
+    }
+    const event: ProgressEvent = {
+      type: "progress",
+      taskId,
+      workerKind,
+      kind,
+      text: truncated,
+      timestamp: new Date().toISOString(),
+    };
+    this.bus.emit(event);
   }
 
   private emitStateEvent(

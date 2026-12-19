@@ -4,7 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { MemoryStore, MemoryWriteBoundError, WriteBudgetTracker } from "@pa/memory";
-import type { LayeredCard, SocketEvent } from "@pa/protocol";
+import type { LayeredCard, ProgressEvent, SocketEvent } from "@pa/protocol";
 import { CalmGuard, ThinRouter } from "@pa/router";
 import { SocketBusClient, TaskSupervisor } from "@pa/supervisor";
 import { type ExecFn, SednaRunner, SednaWorker } from "@pa/workers";
@@ -1785,6 +1785,181 @@ describe("End-to-End Pipeline (CLI/Router -> T2 Socket -> SednaWorker -> handOff
     } finally {
       await daemonRuntime.stop();
       expect(fs.existsSync(daemonSock)).toBe(false);
+    }
+  });
+
+  it("streams live ProgressEvent in CLI (onProgress) and daemon (single Feishu POST + PATCH updates without broadcastToIm spam)", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pa-stream-e2e-"));
+    tempDirs.push(tmpDir);
+
+    const cliDataDir = path.join(tmpDir, "cli-data");
+    const cliL0 = path.join(cliDataDir, "l0");
+    fs.mkdirSync(cliL0, { recursive: true });
+    fs.writeFileSync(path.join(cliL0, "identity.md"), "# Identity\nCLI Stream E2E", "utf8");
+    fs.writeFileSync(path.join(cliL0, "profile.md"), "# Profile\nTest", "utf8");
+    fs.writeFileSync(path.join(cliL0, "rules.md"), "# Rules\nTest", "utf8");
+
+    const cliSock = path.join("/tmp", `pa-cli-stream-${process.pid}-${Date.now()}.sock`);
+    const cliOutputs: string[] = [];
+    const cliProgress: ProgressEvent[] = [];
+
+    const cliRuntime = await createCliRuntime({
+      dataDir: cliDataDir,
+      socketPath: cliSock,
+      color: false,
+      output: (text) => cliOutputs.push(text),
+      onProgress: (ev) => cliProgress.push(ev),
+    });
+
+    try {
+      cliRuntime.supervisor.registerRunner("headless", {
+        async execute(spec, ctx) {
+          ctx.emitProgress("thinking", "planning step");
+          ctx.emitProgress("tool", "npm test");
+          ctx.emitProgress("output", "all green");
+          ctx.emitProgress("status", "finishing");
+          return {
+            taskId: spec.taskId,
+            workerKind: spec.workerKind,
+            status: "completed",
+            summary: "stream cli ok",
+            artifacts: [],
+            verification: { passed: true, evidence: "ok" },
+            fileTrails: [],
+            nextActions: [],
+          };
+        },
+      });
+
+      await cliRuntime.supervisor.dispatch({
+        taskId: "cli-stream-1",
+        workerKind: "headless",
+        goal: "Stream CLI test",
+        instructions: "Emit progress events.",
+      });
+      await cliRuntime.supervisor.waitForTask("cli-stream-1");
+      await new Promise((resolve) => setTimeout(resolve, 60));
+
+      expect(cliProgress.map((p) => p.kind)).toEqual(["thinking", "tool", "output", "status"]);
+      expect(cliOutputs.every((o) => !o.includes("planning step"))).toBe(true);
+    } finally {
+      await cliRuntime.close();
+      if (fs.existsSync(cliSock)) {
+        fs.rmSync(cliSock, { force: true });
+      }
+    }
+
+    const daemonDataDir = path.join(tmpDir, "daemon-data");
+    const daemonL0 = path.join(daemonDataDir, "l0");
+    fs.mkdirSync(daemonL0, { recursive: true });
+    fs.writeFileSync(path.join(daemonL0, "identity.md"), "# Identity\nDaemon Stream E2E", "utf8");
+    fs.writeFileSync(path.join(daemonL0, "profile.md"), "# Profile\nTest", "utf8");
+    fs.writeFileSync(path.join(daemonL0, "rules.md"), "# Rules\nTest", "utf8");
+
+    const daemonSock = path.join("/tmp", `pa-daemon-stream-${process.pid}-${Date.now()}.sock`);
+    const feishuPosts: Array<Record<string, unknown>> = [];
+    const feishuPatches: Array<{ url: string; body: Record<string, unknown> }> = [];
+    const mockFetch: typeof fetch = async (input, init) => {
+      const url = String(input);
+      if (url.endsWith("/open-apis/auth/v3/tenant_access_token/internal")) {
+        return new Response(
+          JSON.stringify({ code: 0, tenant_access_token: "stream-tok", expire: 3600 }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+      if (init?.method === "PATCH") {
+        feishuPatches.push({ url, body });
+        return new Response(JSON.stringify({ code: 0, data: { message_id: "om_stream_e2e" } }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      feishuPosts.push(body);
+      return new Response(JSON.stringify({ code: 0, data: { message_id: "om_stream_e2e" } }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    };
+
+    const daemonRuntime = await createDaemonRuntime({
+      dataDir: daemonDataDir,
+      socketPath: daemonSock,
+      startImAdapters: false,
+      feishu: {
+        appId: "cli_stream_e2e",
+        appSecret: "sec_stream_e2e",
+        defaultReceiveId: "oc_stream_chat",
+        apiBaseUrl: "https://feishu.stream.test",
+        fetchImpl: mockFetch,
+      },
+    });
+
+    try {
+      daemonRuntime.supervisor.registerRunner("headless", {
+        async execute(spec, ctx) {
+          ctx.emitProgress("thinking", "Analyzing repo");
+          ctx.emitProgress("tool", "vitest run");
+          ctx.emitProgress("output", "10 passed");
+          await new Promise((resolve) => setTimeout(resolve, 40));
+          return {
+            taskId: spec.taskId,
+            workerKind: spec.workerKind,
+            status: "completed",
+            summary: "stream daemon ok",
+            artifacts: [],
+            verification: { passed: true, evidence: "10/10" },
+            fileTrails: [],
+            nextActions: [],
+          };
+        },
+      });
+
+      await daemonRuntime.supervisor.dispatch({
+        taskId: "daemon-stream-1",
+        workerKind: "headless",
+        goal: "Run daemon stream check",
+        instructions: "Emit progress and finish.",
+      });
+      await daemonRuntime.supervisor.waitForTask("daemon-stream-1");
+
+      // Wait for async PATCH flush & exit receipt verification
+      const deadline = Date.now() + 2000;
+      while (feishuPatches.length === 0 && Date.now() < deadline) {
+        await new Promise((resolve) => setTimeout(resolve, 15));
+      }
+
+      const progressPosts = feishuPosts.filter((p) =>
+        String(p.content ?? "").includes("正在执行 · headless"),
+      );
+      expect(progressPosts).toHaveLength(1);
+      expect(feishuPatches.length).toBeGreaterThanOrEqual(1);
+      expect(feishuPatches.at(-1)?.url).toBe(
+        "https://feishu.stream.test/open-apis/im/v1/messages/om_stream_e2e",
+      );
+      const finalCard = JSON.parse(String(feishuPatches.at(-1)?.body.content)) as {
+        header?: { title?: { content?: string } };
+        elements?: Array<{ content?: string }>;
+      };
+      expect(finalCard.header?.title?.content).toContain("已完成 · headless");
+      expect(finalCard.elements?.[0]?.content).toContain("Run daemon stream check");
+      expect(finalCard.elements?.[0]?.content).toContain("Analyzing repo");
+      expect(finalCard.elements?.[0]?.content).toContain("vitest run");
+      expect(finalCard.elements?.[0]?.content).toContain("10 passed");
+
+      // No raw progress deltas should have been sent as separate POST messages via broadcastToIm
+      expect(
+        feishuPosts.every(
+          (p) =>
+            !String(p.content ?? "").includes("Analyzing repo") ||
+            String(p.content ?? "").includes("正在执行 · headless"),
+        ),
+      ).toBe(true);
+    } finally {
+      await daemonRuntime.stop();
+      if (fs.existsSync(daemonSock)) {
+        fs.rmSync(daemonSock, { force: true });
+      }
     }
   });
 });

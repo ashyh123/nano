@@ -20,6 +20,8 @@ import {
   LayeredCardSchema,
   type MemoryProvenance,
   MemoryProvenanceSchema,
+  type ProgressEvent,
+  type ProgressKind,
   type RouteOutcome,
   type WorkerInspectResult,
   type WorkerTaskSpec,
@@ -120,6 +122,13 @@ export function parseCronAddArgs(
   return null;
 }
 
+const PROGRESS_ICONS: Record<ProgressKind, string> = {
+  thinking: "💭",
+  tool: "⚙️",
+  output: "📤",
+  status: "ℹ️",
+};
+
 export interface CliChannelOptions {
   dataDir?: string;
   dbPath?: string;
@@ -127,6 +136,7 @@ export interface CliChannelOptions {
   socketPath?: string;
   color?: boolean;
   output?: (text: string) => void;
+  onProgress?: (event: ProgressEvent) => void;
   enableDreamScheduler?: boolean;
   enableCronScheduler?: boolean;
   dreamGenerator?: DreamPatchGenerator;
@@ -762,6 +772,15 @@ export async function createCliRuntime(options: CliChannelOptions = {}): Promise
 
   const socketClient = new SocketBusClient(supervisor.socketPath);
   socketClient.onEvent((event) => {
+    if (event.type === "progress") {
+      if (options.onProgress) {
+        options.onProgress(event);
+      } else if (!options.output) {
+        const icon = PROGRESS_ICONS[event.kind];
+        process.stdout.write(`[progress:${event.taskId}] ${icon} ${event.text}\n`);
+      }
+      return;
+    }
     if (event.type === "block" && event.blockKind === "need_input") {
       void router.tryAutoAnswerNeedInput(event).catch((err) => {
         void channel.sendCard(

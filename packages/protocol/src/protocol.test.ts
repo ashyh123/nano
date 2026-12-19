@@ -3,6 +3,8 @@ import {
   L2RollingRecapSchema,
   LayeredCardSchema,
   MemoryWriteBudgetConfigSchema,
+  ProgressEventSchema,
+  ProgressKindSchema,
   RouteOutcomeSchema,
   RouteTypeSchema,
   RoutingRecordSchema,
@@ -163,5 +165,40 @@ describe("@pa/protocol", () => {
         createdAt: "2026-12-19T12:00:00.000Z",
       }),
     ).toThrow(/240 UTF-8 bytes/);
+  });
+
+  it("validates ProgressKindSchema, ProgressEventSchema, and SocketEventSchema progress events", () => {
+    expect(ProgressKindSchema.options).toEqual(["thinking", "tool", "output", "status"]);
+
+    const progress = ProgressEventSchema.parse({
+      type: "progress",
+      taskId: "task-stream-1",
+      workerKind: "pi",
+      kind: "thinking",
+      text: "Inspecting repository layout",
+      timestamp: "2026-12-19T14:00:00.000Z",
+    });
+    expect(progress.kind).toBe("thinking");
+
+    const socketEvent = SocketEventSchema.parse(progress);
+    expect(socketEvent.type).toBe("progress");
+    if (socketEvent.type === "progress") {
+      expect(socketEvent.taskId).toBe("task-stream-1");
+      expect(socketEvent.workerKind).toBe("pi");
+      expect(socketEvent.text).toBe("Inspecting repository layout");
+    }
+
+    expect(() =>
+      ProgressEventSchema.parse({
+        ...progress,
+        kind: "debug",
+      }),
+    ).toThrow();
+    expect(() =>
+      ProgressEventSchema.parse({
+        ...progress,
+        text: "",
+      }),
+    ).toThrow();
   });
 });

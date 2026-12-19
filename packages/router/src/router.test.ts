@@ -1907,4 +1907,21 @@ describe("ThinRouter", () => {
     await router.handleMessage("继续");
     expect(receivedMessages[1]).toBe("继续");
   });
+
+  it("returns no cards for ephemeral progress socket events", () => {
+    const onCard = vi.fn();
+    const router = new ThinRouter({ memory, supervisor, onCard });
+    const progressEvent: SocketEvent = {
+      type: "progress",
+      taskId: "task-stream-1",
+      workerKind: "pi",
+      kind: "thinking",
+      text: "Inspecting router.ts",
+      timestamp: new Date().toISOString(),
+    };
+
+    const cards = router.socketEventToCards(progressEvent);
+    expect(cards).toEqual([]);
+    expect(onCard).not.toHaveBeenCalled();
+  });
 });

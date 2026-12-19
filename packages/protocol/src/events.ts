@@ -69,6 +69,19 @@ export const WorkerInspectResultSchema = z.object({
 });
 export type WorkerInspectResult = z.infer<typeof WorkerInspectResultSchema>;
 
+export const ProgressKindSchema = z.enum(["thinking", "tool", "output", "status"]);
+export type ProgressKind = z.infer<typeof ProgressKindSchema>;
+
+export const ProgressEventSchema = z.object({
+  type: z.literal("progress"),
+  taskId: z.string().min(1),
+  workerKind: WorkerKindSchema,
+  kind: ProgressKindSchema,
+  text: z.string().min(1),
+  timestamp: z.string().min(1),
+});
+export type ProgressEvent = z.infer<typeof ProgressEventSchema>;
+
 export const ExitEventSchema = z.object({
   type: z.literal("exit"),
   taskId: z.string().min(1),
@@ -84,6 +97,7 @@ export type ExitEvent = z.infer<typeof ExitEventSchema>;
 export const SocketEventSchema = z.discriminatedUnion("type", [
   StateEventSchema,
   BlockEventSchema,
+  ProgressEventSchema,
   ExitEventSchema,
 ]);
 export type SocketEvent = z.infer<typeof SocketEventSchema>;

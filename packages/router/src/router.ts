@@ -2086,6 +2086,10 @@ export class ThinRouter {
       return [card];
     }
 
+    if (event.type === "progress") {
+      return [];
+    }
+
     // exit event
     if (event.receipt) {
       return this.verifyReceipt(event.receipt);

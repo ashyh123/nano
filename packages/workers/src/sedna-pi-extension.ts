@@ -7,6 +7,7 @@ export interface SednaToolsOptions {
   onHandOff?: (handOff: SednaHandoffPayload, sessionId: string) => Promise<unknown>;
   drainSteeringNotes?: () => string[];
   onRunSummary?: (summary: string) => void;
+  onToolAction?: (label: string) => void;
 }
 
 const SednaContextParams = Type.Object({
@@ -78,6 +79,7 @@ export function createSednaTools(
     parameters: SednaRunParams,
     async execute(_toolCallId, params: Static<typeof SednaRunParams>, signal) {
       const sessionId = params.sessionId || options.defaultSessionId || "pa-default";
+      options.onToolAction?.(`调用工具: sedna_run (${sessionId})`);
       const res = await runner.run(sessionId, params.script, {
         timeoutMs: params.timeoutMs,
         reset: params.reset,

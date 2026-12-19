@@ -10,6 +10,7 @@ import {
   type ToolDefinition,
 } from "@mariozechner/pi-coding-agent";
 import {
+  type ProgressKind,
   type WorkerDoneReceipt,
   WorkerDoneReceiptSchema,
   type WorkerMessage,
@@ -22,6 +23,7 @@ import {
   type WorkerRunner,
 } from "@pa/supervisor";
 import { createAskRouterTool, sliceTailLines } from "./pi-worker.js";
+import { subscribeSessionProgress } from "./progress.js";
 import { createSednaTools } from "./sedna-pi-extension.js";
 import { type SednaHandoffPayload, SednaRunner, type SednaRunResult } from "./sedna-runner.js";
 
@@ -40,6 +42,7 @@ export interface SednaAgentRunInput {
   tools: ToolDefinition[];
   signal?: AbortSignal;
   onSteeringSubscribe?: (handler: SednaSteeringHandler) => (() => void) | undefined;
+  onProgress?: (kind: ProgressKind, text: string) => void;
 }
 
 export interface SednaAgentRunOutput {
@@ -236,6 +239,10 @@ export async function defaultSednaAgentRunner(
     followUp?: (text: string) => Promise<void>;
   };
 
+  const progressSubscription = subscribeSessionProgress(session, {
+    onProgress: input.onProgress,
+  });
+
   let unsubscribeSteering: (() => void) | undefined;
   const cleanupSteering = (): void => {
     const unsub = unsubscribeSteering;
@@ -363,6 +370,7 @@ export async function defaultSednaAgentRunner(
     if (abortListenerAttached && input.signal) {
       input.signal.removeEventListener("abort", onAbort);
     }
+    progressSubscription.dispose();
     session.dispose();
   }
 }
@@ -520,6 +528,7 @@ export class SednaWorker implements WorkerRunner {
         defaultSessionId: sessionId,
         drainSteeringNotes,
         onRunSummary: appendSummary,
+        onToolAction: (label) => ctx.emitProgress("tool", label),
         onHandOff: async (handOff) => {
           const spaceId = handOff.spaceId ?? spec.sednaSpace;
           ctx.emitBlock({
@@ -562,6 +571,7 @@ export class SednaWorker implements WorkerRunner {
           skillGuide: loadSednaSkillGuide(spec.cwd),
           tools,
           signal: ctx.signal,
+          onProgress: (kind, text) => ctx.emitProgress(kind, text),
           onSteeringSubscribe: (handler) => {
             liveSteeringHandler = handler;
             if (steeringNotes.length > 0) {
@@ -611,6 +621,7 @@ export class SednaWorker implements WorkerRunner {
 
     const script = this.buildScript(spec);
     ctx.emitState("running", `Executing Sedna workflow in session ${sessionId}`);
+    ctx.emitProgress("tool", `调用工具: sedna_run (${sessionId})`);
 
     const initial = await this.runner.run(sessionId, script, {
       timeoutMs: spec.timeoutMs,
@@ -639,6 +650,7 @@ export class SednaWorker implements WorkerRunner {
         appendSummary(`resume steering notes: ${pendingNotes.join(" | ")}`);
       }
       const verifyScript = this.buildVerifyScript(spec, resumePayload, initial.handOff);
+      ctx.emitProgress("tool", `调用工具: sedna_run (${sessionId})`);
       const followUp = await this.runner.run(sessionId, verifyScript, {
         timeoutMs: spec.timeoutMs,
         signal: ctx.signal,

@@ -8,7 +8,12 @@ import {
   type ToolDefinition,
 } from "@mariozechner/pi-coding-agent";
 import { MemoryStore } from "@pa/memory";
-import { WorkerDoneReceiptSchema, type WorkerMessage, type WorkerTaskSpec } from "@pa/protocol";
+import {
+  type ProgressKind,
+  WorkerDoneReceiptSchema,
+  type WorkerMessage,
+  type WorkerTaskSpec,
+} from "@pa/protocol";
 import { HerdrAdapter, TaskSupervisor, type WorkerContext } from "@pa/supervisor";
 import { describe, expect, it, vi } from "vitest";
 import {
@@ -57,6 +62,7 @@ function makeCtx(overrides: Partial<WorkerContext> = {}): {
   ctx: WorkerContext;
   states: Array<{ phase: string; summary: string }>;
   blocks: Array<Record<string, unknown>>;
+  progressEvents: Array<{ kind: ProgressKind; text: string }>;
   askedQuestions: Array<{ question: string; choices?: string[] }>;
   triggerResume: (payload?: unknown) => void;
   sendSteering: (text: string, mode?: WorkerMessage["mode"]) => Promise<void>;
@@ -64,6 +70,7 @@ function makeCtx(overrides: Partial<WorkerContext> = {}): {
 } {
   const states: Array<{ phase: string; summary: string }> = [];
   const blocks: Array<Record<string, unknown>> = [];
+  const progressEvents: Array<{ kind: ProgressKind; text: string }> = [];
   const askedQuestions: Array<{ question: string; choices?: string[] }> = [];
   const steeringInbox: WorkerMessage[] = [];
   let steeringHandler: ((msg: WorkerMessage) => Promise<void> | void) | undefined;
@@ -83,6 +90,9 @@ function makeCtx(overrides: Partial<WorkerContext> = {}): {
     },
     emitBlock: (block) => {
       blocks.push(block as Record<string, unknown>);
+    },
+    emitProgress: (kind, text) => {
+      progressEvents.push({ kind, text });
     },
     waitForResume: () => resumePromise,
     askRouter: async (question, choices) => {
@@ -109,6 +119,7 @@ function makeCtx(overrides: Partial<WorkerContext> = {}): {
     ctx,
     states,
     blocks,
+    progressEvents,
     askedQuestions,
     triggerResume: (payload?: unknown) => {
       resolveResume?.(payload);
@@ -2028,5 +2039,342 @@ describe("AbortSignal wiring for defaultPiSessionRunner and defaultSednaAgentRun
     } finally {
       piMocks.createAgentSessionImpl = undefined;
     }
+  });
+});
+
+describe("Worker progress streaming", () => {
+  it("PiWorker emits thinking, tool, and output progress events, flushes on exit, and preserves onOutputChunk", async () => {
+    let listener: ((event: unknown) => void) | undefined;
+    let unsubscribed = false;
+
+    piMocks.stubResourceLoader = true;
+    piMocks.createAgentSessionImpl = async () => ({
+      session: {
+        subscribe: (fn: (event: unknown) => void) => {
+          listener = fn;
+          return () => {
+            unsubscribed = true;
+          };
+        },
+        prompt: async () => {
+          listener?.({
+            type: "message_update",
+            message: {},
+            assistantMessageEvent: { type: "thinking_delta", contentIndex: 0, delta: "Analyzing " },
+          });
+          listener?.({
+            type: "message_update",
+            message: {},
+            assistantMessageEvent: { type: "thinking_delta", contentIndex: 0, delta: "problem" },
+          });
+          listener?.({
+            type: "message_end",
+            message: {},
+          });
+          listener?.({
+            type: "tool_execution_start",
+            toolCallId: "tc-1",
+            toolName: "bash",
+            args: { command: "ls" },
+          });
+          listener?.({
+            type: "message_update",
+            message: {},
+            assistantMessageEvent: { type: "text_delta", contentIndex: 0, delta: "Done " },
+          });
+          // Intentionally omit trailing newline and message_end to verify finally flush.
+          listener?.({
+            type: "message_update",
+            message: {},
+            assistantMessageEvent: { type: "text_delta", contentIndex: 0, delta: "streaming" },
+          });
+        },
+        getLastAssistantText: () => "Done streaming",
+        dispose: () => {},
+      },
+    });
+
+    try {
+      const worker = new PiWorker({
+        exec: async () => ({ exitCode: 0, stdout: "false\n", stderr: "" }),
+      });
+      const { ctx, progressEvents, inspect } = makeCtx({ taskId: "pi-progress-1" });
+      const receipt = await worker.execute(
+        {
+          taskId: "pi-progress-1",
+          workerKind: "pi",
+          goal: "Stream progress",
+          instructions: "Emit thinking, tool, and text events",
+          cwd: os.tmpdir(),
+        },
+        ctx,
+      );
+
+      expect(receipt.status).toBe("completed");
+      expect(unsubscribed).toBe(true);
+      expect(progressEvents).toEqual([
+        { kind: "thinking", text: "Analyzing problem" },
+        { kind: "tool", text: "调用工具: bash" },
+        { kind: "output", text: "Done streaming" },
+      ]);
+      // onOutputChunk continues capturing text deltas and tool markers identically.
+      const tail = await inspect(10);
+      expect(tail).toContain("[tool:bash]");
+      expect(tail).toContain("Done streaming");
+    } finally {
+      piMocks.createAgentSessionImpl = undefined;
+      piMocks.stubResourceLoader = false;
+    }
+  });
+
+  it("SednaWorker emits thinking, tool, and output progress events in agentic mode including sedna_run actions", async () => {
+    let listener: ((event: unknown) => void) | undefined;
+    let unsubscribed = false;
+    let sednaRunTool: ToolDefinition | undefined;
+
+    piMocks.createAgentSessionImpl = async (opts: unknown) => {
+      const { customTools } = opts as { customTools?: ToolDefinition[] };
+      sednaRunTool = customTools?.find((t) => t.name === "sedna_run");
+      return {
+        session: {
+          subscribe: (fn: (event: unknown) => void) => {
+            listener = fn;
+            return () => {
+              unsubscribed = true;
+            };
+          },
+          prompt: async () => {
+            listener?.({
+              type: "message_update",
+              message: {},
+              assistantMessageEvent: {
+                type: "thinking_delta",
+                contentIndex: 0,
+                delta: "Planning click\n",
+              },
+            });
+            listener?.({
+              type: "tool_execution_start",
+              toolCallId: "tc-sedna-1",
+              toolName: "sedna_run",
+              args: {},
+            });
+            if (sednaRunTool) {
+              await sednaRunTool.execute(
+                "tc-sedna-1",
+                { sessionId: "pa-sedna-prog-1", script: "return 42;" },
+                undefined,
+                undefined,
+                {} as never,
+              );
+            }
+            listener?.({
+              type: "message_update",
+              message: {},
+              assistantMessageEvent: {
+                type: "text_delta",
+                contentIndex: 0,
+                delta: "Observed 42",
+              },
+            });
+          },
+          getLastAssistantText: () => "Observed 42",
+          dispose: () => {},
+        },
+      };
+    };
+
+    try {
+      const worker = new SednaWorker({
+        runner: new SednaRunner({
+          exec: async () => ({
+            exitCode: 0,
+            stdout: JSON.stringify({ value: 42, logs: [], duration_ms: 5 }),
+            stderr: "",
+          }),
+        }),
+      });
+      const { ctx, progressEvents } = makeCtx({ taskId: "sedna-prog-1" });
+      const receipt = await worker.execute(
+        {
+          taskId: "sedna-prog-1",
+          workerKind: "sedna",
+          goal: "Read value",
+          instructions: "Open the dashboard and read the metric.",
+          cwd: os.tmpdir(),
+        },
+        ctx,
+      );
+
+      expect(receipt.status).toBe("completed");
+      expect(unsubscribed).toBe(true);
+      expect(progressEvents).toEqual([
+        { kind: "thinking", text: "Planning click" },
+        { kind: "tool", text: "调用工具: sedna_run" },
+        { kind: "tool", text: "调用工具: sedna_run (pa-sedna-prog-1)" },
+        { kind: "output", text: "Observed 42" },
+      ]);
+    } finally {
+      piMocks.createAgentSessionImpl = undefined;
+    }
+  });
+
+  it("SednaWorker emits tool progress event on sedna_run in script mode", async () => {
+    const worker = new SednaWorker({
+      runner: new SednaRunner({
+        exec: async () => ({
+          exitCode: 0,
+          stdout: JSON.stringify({ value: "ok", logs: [], duration_ms: 3 }),
+          stderr: "",
+        }),
+      }),
+    });
+    const { ctx, progressEvents } = makeCtx({ taskId: "sedna-script-prog" });
+    const receipt = await worker.execute(
+      {
+        taskId: "sedna-script-prog",
+        workerKind: "sedna",
+        goal: "Run script",
+        instructions: "await orbit.open('https://example.com')",
+      },
+      ctx,
+    );
+
+    expect(receipt.status).toBe("completed");
+    expect(progressEvents).toContainEqual({
+      kind: "tool",
+      text: "调用工具: sedna_run (pa-sedna-script-prog)",
+    });
+  });
+
+  it("HerdrAgentWorker polls readAgent, guards overlapping reads, diffs new lines, and cleans up interval on exit", async () => {
+    let readCalls = 0;
+    let inFlightReads = 0;
+    let maxConcurrentReads = 0;
+    let finishPrompt!: (text: string) => void;
+    let resolveSlowRead: ((text: string) => void) | undefined;
+
+    const snapshots = [
+      "line-1\nline-2\n",
+      "line-1\nline-2\n", // duplicate -> ignored
+      "line-1\nline-2\nline-3\n", // pure append -> line-3
+      "line-2\nline-3\nline-4\n", // scrolled -> line-4
+    ];
+
+    const herdr = new HerdrAdapter({
+      env: { HERDR_ENV: "1" },
+      exec: async (_file, args) => {
+        if (args[0] === "status") {
+          return { stdout: JSON.stringify({ server: { running: true } }), stderr: "" };
+        }
+        if (args[0] === "pane" && args[1] === "split") {
+          return { stdout: JSON.stringify({ result: { pane: { pane_id: "w1:p5" } } }), stderr: "" };
+        }
+        if (args[0] === "agent" && args[1] === "prompt") {
+          const out = await new Promise<string>((resolve) => {
+            finishPrompt = resolve;
+          });
+          return { stdout: out, stderr: "" };
+        }
+        if (args[0] === "agent" && args[1] === "read") {
+          readCalls += 1;
+          inFlightReads += 1;
+          maxConcurrentReads = Math.max(maxConcurrentReads, inFlightReads);
+          try {
+            const idx = readCalls - 1;
+            if (idx === 0) {
+              // Hold the first read longer than the poll interval to verify overlap guard.
+              return {
+                stdout: await new Promise<string>((resolve) => {
+                  resolveSlowRead = resolve;
+                }),
+                stderr: "",
+              };
+            }
+            const next = snapshots[idx] ?? snapshots[snapshots.length - 1] ?? "";
+            return { stdout: next, stderr: "" };
+          } finally {
+            inFlightReads -= 1;
+          }
+        }
+        return { stdout: "", stderr: "" };
+      },
+    });
+
+    const worker = new HerdrAgentWorker({
+      herdr,
+      progressPollMs: 15,
+      exec: async () => ({ exitCode: 0, stdout: "false\n", stderr: "" }),
+    });
+    const { ctx, progressEvents } = makeCtx({ taskId: "herdr-poll-1", worktreePath: "/tmp/wt-hp" });
+
+    const execPromise = worker.execute(
+      {
+        taskId: "herdr-poll-1",
+        workerKind: "herdr",
+        herdrAgent: "codex",
+        goal: "Poll output",
+        instructions: "Run a long command",
+      },
+      ctx,
+    );
+
+    await vi.waitFor(() => {
+      expect(readCalls).toBe(1);
+    });
+    // Wait multiple poll intervals while first read is still blocked.
+    await new Promise((r) => setTimeout(r, 45));
+    expect(readCalls).toBe(1);
+
+    resolveSlowRead?.(snapshots[0] ?? "");
+    await vi.waitFor(() => {
+      expect(progressEvents).toHaveLength(3);
+    });
+
+    expect(maxConcurrentReads).toBe(1);
+    expect(progressEvents).toEqual([
+      { kind: "output", text: "line-1\nline-2" },
+      { kind: "output", text: "line-3" },
+      { kind: "output", text: "line-4" },
+    ]);
+
+    finishPrompt("Done");
+    const receipt = await execPromise;
+    expect(receipt.status).toBe("completed");
+
+    const readsAfterExit = readCalls;
+    await new Promise((r) => setTimeout(r, 60));
+    expect(readCalls).toBe(readsAfterExit);
+  });
+
+  it("HeadlessWorker emits output progress chunks from live process stdout", async () => {
+    const worker = new HeadlessWorker({
+      exec: async () => ({ exitCode: 0, stdout: "false\n", stderr: "" }),
+    });
+    const { ctx, progressEvents } = makeCtx({ taskId: "headless-prog-1" });
+
+    const receipt = await worker.execute(
+      {
+        taskId: "headless-prog-1",
+        workerKind: "headless",
+        goal: "Stream stdout",
+        cwd: os.tmpdir(),
+        instructions: "stream stdout",
+        metadata: {
+          command: process.execPath,
+          args: [
+            "-e",
+            "process.stdout.write('chunk-1\\n'); setTimeout(() => process.stdout.write('tail-no-newline'), 20);",
+          ],
+        },
+      },
+      ctx,
+    );
+
+    expect(receipt.status).toBe("completed");
+    expect(progressEvents.every((e) => e.kind === "output")).toBe(true);
+    const combined = progressEvents.map((e) => e.text).join("\n");
+    expect(combined).toContain("chunk-1");
+    expect(combined).toContain("tail-no-newline");
   });
 });

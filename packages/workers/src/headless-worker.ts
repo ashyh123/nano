@@ -7,6 +7,7 @@ import {
   type WorkerRunner,
 } from "@pa/supervisor";
 import { collectGitFileTrails, sliceTailLines } from "./pi-worker.js";
+import { createProgressBuffer, OUTPUT_FLUSH_CHARS } from "./progress.js";
 import { defaultExec, type ExecFn } from "./sedna-runner.js";
 
 const DEFAULT_MAX_OUTPUT_CHARS = 32_768;
@@ -214,12 +215,18 @@ export class HeadlessWorker implements WorkerRunner {
     const timeoutMs = spec.timeoutMs ?? this.defaultTimeoutMs;
 
     let combinedOutput = "";
+    const outputProgress = createProgressBuffer({
+      kind: "output",
+      emit: (kind, text) => ctx.emitProgress(kind, text),
+      maxChars: OUTPUT_FLUSH_CHARS,
+    });
     const appendOutput = (chunk: string): void => {
       if (!chunk) return;
       combinedOutput += chunk;
       if (combinedOutput.length > this.maxOutputChars) {
         combinedOutput = combinedOutput.slice(-this.maxOutputChars);
       }
+      outputProgress.push(chunk);
     };
     ctx.registerInspector((tailLines) => sliceTailLines(combinedOutput, tailLines));
 
@@ -268,20 +275,26 @@ export class HeadlessWorker implements WorkerRunner {
     }
 
     ctx.emitState("running", `Executing headless command for ${spec.taskId}`);
-    const runResult = parsed.args
-      ? await runWithExecFile(parsed.command, parsed.args, {
-          cwd: workdir,
-          timeoutMs,
-          signal: ctx.signal,
-          onChunk: appendOutput,
-          hasOutput: () => combinedOutput.length > 0,
-        })
-      : await runWithShellSpawn(parsed.command, {
-          cwd: workdir,
-          timeoutMs,
-          signal: ctx.signal,
-          onChunk: appendOutput,
-        });
+    let runResult: CommandRunResult;
+    try {
+      runResult = parsed.args
+        ? await runWithExecFile(parsed.command, parsed.args, {
+            cwd: workdir,
+            timeoutMs,
+            signal: ctx.signal,
+            onChunk: appendOutput,
+            hasOutput: () => combinedOutput.length > 0,
+          })
+        : await runWithShellSpawn(parsed.command, {
+            cwd: workdir,
+            timeoutMs,
+            signal: ctx.signal,
+            onChunk: appendOutput,
+          });
+    } finally {
+      outputProgress.flush();
+      outputProgress.clearTimer();
+    }
 
     ctx.emitState("verifying", `Collecting git file trails in ${workdir}`);
     const fileTrails = await collectGitFileTrails(workdir, this.exec);

@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import type { EventDispatcher } from "@larksuiteoapi/node-sdk";
-import type { LayeredCard } from "@pa/protocol";
+import type { BlockEvent, ExitEvent, LayeredCard, ProgressEvent, StateEvent } from "@pa/protocol";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ChannelInboundMessage } from "./adapter.js";
 import { createDaemonRuntime } from "./daemon.js";
@@ -14,6 +14,7 @@ import {
   formatFeishuPlainText,
   sanitizeFeishuCardMarkdown,
 } from "./feishu-adapter.js";
+import { TaskProgressTracker } from "./progress-tracker.js";
 import { formatTelegramCard, TelegramAdapter } from "./telegram-adapter.js";
 
 function jsonResponse(body: unknown, status = 200): Response {
@@ -1514,5 +1515,347 @@ describe("FeishuAdapter", () => {
       }
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
+  });
+
+  it("supports sendCardWithId and PATCH updateCard with token caching and secret redaction", async () => {
+    const calls: Array<{
+      url: string;
+      method: string;
+      auth: string;
+      contentType: string;
+      body: Record<string, unknown>;
+    }> = [];
+
+    const fetchMock: typeof fetch = async (input, init) => {
+      const url = String(input);
+      if (url.endsWith("/open-apis/auth/v3/tenant_access_token/internal")) {
+        return jsonResponse({
+          code: 0,
+          tenant_access_token: "secret-patch-token-xyz",
+          expire: 3600,
+        });
+      }
+      const headers = new Headers(init?.headers);
+      calls.push({
+        url,
+        method: init?.method ?? "GET",
+        auth: headers.get("authorization") ?? "",
+        contentType: headers.get("content-type") ?? "",
+        body: JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>,
+      });
+      if (init?.method === "POST") {
+        return jsonResponse({ code: 0, data: { message_id: "om_progress_123" } });
+      }
+      return jsonResponse({ code: 0, data: { message_id: "om_progress_123" } });
+    };
+
+    const adapter = new FeishuAdapter({
+      config: { appId: "cli_patch_test", appSecret: "super-secret-feishu-val" },
+      defaultReceiveId: "oc_chat_patch",
+      apiBaseUrl: "https://feishu.test.local",
+      fetchImpl: fetchMock,
+    });
+
+    const msgId = await adapter.sendCardWithId(
+      makeCard({
+        kind: "task",
+        title: "正在执行 · pi",
+        body: "**目标**\n运行测试",
+        status: "running",
+      }),
+    );
+    expect(msgId).toBe("om_progress_123");
+
+    await adapter.updateCard(
+      "om_progress_123",
+      makeCard({
+        kind: "task",
+        title: "已完成 · pi",
+        body: "**目标**\n运行测试\n\n**结果**\n全部通过",
+        status: "completed",
+      }),
+    );
+
+    expect(calls).toHaveLength(2);
+    expect(calls[1]?.method).toBe("PATCH");
+    expect(calls[1]?.url).toBe(
+      "https://feishu.test.local/open-apis/im/v1/messages/om_progress_123",
+    );
+    expect(calls[1]?.auth).toBe("Bearer secret-patch-token-xyz");
+    expect(calls[1]?.contentType).toBe("application/json; charset=utf-8");
+    const patchContent = JSON.parse(String(calls[1]?.body.content)) as Record<string, unknown>;
+    expect(patchContent.header).toMatchObject({
+      template: "purple",
+      title: { tag: "plain_text", content: "已完成 · pi (completed)" },
+    });
+
+    // Missing data.message_id returns undefined cleanly
+    const noIdAdapter = new FeishuAdapter({
+      config: { appId: "cli_noid", appSecret: "sec-noid" },
+      defaultReceiveId: "oc_chat_noid",
+      fetchImpl: async (input) => {
+        if (String(input).endsWith("/tenant_access_token/internal")) {
+          return jsonResponse({ code: 0, tenant_access_token: "tok-noid", expire: 3600 });
+        }
+        return jsonResponse({ code: 0 });
+      },
+    });
+    expect(await noIdAdapter.sendCardWithId(makeCard({ kind: "task" }))).toBeUndefined();
+
+    // Redact secrets on updateCard network, invalid JSON, and API errors
+    const errAdapter = new FeishuAdapter({
+      config: { appId: "cli_err", appSecret: "my-secret-app-key" },
+      fetchImpl: async (input, init) => {
+        if (String(input).endsWith("/tenant_access_token/internal")) {
+          return jsonResponse({
+            code: 0,
+            tenant_access_token: "my-secret-bearer-tok",
+            expire: 3600,
+          });
+        }
+        if (init?.method === "PATCH") {
+          throw new Error("boom with my-secret-app-key and my-secret-bearer-tok");
+        }
+        return jsonResponse({ code: 0 });
+      },
+    });
+    await expect(errAdapter.updateCard("om_1", makeCard({ kind: "task" }))).rejects.toSatisfy(
+      (err: unknown) =>
+        err instanceof Error &&
+        err.message.includes("Feishu updateCard request failed:") &&
+        !err.message.includes("my-secret-app-key") &&
+        !err.message.includes("my-secret-bearer-tok") &&
+        err.message.includes("[REDACTED]"),
+    );
+
+    const apiErrAdapter = new FeishuAdapter({
+      config: { appId: "cli_err2", appSecret: "api-secret-xyz" },
+      fetchImpl: async (input) => {
+        if (String(input).endsWith("/tenant_access_token/internal")) {
+          return jsonResponse({ code: 0, tenant_access_token: "api-tok-xyz", expire: 3600 });
+        }
+        return jsonResponse({ code: 230001, msg: "denied for api-secret-xyz / api-tok-xyz" });
+      },
+    });
+    await expect(apiErrAdapter.updateCard("om_2", makeCard({ kind: "task" }))).rejects.toSatisfy(
+      (err: unknown) =>
+        err instanceof Error &&
+        err.message.includes("Feishu updateCard failed:") &&
+        !err.message.includes("api-secret-xyz") &&
+        !err.message.includes("api-tok-xyz"),
+    );
+  });
+});
+
+describe("TaskProgressTracker", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  function makeState(overrides: Partial<StateEvent> = {}): StateEvent {
+    return {
+      type: "state",
+      taskId: "task-1",
+      workerKind: "pi",
+      phase: "running",
+      summary: "started",
+      timestamp: "2026-12-19T12:00:00.000Z",
+      ...overrides,
+    };
+  }
+
+  function makeProgress(overrides: Partial<ProgressEvent> = {}): ProgressEvent {
+    return {
+      type: "progress",
+      taskId: "task-1",
+      workerKind: "pi",
+      kind: "output",
+      text: "line",
+      timestamp: "2026-12-19T12:00:00.000Z",
+      ...overrides,
+    };
+  }
+
+  function makeBlock(overrides: Partial<BlockEvent> = {}): BlockEvent {
+    return {
+      type: "block",
+      taskId: "task-1",
+      workerKind: "pi",
+      blockKind: "approval_required",
+      reason: "等待用户确认推送",
+      resumeHint: "/approve task-1",
+      timestamp: "2026-12-19T12:00:01.000Z",
+      ...overrides,
+    };
+  }
+
+  function makeExit(overrides: Partial<ExitEvent> = {}): ExitEvent {
+    return {
+      type: "exit",
+      taskId: "task-1",
+      workerKind: "pi",
+      exitCode: 0,
+      durationMs: 1200,
+      timestamp: "2026-12-19T12:00:02.000Z",
+      ...overrides,
+    };
+  }
+
+  it("serializes a single sendCard, throttles updateCard, keeps last 6 tool steps, and caps body <= 2400B", async () => {
+    vi.useFakeTimers();
+    const sent: LayeredCard[] = [];
+    const updated: Array<{ messageId: string; card: LayeredCard }> = [];
+    let resolveCreate!: (id: string | undefined) => void;
+    const createGate = new Promise<string | undefined>((resolve) => {
+      resolveCreate = resolve;
+    });
+
+    const tracker = new TaskProgressTracker({
+      throttleMs: 1500,
+      sendCard: async (card) => {
+        sent.push(card);
+        return createGate;
+      },
+      updateCard: async (messageId, card) => {
+        updated.push({ messageId, card });
+      },
+    });
+
+    tracker.onState(makeState(), "实现流式进度卡片");
+    tracker.onProgress(makeProgress({ kind: "thinking", text: "分析现有适配器结构" }));
+    for (let i = 1; i <= 8; i += 1) {
+      tracker.onProgress(makeProgress({ kind: "tool", text: `步骤-${i}` }));
+    }
+    tracker.onProgress(makeProgress({ kind: "output", text: "输出-初始" }));
+
+    // Even with 10 rapid deltas while sendCard is in-flight, only ONE sendCard is called.
+    expect(sent).toHaveLength(1);
+    expect(tracker.hasMessage("task-1")).toBe(false);
+    expect(sent[0]?.title).toBe("正在执行 · pi");
+    expect(sent[0]?.body).toContain("**目标**\n实现流式进度卡片");
+    expect(sent[0]?.body).toContain("💭 思考过程");
+    expect(sent[0]?.body).not.toContain("⚙️ 执行步骤");
+    expect(sent[0]?.body).not.toContain("📤 实时输出");
+
+    resolveCreate("om_stream_1");
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(tracker.hasMessage("task-1")).toBe(true);
+    expect(updated).toHaveLength(0);
+
+    // Advance past throttleMs -> single coalesced updateCard with latest state
+    await vi.advanceTimersByTimeAsync(1500);
+    expect(updated).toHaveLength(1);
+    expect(updated[0]?.messageId).toBe("om_stream_1");
+    const body = updated[0]?.card.body ?? "";
+    expect(body).toContain("⚙️ 执行步骤");
+    expect(body).not.toContain("步骤-1");
+    expect(body).not.toContain("步骤-2");
+    for (let i = 3; i <= 8; i += 1) {
+      expect(body).toContain(`步骤-${i}`);
+    }
+    expect(body).toContain("输出-初始");
+
+    // Push massive multi-byte Chinese + emoji payloads and assert strict <= 2400B valid UTF-8
+    for (let i = 0; i < 15; i += 1) {
+      tracker.onProgress(
+        makeProgress({
+          kind: "thinking",
+          text: `思考片段-${i}：${"你好世界🚀".repeat(30)}`,
+        }),
+      );
+      tracker.onProgress(
+        makeProgress({
+          kind: "output",
+          text: `日志输出-${i}：${"构建完成✅".repeat(30)}`,
+        }),
+      );
+    }
+    await vi.advanceTimersByTimeAsync(1500);
+    expect(updated).toHaveLength(2);
+    const largeBody = updated[1]?.card.body ?? "";
+    expect(Buffer.byteLength(largeBody, "utf8")).toBeLessThanOrEqual(2400);
+    expect(largeBody).not.toContain("\uFFFD");
+    expect(largeBody).toContain("日志输出-14");
+
+    tracker.close();
+  });
+
+  it("flushes onBlock and onExit immediately into the same messageId (including while create is in-flight) and skips dreaming/fast tasks", async () => {
+    vi.useFakeTimers();
+    const sent: LayeredCard[] = [];
+    const updated: Array<{ messageId: string; card: LayeredCard }> = [];
+    let resolveCreate!: (id: string | undefined) => void;
+
+    const tracker = new TaskProgressTracker({
+      throttleMs: 1500,
+      sendCard: async (card) => {
+        sent.push(card);
+        return new Promise<string | undefined>((resolve) => {
+          resolveCreate = resolve;
+        });
+      },
+      updateCard: async (messageId, card) => {
+        updated.push({ messageId, card });
+      },
+    });
+
+    // Dreaming tasks are completely ignored
+    tracker.onState(makeState({ taskId: "dream-1", workerKind: "dreaming" }), "Dreaming");
+    tracker.onProgress(makeProgress({ taskId: "dream-1", workerKind: "dreaming", text: "hi" }));
+    tracker.onBlock(makeBlock({ taskId: "dream-1", workerKind: "dreaming" }));
+    tracker.onExit(makeExit({ taskId: "dream-1", workerKind: "dreaming" }));
+    expect(sent).toHaveLength(0);
+
+    // Fast task without any progress event does NOT spam an extra card on exit
+    tracker.onState(makeState({ taskId: "fast-1" }), "Quick task");
+    tracker.onExit(makeExit({ taskId: "fast-1" }), "done fast");
+    expect(sent).toHaveLength(0);
+    expect(updated).toHaveLength(0);
+
+    // Active task receives onBlock while createPromise is still in-flight
+    tracker.onState(makeState({ taskId: "t-block" }), "发布版本");
+    tracker.onProgress(makeProgress({ taskId: "t-block", kind: "output", text: "preparing" }));
+    tracker.onBlock(makeBlock({ taskId: "t-block", reason: "需要确认部署" }));
+    expect(sent).toHaveLength(1);
+    expect(updated).toHaveLength(0);
+
+    resolveCreate("om_block_1");
+    await vi.advanceTimersByTimeAsync(0);
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(updated).toHaveLength(1);
+    expect(updated[0]?.messageId).toBe("om_block_1");
+    expect(updated[0]?.card.title).toBe("等待处理 · pi");
+    expect(updated[0]?.card.body).toContain("需要确认部署");
+
+    // Resume clears block reason and updates back to running on next throttle tick
+    tracker.onProgress(makeProgress({ taskId: "t-block", kind: "output", text: "deploying" }));
+    await vi.advanceTimersByTimeAsync(1500);
+    expect(updated).toHaveLength(2);
+    expect(updated[1]?.card.title).toBe("正在执行 · pi");
+    expect(updated[1]?.card.body).not.toContain("需要确认部署");
+
+    // onExit clears any pending timer and immediately flushes terminal state
+    tracker.onProgress(makeProgress({ taskId: "t-block", kind: "output", text: "almost done" }));
+    tracker.onExit(makeExit({ taskId: "t-block", exitCode: 1, stderr: "timeout" }), "部署超时");
+    await vi.advanceTimersByTimeAsync(0);
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(updated).toHaveLength(3);
+    expect(updated[2]?.messageId).toBe("om_block_1");
+    expect(updated[2]?.card.title).toBe("执行失败 · pi");
+    expect(updated[2]?.card.body).toContain("部署超时");
+
+    // Advancing timer does not send a duplicate update after onExit
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(updated).toHaveLength(3);
+    tracker.close();
   });
 });
