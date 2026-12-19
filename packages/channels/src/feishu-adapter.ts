@@ -9,6 +9,7 @@ import {
   type FeishuAdapterConfig,
   FeishuAdapterConfigSchema,
 } from "./adapter.js";
+import { normalizeWebhookPath } from "./webhook-server.js";
 
 const DEFAULT_FEISHU_API_BASE_URL = "https://open.feishu.cn";
 const DEFAULT_TOKEN_EXPIRE_SECONDS = 7200;
@@ -198,6 +199,32 @@ function constantTimeEquals(a: string, b: string): boolean {
   return crypto.timingSafeEqual(bufA, bufB);
 }
 
+function decryptFeishuPayload(
+  encrypted: string,
+  encryptKey: string,
+): { ok: true; value: Record<string, unknown> } | { ok: false; error: string } {
+  try {
+    const key = crypto.createHash("sha256").update(encryptKey, "utf8").digest();
+    const buf = Buffer.from(encrypted, "base64");
+    if (buf.length < 16) {
+      return { ok: false, error: "Encrypted payload too short (< 16 bytes)" };
+    }
+    const iv = buf.subarray(0, 16);
+    const ciphertext = buf.subarray(16);
+    const decipher = crypto.createDecipheriv("aes-256-cbc", key, iv);
+    const plaintext = Buffer.concat([decipher.update(ciphertext), decipher.final()]).toString(
+      "utf8",
+    );
+    const parsed: unknown = JSON.parse(plaintext);
+    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+      return { ok: false, error: "Decrypted payload is not a JSON object" };
+    }
+    return { ok: true, value: parsed as Record<string, unknown> };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : String(err) };
+  }
+}
+
 function extractWebhookToken(payload: unknown): string | undefined {
   if (typeof payload !== "object" || payload === null) {
     return undefined;
@@ -369,6 +396,10 @@ export class FeishuAdapter implements ChannelAdapter {
     return this.connectionMode;
   }
 
+  getWebhookPath(): string {
+    return normalizeWebhookPath(this.config.webhookPath);
+  }
+
   getLastReceiveId(): string | undefined {
     return this.lastReceiveId;
   }
@@ -513,25 +544,42 @@ export class FeishuAdapter implements ChannelAdapter {
       return { status: 400, body: { error: "Invalid webhook payload" } };
     }
 
+    let effectivePayload: unknown = payload;
+    if ("encrypt" in payload && payload.encrypt !== undefined) {
+      if (!this.config.encryptKey) {
+        return { status: 401, body: { error: "Encrypt key is not configured" } };
+      }
+      if (typeof payload.encrypt !== "string" || payload.encrypt.length === 0) {
+        this.reportError("webhook:decrypt", "Invalid encrypted payload");
+        return { status: 400, body: { error: "Failed to decrypt webhook payload" } };
+      }
+      const decrypted = decryptFeishuPayload(payload.encrypt, this.config.encryptKey);
+      if (!decrypted.ok) {
+        this.reportError("webhook:decrypt", decrypted.error);
+        return { status: 400, body: { error: "Failed to decrypt webhook payload" } };
+      }
+      effectivePayload = decrypted.value;
+    }
+
     if (this.connectionMode === "webhook" && !this.config.verificationToken) {
       return { status: 401, body: { error: "Verification token is required in webhook mode" } };
     }
 
     if (this.config.verificationToken !== undefined) {
-      const providedToken = extractWebhookToken(payload);
+      const providedToken = extractWebhookToken(effectivePayload);
       if (!providedToken || !constantTimeEquals(providedToken, this.config.verificationToken)) {
         return { status: 401, body: { error: "Invalid verification token" } };
       }
     }
 
-    const verification = FeishuUrlVerificationSchema.safeParse(payload);
+    const verification = FeishuUrlVerificationSchema.safeParse(effectivePayload);
     if (verification.success) {
       return { status: 200, body: { challenge: verification.data.challenge } };
     }
 
     const asyncAck = this.connectionMode === "webhook";
 
-    const messageEvent = FeishuReceiveMessageEventSchema.safeParse(payload);
+    const messageEvent = FeishuReceiveMessageEventSchema.safeParse(effectivePayload);
     if (messageEvent.success) {
       const { header, event } = messageEvent.data;
       const dispatched = await this.handleReceiveMessageEvent(
@@ -548,7 +596,7 @@ export class FeishuAdapter implements ChannelAdapter {
         : { status: 200, body: { ok: true, ignored: true } };
     }
 
-    const cardActionV2 = FeishuCardActionV2Schema.safeParse(payload);
+    const cardActionV2 = FeishuCardActionV2Schema.safeParse(effectivePayload);
     if (cardActionV2.success) {
       const { header, event } = cardActionV2.data;
       await this.handleCardActionEvent(
@@ -567,7 +615,7 @@ export class FeishuAdapter implements ChannelAdapter {
       return { status: 200, body: { ok: true } };
     }
 
-    const cardActionV1 = FeishuCardActionV1Schema.safeParse(payload);
+    const cardActionV1 = FeishuCardActionV1Schema.safeParse(effectivePayload);
     if (cardActionV1.success) {
       const data = cardActionV1.data;
       await this.handleCardActionEvent(

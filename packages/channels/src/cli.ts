@@ -22,7 +22,6 @@ import {
   MemoryProvenanceSchema,
   type RouteOutcome,
   type WorkerInspectResult,
-  type WorkerKind,
   type WorkerTaskSpec,
   WorkerTaskSpecSchema,
 } from "@pa/protocol";
@@ -67,7 +66,9 @@ const CliCronWorkerDispatchPayloadSchema = WorkerTaskSpecSchema.extend({
   instructions: z.string().min(1).optional(),
 });
 
-function parseCronAddArgs(rawArgs: string): { name: string; expr: string; prompt: string } | null {
+export function parseCronAddArgs(
+  rawArgs: string,
+): { name: string; expr: string; prompt: string } | null {
   const nameMatch = /^(\S+)\s+([\s\S]+)$/.exec(rawArgs.trim());
   if (!nameMatch) {
     return null;
@@ -314,6 +315,189 @@ export function formatRoutesBody(memory: MemoryStore, limit: number): string {
     );
   }
   return lines.join("\n");
+}
+
+export type ParsedDispatchCommand =
+  | { ok: true; spec: WorkerTaskSpec; summarySuffix?: string }
+  | { ok: false; title: string; message: string };
+
+export function parseDispatchArgs(
+  rawRest: string,
+  cwd: string = process.cwd(),
+): ParsedDispatchCommand {
+  const rest = rawRest.trim();
+  const spaceIdx = rest.indexOf(" ");
+  const kind = (spaceIdx === -1 ? rest : rest.slice(0, spaceIdx)).trim();
+
+  if (kind === "dreaming") {
+    const tail = spaceIdx === -1 ? "" : rest.slice(spaceIdx + 1).trim();
+    const force = tail === "force" || tail === "--force";
+    const goal = tail && !force ? tail : "Run dreaming memory consolidation";
+    const taskId = `dreaming-${randomUUID().slice(0, 8)}`;
+    return {
+      ok: true,
+      spec: {
+        taskId,
+        workerKind: "dreaming",
+        goal,
+        instructions: goal,
+        metadata: { triggerMode: "manual", force },
+      },
+      ...(force ? { summarySuffix: " (force=true)" } : {}),
+    };
+  }
+
+  if (spaceIdx === -1) {
+    return {
+      ok: false,
+      title: "Usage",
+      message: "/dispatch <pi|headless|sedna|herdr|dreaming> [gemini|codex|devin|force] <goal>",
+    };
+  }
+
+  let goal = rest.slice(spaceIdx + 1).trim();
+  let herdrAgent: HerdrAgentKind | undefined;
+  if (kind === "herdr") {
+    const nextSpace = goal.indexOf(" ");
+    const maybeAgent = nextSpace === -1 ? goal : goal.slice(0, nextSpace);
+    if (
+      maybeAgent === "gemini" ||
+      maybeAgent === "codex" ||
+      maybeAgent === "devin" ||
+      maybeAgent === "pi" ||
+      maybeAgent === "agy"
+    ) {
+      herdrAgent = maybeAgent;
+      goal = nextSpace === -1 ? "" : goal.slice(nextSpace + 1).trim();
+    }
+    if (!goal) {
+      return {
+        ok: false,
+        title: "Usage",
+        message: "/dispatch herdr <gemini|codex|devin> <goal>",
+      };
+    }
+  }
+
+  if (kind !== "pi" && kind !== "headless" && kind !== "sedna" && kind !== "herdr") {
+    return {
+      ok: false,
+      title: "Invalid Worker",
+      message: `Unsupported workerKind "${kind}". Use "pi", "headless", "sedna", "herdr", or "dreaming".`,
+    };
+  }
+
+  const taskId = `${kind}-${randomUUID().slice(0, 8)}`;
+  return {
+    ok: true,
+    spec: {
+      taskId,
+      workerKind: kind,
+      ...(herdrAgent ? { herdrAgent } : {}),
+      goal,
+      instructions: goal,
+      cwd,
+    },
+  };
+}
+
+export function formatSlotsCard(memory: MemoryStore): LayeredCard {
+  const slots = memory.l1.slots.listSlots();
+  const body =
+    slots.length === 0
+      ? "No L1 state slots set."
+      : slots
+          .map((s) => `${s.key} = ${s.value} (v${s.version}, source=${s.source ?? "none"})`)
+          .join("\n");
+  const provenance: MemoryProvenance[] = slots.map((s) =>
+    MemoryProvenanceSchema.parse({
+      layer: "L1_SLOT",
+      refId: s.key,
+      label: `${s.key}=${s.value}`,
+      timestamp: s.updatedAt,
+    }),
+  );
+  return LayeredCardSchema.parse({
+    id: randomUUID(),
+    kind: "memory",
+    title: "L1 State Slots",
+    body,
+    provenance,
+    createdAt: new Date().toISOString(),
+  });
+}
+
+export function formatRecapBody(memory: MemoryStore): string {
+  const recap = memory.l2.getLatestRecap();
+  if (!recap) {
+    return "No L2 rolling recap recorded yet.";
+  }
+  return [
+    `Goal: ${recap.goal}`,
+    `State: ${recap.state}`,
+    `Decisions: ${recap.decisions.join("; ") || "none"}`,
+    `Artifacts: ${recap.artifacts.join("; ") || "none"}`,
+    `Risks: ${recap.risks.join("; ") || "none"}`,
+    `Next: ${recap.next.join("; ") || "none"}`,
+    `LedgerSession: ${recap.ledgerSessionId}`,
+  ].join("\n");
+}
+
+export function formatTasksBody(supervisor: TaskSupervisor): string {
+  const tasks = supervisor.listTasks();
+  if (tasks.length === 0) {
+    return "No tasks dispatched yet.";
+  }
+  return tasks
+    .map(
+      (t) =>
+        `${t.taskId} [${t.workerKind}] status=${t.status} goal="${t.goal}"${t.blockReason ? ` (${t.blockReason})` : ""}`,
+    )
+    .join("\n");
+}
+
+export function formatCronJobsBody(cronScheduler: CronScheduler): string {
+  const jobs = cronScheduler.listJobs();
+  if (jobs.length === 0) {
+    return "No cron jobs scheduled.";
+  }
+  return jobs
+    .map(
+      (job) =>
+        `${job.name} [${job.actionKind}] expr="${job.scheduleExpr}" enabled=${job.enabled} next=${job.nextRunAt ?? "none"} last=${job.lastStatus ?? "never"}`,
+    )
+    .join("\n");
+}
+
+export function formatPromptBudgetBody(router: ThinRouter): string {
+  const report = router.getSystemPromptBudgetReport();
+  return [
+    `Total: ${report.totalBytes} / ${report.maxTotalBytes} B`,
+    `Zone A (L0): ${report.zoneABytes} / ${report.maxZoneABytes} B (sha256=${report.l0Sha256.slice(0, 12)}...)`,
+    `Zone B (Dreamed): ${report.zoneBBytes} / ${report.maxZoneBBytes} B (evicted=${report.evictedCount})`,
+    `Zone C (Runtime): ${report.zoneCBytes} / ${report.maxZoneCBytes} B`,
+  ].join("\n");
+}
+
+export function formatObeliskSearchCard(
+  query: string,
+  result: Awaited<ReturnType<MemoryStore["obelisk"]["search"]>>,
+): LayeredCard {
+  const body =
+    result.hits.length === 0
+      ? `No Obelisk/L3 hits matched "${query}" (source=${result.source}).`
+      : [
+          `Source: ${result.source}`,
+          ...result.hits.map((h) => `- ${h.id} (${h.createdAt}): ${h.title} — ${h.snippet}`),
+        ].join("\n");
+  return LayeredCardSchema.parse({
+    id: randomUUID(),
+    kind: "memory",
+    title: "Obelisk Search",
+    body,
+    provenance: result.provenance,
+    createdAt: new Date().toISOString(),
+  });
 }
 
 export function formatInspectBody(snapshot: WorkerInspectResult): string {
@@ -676,68 +860,22 @@ export async function createCliRuntime(options: CliChannelOptions = {}): Promise
     }
 
     if (line === "/slots") {
-      const slots = memory.l1.slots.listSlots();
-      const body =
-        slots.length === 0
-          ? "No L1 state slots set."
-          : slots
-              .map((s) => `${s.key} = ${s.value} (v${s.version}, source=${s.source ?? "none"})`)
-              .join("\n");
-      const provenance: MemoryProvenance[] = slots.map((s) =>
-        MemoryProvenanceSchema.parse({
-          layer: "L1_SLOT",
-          refId: s.key,
-          label: `${s.key}=${s.value}`,
-          timestamp: s.updatedAt,
-        }),
-      );
-      await channel.sendCard(
-        LayeredCardSchema.parse({
-          id: randomUUID(),
-          kind: "memory",
-          title: "L1 State Slots",
-          body,
-          provenance,
-          createdAt: new Date().toISOString(),
-        }),
-      );
+      await channel.sendCard(formatSlotsCard(memory));
       return true;
     }
 
     if (line === "/recap") {
-      const recap = memory.l2.getLatestRecap();
-      const body = recap
-        ? [
-            `Goal: ${recap.goal}`,
-            `State: ${recap.state}`,
-            `Decisions: ${recap.decisions.join("; ") || "none"}`,
-            `Artifacts: ${recap.artifacts.join("; ") || "none"}`,
-            `Risks: ${recap.risks.join("; ") || "none"}`,
-            `Next: ${recap.next.join("; ") || "none"}`,
-            `LedgerSession: ${recap.ledgerSessionId}`,
-          ].join("\n")
-        : "No L2 rolling recap recorded yet.";
-      await channel.sendCard(makeSystemCard("L2 Rolling Recap", body));
+      await channel.sendCard(makeSystemCard("L2 Rolling Recap", formatRecapBody(memory)));
       return true;
     }
 
     if (line === "/tasks") {
-      const tasks = supervisor.listTasks();
-      const body =
-        tasks.length === 0
-          ? "No tasks dispatched yet."
-          : tasks
-              .map(
-                (t) =>
-                  `${t.taskId} [${t.workerKind}] status=${t.status} goal="${t.goal}"${t.blockReason ? ` (${t.blockReason})` : ""}`,
-              )
-              .join("\n");
       await channel.sendCard(
         LayeredCardSchema.parse({
           id: randomUUID(),
           kind: "task",
           title: "Supervisor Tasks",
-          body,
+          body: formatTasksBody(supervisor),
           provenance: [],
           createdAt: new Date().toISOString(),
         }),
@@ -1106,17 +1244,7 @@ export async function createCliRuntime(options: CliChannelOptions = {}): Promise
       const arg = line.slice("/cron".length).trim();
 
       if (arg === "" || arg === "list") {
-        const jobs = cronScheduler.listJobs();
-        const body =
-          jobs.length === 0
-            ? "No cron jobs scheduled."
-            : jobs
-                .map(
-                  (job) =>
-                    `${job.name} [${job.actionKind}] expr="${job.scheduleExpr}" enabled=${job.enabled} next=${job.nextRunAt ?? "none"} last=${job.lastStatus ?? "never"}`,
-                )
-                .join("\n");
-        await channel.sendCard(makeSystemCard("Cron Jobs", body));
+        await channel.sendCard(makeSystemCard("Cron Jobs", formatCronJobsBody(cronScheduler)));
         return true;
       }
 
@@ -1180,17 +1308,8 @@ export async function createCliRuntime(options: CliChannelOptions = {}): Promise
     }
 
     if (line === "/prompt-budget") {
-      const report = router.getSystemPromptBudgetReport();
       await channel.sendCard(
-        makeSystemCard(
-          "System Prompt Budget",
-          [
-            `Total: ${report.totalBytes} / ${report.maxTotalBytes} B`,
-            `Zone A (L0): ${report.zoneABytes} / ${report.maxZoneABytes} B (sha256=${report.l0Sha256.slice(0, 12)}...)`,
-            `Zone B (Dreamed): ${report.zoneBBytes} / ${report.maxZoneBBytes} B (evicted=${report.evictedCount})`,
-            `Zone C (Runtime): ${report.zoneCBytes} / ${report.maxZoneCBytes} B`,
-          ].join("\n"),
-        ),
+        makeSystemCard("System Prompt Budget", formatPromptBudgetBody(router)),
       );
       return true;
     }
@@ -1202,23 +1321,7 @@ export async function createCliRuntime(options: CliChannelOptions = {}): Promise
         return true;
       }
       const result = await memory.obelisk.search(query, 10);
-      const body =
-        result.hits.length === 0
-          ? `No Obelisk/L3 hits matched "${query}" (source=${result.source}).`
-          : [
-              `Source: ${result.source}`,
-              ...result.hits.map((h) => `- ${h.id} (${h.createdAt}): ${h.title} — ${h.snippet}`),
-            ].join("\n");
-      await channel.sendCard(
-        LayeredCardSchema.parse({
-          id: randomUUID(),
-          kind: "memory",
-          title: "Obelisk Search",
-          body,
-          provenance: result.provenance,
-          createdAt: new Date().toISOString(),
-        }),
-      );
+      await channel.sendCard(formatObeliskSearchCard(query, result));
       return true;
     }
 
@@ -1253,111 +1356,27 @@ export async function createCliRuntime(options: CliChannelOptions = {}): Promise
     }
 
     if (line === "/dispatch" || line.startsWith("/dispatch ")) {
-      const rest = line.slice("/dispatch".length).trim();
-      const spaceIdx = rest.indexOf(" ");
-      const kind = (spaceIdx === -1 ? rest : rest.slice(0, spaceIdx)).trim() as WorkerKind;
-
-      if (kind === "dreaming") {
-        if (!options.dreamGenerator && !hasConfiguredLlmKey()) {
-          await channel.sendCard(
-            makeSystemCard(
-              "No LLM API Key Configured",
-              "Set DEEPSEEK_API_KEY (or another configured LLM key) to run Dream consolidation.",
-            ),
-          );
-          return true;
-        }
-        const tail = spaceIdx === -1 ? "" : rest.slice(spaceIdx + 1).trim();
-        const force = tail === "force" || tail === "--force";
-        const goal = tail && !force ? tail : "Run dreaming memory consolidation";
-        const taskId = `dreaming-${randomUUID().slice(0, 8)}`;
-        const spec: WorkerTaskSpec = {
-          taskId,
-          workerKind: "dreaming",
-          goal,
-          instructions: goal,
-          metadata: { triggerMode: "manual", force },
-        };
-        let record: Awaited<ReturnType<typeof router.dispatchTask>>;
-        try {
-          record = await router.dispatchTask(spec);
-        } catch (err) {
-          await channel.sendCard(
-            makeSystemCard(
-              "Worker Dispatch Blocked",
-              err instanceof Error ? err.message : String(err),
-            ),
-          );
-          return true;
-        }
-        dispatchedSpecs.set(record.taskId, { ...spec, taskId: record.taskId });
-        await channel.sendCard(
-          LayeredCardSchema.parse({
-            id: randomUUID(),
-            kind: "task",
-            title: "Worker Dispatched",
-            body: `Dispatched ${record.taskId} [dreaming]: ${goal}${force ? " (force=true)" : ""}`,
-            taskId: record.taskId,
-            status: record.status,
-            provenance: [],
-            createdAt: new Date().toISOString(),
-          }),
-        );
+      const parsed = parseDispatchArgs(line.slice("/dispatch".length), process.cwd());
+      if (!parsed.ok) {
+        await channel.sendCard(makeSystemCard(parsed.title, parsed.message));
         return true;
       }
-
-      if (spaceIdx === -1) {
+      if (
+        parsed.spec.workerKind === "dreaming" &&
+        !options.dreamGenerator &&
+        !hasConfiguredLlmKey()
+      ) {
         await channel.sendCard(
           makeSystemCard(
-            "Usage",
-            "/dispatch <pi|headless|sedna|herdr|dreaming> [gemini|codex|devin|force] <goal>",
+            "No LLM API Key Configured",
+            "Set DEEPSEEK_API_KEY (or another configured LLM key) to run Dream consolidation.",
           ),
         );
         return true;
       }
-      let goal = rest.slice(spaceIdx + 1).trim();
-      let herdrAgent: HerdrAgentKind | undefined;
-      if (kind === "herdr") {
-        const nextSpace = goal.indexOf(" ");
-        const maybeAgent = nextSpace === -1 ? goal : goal.slice(0, nextSpace);
-        if (
-          maybeAgent === "gemini" ||
-          maybeAgent === "codex" ||
-          maybeAgent === "devin" ||
-          maybeAgent === "pi" ||
-          maybeAgent === "agy"
-        ) {
-          herdrAgent = maybeAgent;
-          goal = nextSpace === -1 ? "" : goal.slice(nextSpace + 1).trim();
-        }
-        if (!goal) {
-          await channel.sendCard(
-            makeSystemCard("Usage", "/dispatch herdr <gemini|codex|devin> <goal>"),
-          );
-          return true;
-        }
-      }
-      if (kind !== "pi" && kind !== "headless" && kind !== "sedna" && kind !== "herdr") {
-        await channel.sendCard(
-          makeSystemCard(
-            "Invalid Worker",
-            `Unsupported workerKind "${kind}". Use "pi", "headless", "sedna", "herdr", or "dreaming".`,
-          ),
-        );
-        return true;
-      }
-      const taskId = `${kind}-${randomUUID().slice(0, 8)}`;
-      const spec: WorkerTaskSpec = {
-        taskId,
-        workerKind: kind,
-        ...(herdrAgent ? { herdrAgent } : {}),
-        goal,
-        instructions: goal,
-        cwd: process.cwd(),
-      };
       let record: Awaited<ReturnType<typeof router.dispatchTask>>;
       try {
-        record = await router.dispatchTask(spec);
+        record = await router.dispatchTask(parsed.spec);
       } catch (err) {
         await channel.sendCard(
           makeSystemCard(
@@ -1367,13 +1386,13 @@ export async function createCliRuntime(options: CliChannelOptions = {}): Promise
         );
         return true;
       }
-      dispatchedSpecs.set(record.taskId, { ...spec, taskId: record.taskId });
+      dispatchedSpecs.set(record.taskId, { ...parsed.spec, taskId: record.taskId });
       await channel.sendCard(
         LayeredCardSchema.parse({
           id: randomUUID(),
           kind: "task",
           title: "Worker Dispatched",
-          body: `Dispatched ${record.taskId} [${kind}]: ${goal}`,
+          body: `Dispatched ${record.taskId} [${parsed.spec.workerKind}]: ${parsed.spec.goal}${parsed.summarySuffix ?? ""}`,
           taskId: record.taskId,
           status: record.status,
           provenance: [],

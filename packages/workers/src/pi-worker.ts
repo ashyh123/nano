@@ -353,7 +353,9 @@ export async function collectGitFileTrails(
     if (line.length < 4) continue;
     const code = line.slice(0, 2);
     const rawPath = line.slice(3).trim();
-    const filePath = rawPath.includes(" -> ") ? rawPath.split(" -> ").pop()!.trim() : rawPath;
+    const filePath = rawPath.includes(" -> ")
+      ? (rawPath.split(" -> ").pop() ?? "").trim()
+      : rawPath;
     if (!filePath) continue;
 
     const changeType = mapPorcelainStatus(code);

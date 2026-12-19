@@ -777,37 +777,6 @@ export class TopicIndex {
   }
 }
 
-export interface VectorUpsertInput {
-  id: string;
-  content: string;
-  tags?: string[];
-  createdAt: string;
-}
-
-export interface VectorSearchResult {
-  id: string;
-  score: number;
-  content?: string;
-}
-
-export interface SemanticVectorAdapter {
-  upsert(item: VectorUpsertInput): Promise<void> | void;
-  searchWithReconciliation(
-    query: string,
-    limit?: number,
-  ): Promise<VectorSearchResult[]> | VectorSearchResult[];
-}
-
-export class NoopSemanticVectorAdapter implements SemanticVectorAdapter {
-  upsert(_item: VectorUpsertInput): void {
-    // Phase 2 1024d semantic vector expansion hook
-  }
-
-  searchWithReconciliation(_query: string, _limit?: number): VectorSearchResult[] {
-    return [];
-  }
-}
-
 export interface UnifiedRecallOptions {
   limit?: number;
   slotPrefix?: string;
@@ -825,19 +794,13 @@ export class L1RightBrain {
   readonly slots: StateSlots;
   readonly narratives: NarrativeStream;
   readonly topics: TopicIndex;
-  readonly vectorAdapter: SemanticVectorAdapter;
   readonly writeBudget: MemoryWriteBudgetConfig;
 
-  constructor(
-    db: Database.Database,
-    vectorAdapter: SemanticVectorAdapter = new NoopSemanticVectorAdapter(),
-    writeBudget?: Partial<MemoryWriteBudgetConfig>,
-  ) {
+  constructor(db: Database.Database, writeBudget?: Partial<MemoryWriteBudgetConfig>) {
     this.writeBudget = resolveWriteBudgetConfig(writeBudget);
     this.slots = new StateSlots(db, this.writeBudget);
     this.narratives = new NarrativeStream(db, this.writeBudget);
     this.topics = new TopicIndex(db);
-    this.vectorAdapter = vectorAdapter;
   }
 
   recall(query: string, opts?: UnifiedRecallOptions): UnifiedRecallResult {

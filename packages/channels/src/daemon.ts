@@ -41,13 +41,21 @@ import type {
 } from "./adapter.js";
 import {
   findDreamRunFromExit,
+  formatCronJobsBody,
   formatDreamDiffBody,
   formatDreamProposalsBody,
   formatDreamStatusBody,
   formatInspectBody,
+  formatObeliskSearchCard,
+  formatPromptBudgetBody,
+  formatRecapBody,
   formatRoutesBody,
+  formatSlotsCard,
+  formatTasksBody,
   loadDotEnv,
   mapExitEventToRouteOutcome,
+  parseCronAddArgs,
+  parseDispatchArgs,
   parseRoutesLimit,
 } from "./cli.js";
 import { CronScheduler } from "./cron-scheduler.js";
@@ -241,6 +249,7 @@ function resolveFeishuOptions(
   }
   const verificationToken = process.env.FEISHU_VERIFICATION_TOKEN?.trim();
   const encryptKey = process.env.FEISHU_ENCRYPT_KEY?.trim();
+  const webhookPath = process.env.FEISHU_WEBHOOK_PATH?.trim();
   const defaultReceiveId =
     process.env.FEISHU_RECEIVE_ID?.trim() || process.env.FEISHU_DEFAULT_RECEIVE_ID?.trim();
   const receiveIdTypeRaw = process.env.FEISHU_RECEIVE_ID_TYPE?.trim();
@@ -256,35 +265,10 @@ function resolveFeishuOptions(
     connectionMode,
     ...(verificationToken ? { verificationToken } : {}),
     ...(encryptKey ? { encryptKey } : {}),
+    ...(webhookPath ? { webhookPath } : {}),
     ...(defaultReceiveId ? { defaultReceiveId } : {}),
     ...(receiveIdType ? { receiveIdType } : {}),
   };
-}
-
-function formatTasksBody(supervisor: TaskSupervisor): string {
-  const tasks = supervisor.listTasks();
-  if (tasks.length === 0) {
-    return "No tasks dispatched yet.";
-  }
-  return tasks
-    .map(
-      (t) =>
-        `${t.taskId} [${t.workerKind}] status=${t.status} goal="${t.goal}"${t.blockReason ? ` (${t.blockReason})` : ""}`,
-    )
-    .join("\n");
-}
-
-function formatCronJobsBody(cronScheduler: CronScheduler): string {
-  const jobs = cronScheduler.listJobs();
-  if (jobs.length === 0) {
-    return "No cron jobs scheduled.";
-  }
-  return jobs
-    .map(
-      (job) =>
-        `${job.name} [${job.actionKind}] expr="${job.scheduleExpr}" enabled=${job.enabled} next=${job.nextRunAt ?? "none"} last=${job.lastStatus ?? "never"}`,
-    )
-    .join("\n");
 }
 
 export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<DaemonRuntime> {
@@ -724,6 +708,50 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
       return;
     }
 
+    if (line === "/slots") {
+      await sendReply(formatSlotsCard(memory));
+      return;
+    }
+
+    if (line === "/recap") {
+      await sendReply(makeSystemCard("L2 Rolling Recap", formatRecapBody(memory)));
+      return;
+    }
+
+    if (line === "/new") {
+      await router.newSession();
+      await sendReply(makeSystemCard("New Session", "Started a fresh persistent Router session."));
+      return;
+    }
+
+    if (line === "/compact") {
+      const compacted = await router.triggerAutoCompaction();
+      if (compacted) {
+        await reply(makeSystemCard("Session Compacted", "Triggered Router session compaction."));
+      } else {
+        await sendReply(
+          makeSystemCard("Compaction Skipped", "No active Pi session to compact yet."),
+        );
+      }
+      return;
+    }
+
+    if (line === "/prompt-budget") {
+      await sendReply(makeSystemCard("System Prompt Budget", formatPromptBudgetBody(router)));
+      return;
+    }
+
+    if (line === "/obelisk" || line.startsWith("/obelisk ")) {
+      const query = line.slice("/obelisk".length).trim();
+      if (!query) {
+        await sendReply(makeSystemCard("Usage", "/obelisk <query>"));
+        return;
+      }
+      const result = await memory.obelisk.search(query, 10);
+      await sendReply(formatObeliskSearchCard(query, result));
+      return;
+    }
+
     if (line === "/tasks") {
       await sendReply(
         LayeredCardSchema.parse({
@@ -869,8 +897,107 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
       return;
     }
 
-    if (line === "/cron" || line === "/cron list") {
-      await sendReply(makeSystemCard("Cron Jobs", formatCronJobsBody(cronScheduler)));
+    if (line === "/cron" || line.startsWith("/cron ")) {
+      const arg = line.slice("/cron".length).trim();
+
+      if (arg === "" || arg === "list") {
+        await sendReply(makeSystemCard("Cron Jobs", formatCronJobsBody(cronScheduler)));
+        return;
+      }
+
+      if (arg.startsWith("add ")) {
+        const parsed = parseCronAddArgs(arg.slice("add ".length));
+        if (!parsed) {
+          await sendReply(makeSystemCard("Usage", "/cron add <name> <expr> <prompt>"));
+          return;
+        }
+        try {
+          const job = cronScheduler.addJob({
+            name: parsed.name,
+            scheduleExpr: parsed.expr,
+            actionKind: "router_prompt",
+            payload: { prompt: parsed.prompt },
+          });
+          await sendReply(
+            makeSystemCard(
+              "Cron Job Added",
+              `Added ${job.name} (${job.scheduleExpr}), nextRunAt=${job.nextRunAt ?? "none"}`,
+            ),
+          );
+        } catch (err) {
+          await sendReply(
+            makeSystemCard("Cron Add Failed", err instanceof Error ? err.message : String(err)),
+          );
+        }
+        return;
+      }
+
+      if (arg.startsWith("del ")) {
+        const name = arg.slice("del ".length).trim();
+        if (!name) {
+          await sendReply(makeSystemCard("Usage", "/cron del <name>"));
+          return;
+        }
+        const removed = cronScheduler.removeJob(name);
+        await sendReply(
+          makeSystemCard(
+            removed ? "Cron Job Deleted" : "Cron Job Not Found",
+            removed ? `Deleted cron job "${name}".` : `No cron job named "${name}".`,
+          ),
+        );
+        return;
+      }
+
+      await sendReply(
+        makeSystemCard("Usage", "Usage: /cron [list | add <name> <expr> <prompt> | del <name>]"),
+      );
+      return;
+    }
+
+    if (line === "/dispatch" || line.startsWith("/dispatch ")) {
+      const parsed = parseDispatchArgs(line.slice("/dispatch".length), process.cwd());
+      if (!parsed.ok) {
+        await sendReply(makeSystemCard(parsed.title, parsed.message));
+        return;
+      }
+      if (
+        parsed.spec.workerKind === "dreaming" &&
+        !options.dreamGenerator &&
+        !hasConfiguredLlmKey()
+      ) {
+        await sendReply(
+          makeSystemCard(
+            "No LLM API Key Configured",
+            "Set DEEPSEEK_API_KEY (or another configured LLM key) to run Dream consolidation.",
+          ),
+        );
+        return;
+      }
+      let record: Awaited<ReturnType<typeof router.dispatchTask>>;
+      try {
+        record = await router.dispatchTask(parsed.spec);
+      } catch (err) {
+        await sendReply(
+          makeSystemCard(
+            "Worker Dispatch Blocked",
+            err instanceof Error ? err.message : String(err),
+          ),
+        );
+        return;
+      }
+      dispatchedSpecs.set(record.taskId, { ...parsed.spec, taskId: record.taskId });
+      await sendReply(
+        LayeredCardSchema.parse({
+          id: randomUUID(),
+          kind: "task",
+          title: "Worker Dispatched",
+          body: `Dispatched ${record.taskId} [${parsed.spec.workerKind}]: ${parsed.spec.goal}${parsed.summarySuffix ?? ""}`,
+          taskId: record.taskId,
+          status: record.status,
+          provenance: [],
+          createdAt: new Date().toISOString(),
+        }),
+      );
       return;
     }
 
@@ -878,7 +1005,7 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
       await sendReply(
         makeSystemCard(
           "No LLM API Key Configured",
-          "Set an LLM API key for natural-language Router triage. Available commands: /approve <id>, /deny <id>, /resume <id> [answer...], /msg <id> <text>, /inspect <id>, /tasks, /routes [limit], /dream [status|diff|rollback|now|proposals|approve|reject], /cron list.",
+          "Set an LLM API key for natural-language Router triage. Available commands: /slots, /recap, /new, /compact, /prompt-budget, /obelisk <query>, /approve <id>, /deny <id>, /resume <id> [answer...], /msg <id> <text>, /inspect <id>, /tasks, /routes [limit], /dream [status|diff|rollback|now|proposals|approve|reject], /cron [list|add|del], /dispatch <pi|headless|sedna|herdr|dreaming> [agent|force] <goal>.",
         ),
       );
       return;
@@ -977,7 +1104,10 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
       secret: webhookSecret,
       onSednaEvent: handleSednaWebhookEvent,
       ...(feishu && feishu.getConnectionMode() === "webhook"
-        ? { onFeishuWebhook: (body) => feishu.handleWebhookEvent(body) }
+        ? {
+            feishuWebhookPath: feishu.getWebhookPath(),
+            onFeishuWebhook: (body) => feishu.handleWebhookEvent(body),
+          }
         : {}),
       getHealth: () => ({
         status: "ok",

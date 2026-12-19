@@ -42,7 +42,10 @@ function parseArgs(argv: string[]): ParsedArgs {
   let help = false;
 
   for (let i = 0; i < argv.length; i++) {
-    const arg = argv[i]!;
+    const arg = argv[i];
+    if (arg === undefined) {
+      continue;
+    }
     if (arg === "--json") {
       json = true;
     } else if (arg === "-h" || arg === "--help") {

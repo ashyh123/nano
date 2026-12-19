@@ -32,16 +32,14 @@ export interface LoadL0Options {
 
 function resolveDefaultBootstrapDir(): string {
   const moduleDir = dirname(fileURLToPath(import.meta.url));
-  const candidates = [
-    resolve(moduleDir, "../../../data.example/l0"),
-    resolve(process.cwd(), "data.example/l0"),
-  ];
+  const fallback = resolve(moduleDir, "../../../data.example/l0");
+  const candidates = [fallback, resolve(process.cwd(), "data.example/l0")];
   for (const candidate of candidates) {
     if (existsSync(candidate)) {
       return candidate;
     }
   }
-  return candidates[0]!;
+  return fallback;
 }
 
 /**

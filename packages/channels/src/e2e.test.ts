@@ -1638,4 +1638,153 @@ describe("End-to-End Pipeline (CLI/Router -> T2 Socket -> SednaWorker -> handOff
       expect(fs.existsSync(daemonSock)).toBe(false);
     }
   });
+
+  it("provides full CLI <-> daemon command parity (/new, /compact, /slots, /recap, /prompt-budget, /obelisk, /cron add|del, /dispatch)", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pa-daemon-parity-e2e-"));
+    tempDirs.push(tmpDir);
+
+    const dataDir = path.join(tmpDir, "data");
+    const l0Dir = path.join(dataDir, "l0");
+    fs.mkdirSync(l0Dir, { recursive: true });
+    fs.writeFileSync(path.join(l0Dir, "identity.md"), "# Identity\nDaemon Parity E2E", "utf8");
+    fs.writeFileSync(path.join(l0Dir, "profile.md"), "# Profile\nOwner: Test", "utf8");
+    fs.writeFileSync(path.join(l0Dir, "rules.md"), "# Rules\nKeep L0 safe.", "utf8");
+
+    const daemonSock = path.join("/tmp", `pa-parity-daemon-${process.pid}-${Date.now()}.sock`);
+    const daemonRuntime = await createDaemonRuntime({
+      dataDir,
+      socketPath: daemonSock,
+      startImAdapters: false,
+      enableDreamScheduler: false,
+      enableCronScheduler: false,
+      calmGuard: new CalmGuard({ failureThreshold: 2, cooldownMs: 60_000 }),
+    });
+
+    const replies: LayeredCard[] = [];
+    const sendDaemon = (text: string) =>
+      daemonRuntime.handleInboundMessage(
+        {
+          id: crypto.randomUUID(),
+          channel: "telegram",
+          senderId: "u-parity",
+          text,
+          receivedAt: new Date().toISOString(),
+        },
+        async (card) => {
+          replies.push(card);
+        },
+      );
+
+    try {
+      // Seed L1 slot, L2 recap, and L3 session
+      daemonRuntime.memory.l1.slots.setSlot("editor", "zed", "user");
+      daemonRuntime.memory.l2.recordCompaction({
+        sessionId: "sess-parity-1",
+        channel: "daemon",
+        transcriptJsonl: '{"role":"user","text":"zed parity notes"}\n',
+        recap: {
+          goal: "Ship daemon parity",
+          decisions: ["Reuse shared CLI helpers"],
+          state: "In progress",
+          artifacts: ["daemon.ts"],
+          risks: [],
+          next: ["Run vitest"],
+        },
+      });
+      daemonRuntime.memory.l3.appendSession({
+        id: "sess-parity-obelisk",
+        channel: "daemon",
+        transcriptJsonl: '{"role":"user","text":"zed parity notes"}\n',
+        summary: "Zed parity notes",
+      });
+
+      // /slots
+      await sendDaemon("/slots");
+      expect(replies.at(-1)?.kind).toBe("memory");
+      expect(replies.at(-1)?.title).toBe("L1 State Slots");
+      expect(replies.at(-1)?.body).toContain("editor = zed");
+      expect(replies.at(-1)?.provenance[0]?.layer).toBe("L1_SLOT");
+
+      // /recap
+      await sendDaemon("/recap");
+      expect(replies.at(-1)?.title).toBe("L2 Rolling Recap");
+      expect(replies.at(-1)?.body).toContain("Ship daemon parity");
+      expect(replies.at(-1)?.body).toContain("sess-parity-1");
+
+      // /prompt-budget
+      await sendDaemon("/prompt-budget");
+      expect(replies.at(-1)?.title).toBe("System Prompt Budget");
+      expect(replies.at(-1)?.body).toContain("16384 B");
+
+      // /obelisk <query>
+      await sendDaemon("/obelisk");
+      expect(replies.at(-1)?.title).toBe("Usage");
+      await sendDaemon("/obelisk zed");
+      expect(replies.at(-1)?.kind).toBe("memory");
+      expect(replies.at(-1)?.title).toBe("Obelisk Search");
+      expect(replies.at(-1)?.body).toMatch(/Source: (obelisk|l3_fallback)/);
+
+      // /new and /compact
+      await sendDaemon("/new");
+      expect(replies.at(-1)?.title).toBe("New Session");
+      await sendDaemon("/compact");
+      expect(replies.at(-1)?.title).toBe("Compaction Skipped");
+
+      // /cron add, /cron list, /cron del
+      await sendDaemon('/cron add daily-digest "0 9 * * *" summarize inbox');
+      expect(replies.at(-1)?.title).toBe("Cron Job Added");
+      await sendDaemon("/cron list");
+      expect(replies.at(-1)?.body).toContain("daily-digest");
+      expect(replies.at(-1)?.body).toContain("0 9 * * *");
+      await sendDaemon("/cron del daily-digest");
+      expect(replies.at(-1)?.title).toBe("Cron Job Deleted");
+      await sendDaemon("/cron del missing-job");
+      expect(replies.at(-1)?.title).toBe("Cron Job Not Found");
+
+      // /dispatch routes through router.dispatchTask -> routing_records & CalmGuard circuit breaker
+      daemonRuntime.supervisor.registerRunner("headless", {
+        async execute(spec) {
+          return {
+            taskId: spec.taskId,
+            workerKind: spec.workerKind,
+            status: "completed",
+            summary: `ran:${spec.goal}`,
+            artifacts: [],
+            verification: { passed: true, evidence: "daemon-ok" },
+            fileTrails: [],
+            nextActions: [],
+          };
+        },
+      });
+      await sendDaemon("/dispatch invalid-kind hello");
+      expect(replies.at(-1)?.title).toBe("Invalid Worker");
+
+      await sendDaemon("/dispatch headless run smoke check");
+      const dispatchCard = replies.at(-1);
+      expect(dispatchCard?.title).toBe("Worker Dispatched");
+      expect(dispatchCard?.body).toContain("[headless]: run smoke check");
+      const taskId = dispatchCard?.taskId;
+      expect(taskId).toBeDefined();
+      if (!taskId) {
+        throw new Error("Expected taskId on Worker Dispatched card");
+      }
+      const done = await daemonRuntime.supervisor.waitForTask(taskId);
+      expect(done.status).toBe("completed");
+      expect(
+        daemonRuntime.memory.routing
+          .listRecent(10)
+          .some((r) => r.taskId === taskId && r.workerKind === "headless"),
+      ).toBe(true);
+
+      // Open circuit breaker via CalmGuard -> /dispatch must be blocked cleanly
+      const now = Date.now();
+      daemonRuntime.router.calm.recordWorkerOutcome("headless", "failed", now, "fail-1");
+      daemonRuntime.router.calm.recordWorkerOutcome("headless", "failed", now, "fail-2");
+      await sendDaemon("/dispatch headless blocked check");
+      expect(replies.at(-1)?.title).toBe("Worker Dispatch Blocked");
+    } finally {
+      await daemonRuntime.stop();
+      expect(fs.existsSync(daemonSock)).toBe(false);
+    }
+  });
 });

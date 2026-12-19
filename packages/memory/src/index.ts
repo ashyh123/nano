@@ -3,7 +3,7 @@ import type Database from "better-sqlite3";
 import { openMemoryDb } from "./db.js";
 import { DreamConsolidator } from "./dreaming.js";
 import { type L0CoreResult, loadL0StaticCore } from "./l0-static-core.js";
-import { L1RightBrain, type SemanticVectorAdapter } from "./l1-right-brain.js";
+import { L1RightBrain } from "./l1-right-brain.js";
 import { L2Compaction } from "./l2-compaction.js";
 import { L3Ledger } from "./l3-ledger.js";
 import { ObeliskAdapter, type ObeliskAdapterOptions } from "./obelisk-adapter.js";
@@ -25,7 +25,6 @@ export interface MemoryStoreOptions {
   dbPath: string;
   l0Dir: string;
   bootstrapL0FromDir?: string;
-  vectorAdapter?: SemanticVectorAdapter;
   obelisk?: ObeliskAdapterOptions;
   writeBudget?: Partial<MemoryWriteBudgetConfig>;
 }
@@ -50,7 +49,7 @@ export class MemoryStore {
       bootstrapFromDir: options.bootstrapL0FromDir,
     });
     this.db = openMemoryDb(options.dbPath);
-    this.l1 = new L1RightBrain(this.db, options.vectorAdapter, options.writeBudget);
+    this.l1 = new L1RightBrain(this.db, options.writeBudget);
     this.l2 = new L2Compaction(this.db);
     this.l3 = new L3Ledger(this.db);
     this.routing = new RoutingRecordStore(this.db);

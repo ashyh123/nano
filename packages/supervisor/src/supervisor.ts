@@ -82,6 +82,7 @@ export interface TaskSupervisorOptions {
   herdr?: HerdrAdapter;
   storePath?: string;
   durableStore?: DurableTaskStore;
+  cleanupWorktreeOnExit?: boolean;
   onRecoveredResume?: (record: TaskRecord, payload: unknown) => Promise<void> | void;
 }
 
@@ -223,6 +224,7 @@ export class TaskSupervisor {
   private readonly herdr: HerdrAdapter;
   private readonly durableStore?: DurableTaskStore;
   private readonly ownsDurableStore: boolean;
+  private readonly cleanupWorktreeOnExit: boolean;
   private readonly onRecoveredResume?: (
     record: TaskRecord,
     payload: unknown,
@@ -245,6 +247,7 @@ export class TaskSupervisor {
       this.durableStore = undefined;
       this.ownsDurableStore = false;
     }
+    this.cleanupWorktreeOnExit = options.cleanupWorktreeOnExit ?? false;
     this.onRecoveredResume = options.onRecoveredResume;
   }
 
@@ -286,6 +289,17 @@ export class TaskSupervisor {
 
   listTasks(): TaskRecord[] {
     return Array.from(this.tasks.values(), (state) => ({ ...state.record }));
+  }
+
+  async cleanupWorktree(taskId: string): Promise<boolean> {
+    const state = this.tasks.get(taskId);
+    if (!state?.worktree) {
+      return false;
+    }
+    const worktree = state.worktree;
+    await this.herdr.removeWorktree(worktree.repoRoot, worktree.worktreePath, worktree.workspaceId);
+    state.worktree = undefined;
+    return true;
   }
 
   async waitForTask(taskId: string): Promise<TaskRecord> {
@@ -837,6 +851,10 @@ export class TaskSupervisor {
       state.record.updatedAt = new Date().toISOString();
       this.persistTask(state.record, { receiptJson: JSON.stringify(receipt) });
 
+      if (state.record.status === "completed") {
+        await this.maybeCleanupWorktreeOnExit(spec.taskId);
+      }
+
       this.emitExitEvent({
         type: "exit",
         taskId: spec.taskId,
@@ -869,6 +887,10 @@ export class TaskSupervisor {
       state.record.updatedAt = new Date().toISOString();
       this.persistTask(state.record);
 
+      if (cancelled) {
+        await this.maybeCleanupWorktreeOnExit(spec.taskId);
+      }
+
       this.emitExitEvent({
         type: "exit",
         taskId: spec.taskId,
@@ -880,6 +902,17 @@ export class TaskSupervisor {
       });
 
       return { ...state.record };
+    }
+  }
+
+  private async maybeCleanupWorktreeOnExit(taskId: string): Promise<void> {
+    if (!this.cleanupWorktreeOnExit) {
+      return;
+    }
+    try {
+      await this.cleanupWorktree(taskId);
+    } catch {
+      // Ignore worktree cleanup errors on task exit.
     }
   }
 

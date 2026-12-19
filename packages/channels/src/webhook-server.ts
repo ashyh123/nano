@@ -5,6 +5,20 @@ import { SednaWebhookVerifier } from "./adapter.js";
 
 export const DEFAULT_WEBHOOK_HOST = "127.0.0.1";
 export const DEFAULT_WEBHOOK_MAX_BODY_BYTES = 1_048_576;
+export const DEFAULT_FEISHU_WEBHOOK_PATH = "/webhooks/feishu";
+
+export function normalizeWebhookPath(
+  rawPath?: string,
+  fallback: string = DEFAULT_FEISHU_WEBHOOK_PATH,
+): string {
+  const trimmed = rawPath?.trim();
+  if (!trimmed) {
+    return fallback;
+  }
+  const withLeadingSlash = trimmed.startsWith("/") ? trimmed : `/${trimmed}`;
+  const stripped = withLeadingSlash.replace(/\/+$/, "");
+  return stripped.length > 0 ? stripped : "/";
+}
 
 export interface FeishuWebhookResult {
   status: number;
@@ -16,6 +30,7 @@ export interface SednaWebhookServerOptions {
   port?: number;
   secret: string;
   maxBodyBytes?: number;
+  feishuWebhookPath?: string;
   onSednaEvent?: (event: SednaWebhookEvent) => Promise<void> | void;
   onFeishuWebhook?: (
     payload: unknown,
@@ -104,6 +119,7 @@ export class SednaWebhookServer {
   private readonly host: string;
   private readonly port: number;
   private readonly maxBodyBytes: number;
+  private readonly feishuWebhookPath: string;
   private readonly verifier: SednaWebhookVerifier;
   private readonly onSednaEvent?: (event: SednaWebhookEvent) => Promise<void> | void;
   private readonly onFeishuWebhook?: SednaWebhookServerOptions["onFeishuWebhook"];
@@ -115,6 +131,7 @@ export class SednaWebhookServer {
     this.host = options.host ?? DEFAULT_WEBHOOK_HOST;
     this.port = options.port ?? 0;
     this.maxBodyBytes = options.maxBodyBytes ?? DEFAULT_WEBHOOK_MAX_BODY_BYTES;
+    this.feishuWebhookPath = normalizeWebhookPath(options.feishuWebhookPath);
     this.verifier = new SednaWebhookVerifier(options.secret);
     this.onSednaEvent = options.onSednaEvent;
     this.onFeishuWebhook = options.onFeishuWebhook;
@@ -142,7 +159,7 @@ export class SednaWebhookServer {
         return;
       }
 
-      if (method === "POST" && pathname === "/webhooks/feishu") {
+      if (method === "POST" && pathname === this.feishuWebhookPath) {
         await this.handleFeishuWebhook(req, res);
         return;
       }

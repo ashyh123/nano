@@ -291,7 +291,11 @@ describe("SednaWorker", () => {
     expect(receipt.verification.passed).toBe(true);
     expect(states.map((s) => s.phase)).toEqual(["starting", "running", "resumed", "verifying"]);
     expect(recordedArgs[0]).toContain("pa-t-sedna-1");
-    expect(recordedArgs[1]!.join(" ")).toContain("orbit.waitForControl");
+    const verifyArgs = recordedArgs[1];
+    if (!verifyArgs) {
+      throw new Error("Expected second sedna invocation for verification");
+    }
+    expect(verifyArgs.join(" ")).toContain("orbit.waitForControl");
   });
 
   it("rejects malformed WorkerDoneReceipt via Zod", () => {
@@ -331,7 +335,10 @@ describe("sednaExtension", () => {
       "sedna_skill_run",
     ]);
 
-    const runTool = registered.get("sedna_run")!;
+    const runTool = registered.get("sedna_run");
+    if (!runTool) {
+      throw new Error("Expected sedna_run tool to be registered");
+    }
     const result = await runTool.execute(
       "call-1",
       { sessionId: "pa-ext", script: "1+1" },
@@ -1804,6 +1811,176 @@ describe("AbortSignal wiring for defaultPiSessionRunner and defaultSednaAgentRun
       expect(okTracker.removed).toEqual(okTracker.added);
     } finally {
       okTracker.restore();
+      piMocks.createAgentSessionImpl = undefined;
+    }
+  });
+
+  it("SednaWorker agentic mode delivers live steering via onSteeringSubscribe, avoids double-delivery, falls back on missing/failing steer, and unsubscribes on exit", async () => {
+    const steered: string[] = [];
+    const followedUp: string[] = [];
+    let failSteerOnce = false;
+    let promptCalls = 0;
+    let disposeCalls = 0;
+    let resolvePrompt: (() => void) | undefined;
+    let runSednaTool:
+      | ((script: string) => Promise<{ details?: { steeringNotes?: string[] } }>)
+      | undefined;
+
+    piMocks.createAgentSessionImpl = async (opts: unknown) => {
+      const { customTools } = opts as { customTools?: ToolDefinition[] };
+      const sednaRunTool = customTools?.find((t) => t.name === "sedna_run");
+      if (sednaRunTool) {
+        runSednaTool = async (script: string) =>
+          (await sednaRunTool.execute(
+            "tc-live-steer",
+            { sessionId: "pa-sedna-live-steer", script },
+            undefined,
+            undefined,
+            {} as never,
+          )) as { details?: { steeringNotes?: string[] } };
+      }
+      return {
+        session: {
+          prompt: async () => {
+            promptCalls += 1;
+            await new Promise<void>((resolve) => {
+              resolvePrompt = resolve;
+            });
+          },
+          steer: async (text: string) => {
+            if (failSteerOnce) {
+              failSteerOnce = false;
+              throw new Error("steer unavailable");
+            }
+            steered.push(text);
+          },
+          followUp: async (text: string) => {
+            followedUp.push(text);
+          },
+          getLastAssistantText: () => "Live steering completed",
+          dispose: () => {
+            disposeCalls += 1;
+          },
+        },
+      };
+    };
+
+    try {
+      const worker = new SednaWorker({
+        runner: new SednaRunner({
+          exec: async () => ({
+            exitCode: 0,
+            stdout: JSON.stringify({ value: { ok: true }, logs: [], duration_ms: 5 }),
+            stderr: "",
+          }),
+        }),
+      });
+      const { ctx, sendSteering, inspect } = makeCtx({ taskId: "sedna-live-steer" });
+      const promise = worker.execute(
+        {
+          taskId: "sedna-live-steer",
+          workerKind: "sedna",
+          goal: "Monitor table updates",
+          instructions: "Open the dashboard and summarize rows.",
+          cwd: os.tmpdir(),
+        },
+        ctx,
+      );
+
+      await vi.waitFor(() => {
+        expect(promptCalls).toBe(1);
+      });
+
+      // Live steer & followUp should deliver directly without double-delivery in sedna_run.
+      await sendSteering("Focus on row 3", "steer");
+      await sendSteering("Double-check totals", "followup");
+      expect(steered).toEqual(["Focus on row 3"]);
+      expect(followedUp).toEqual(["Double-check totals"]);
+
+      if (!runSednaTool) {
+        throw new Error("Expected sedna_run tool to be registered in agent session");
+      }
+      const cleanRunRes = await runSednaTool("return { step: 'after-live-steer' };");
+      expect(cleanRunRes.details?.steeringNotes).toBeUndefined();
+
+      // Failing steer() falls back to steeringNotes so nothing is lost on the next sedna_run.
+      failSteerOnce = true;
+      await sendSteering("Fallback note on error", "steer");
+      const fallbackRunRes = await runSednaTool("return { step: 'after-failed-steer' };");
+      expect(fallbackRunRes.details?.steeringNotes).toEqual(["[steer] Fallback note on error"]);
+
+      resolvePrompt?.();
+      const receipt = await promise;
+      expect(receipt.status).toBe("completed");
+      expect(receipt.summary).toBe("Live steering completed");
+      expect(disposeCalls).toBe(1);
+
+      // After finally() unsubscribes, late steering must NOT hit the disposed session.
+      await sendSteering("Late message after finish", "steer");
+      await sendSteering("Late followup after finish", "followup");
+      expect(steered).toEqual(["Focus on row 3"]);
+      expect(followedUp).toEqual(["Double-check totals"]);
+
+      const tail = await inspect(10);
+      expect(tail).toContain("[steer] Focus on row 3");
+      expect(tail).toContain("[followup] Double-check totals");
+    } finally {
+      piMocks.createAgentSessionImpl = undefined;
+    }
+
+    // Fallback prompt queue when session lacks steer() / followUp().
+    const queuedPrompts: string[] = [];
+    let resolveInitial: (() => void) | undefined;
+    let fallbackPromptCalls = 0;
+    piMocks.createAgentSessionImpl = async () => ({
+      session: {
+        prompt: async (text: string) => {
+          fallbackPromptCalls += 1;
+          queuedPrompts.push(text);
+          if (fallbackPromptCalls === 1) {
+            await new Promise<void>((resolve) => {
+              resolveInitial = resolve;
+            });
+          }
+        },
+        getLastAssistantText: () => "Queued steering drained",
+        dispose: () => {},
+      },
+    });
+    try {
+      const worker = new SednaWorker({
+        runner: new SednaRunner({ exec: async () => ({ exitCode: 0, stdout: "{}", stderr: "" }) }),
+      });
+      const { ctx, sendSteering } = makeCtx({ taskId: "sedna-queue-steer" });
+      const promise = worker.execute(
+        {
+          taskId: "sedna-queue-steer",
+          workerKind: "sedna",
+          goal: "Drain fallback steering",
+          instructions: "Inspect page without native steer method.",
+          cwd: os.tmpdir(),
+        },
+        ctx,
+      );
+
+      await vi.waitFor(() => {
+        expect(fallbackPromptCalls).toBe(1);
+      });
+      await sendSteering("Queued steer note", "steer");
+      await sendSteering("Queued followup note", "followup");
+      expect(fallbackPromptCalls).toBe(1);
+
+      resolveInitial?.();
+      const receipt = await promise;
+      expect(receipt.status).toBe("completed");
+      expect(queuedPrompts).toHaveLength(3);
+      expect(queuedPrompts[1]).toBe("Queued steer note");
+      expect(queuedPrompts[2]).toBe("Queued followup note");
+
+      // Unsubscribed after completion: late messages must not invoke session.prompt().
+      await sendSteering("Too late queued note", "steer");
+      expect(queuedPrompts).toHaveLength(3);
+    } finally {
       piMocks.createAgentSessionImpl = undefined;
     }
   });

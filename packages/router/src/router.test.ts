@@ -69,7 +69,10 @@ describe("ThinRouter", () => {
       async runTurn(ctx) {
         expect(ctx.systemPrompt.startsWith(ctx.systemPromptPrefix)).toBe(true);
         const setSlotTool = ctx.tools.find((t) => t.name === "memory_set_slot");
-        await setSlotTool!.execute(
+        if (!setSlotTool) {
+          throw new Error("Expected memory_set_slot tool to be registered");
+        }
+        await setSlotTool.execute(
           "call-1",
           { key: "active_topic", value: ctx.userMessage },
           undefined,
@@ -119,7 +122,10 @@ describe("ThinRouter", () => {
       async runTurn(ctx) {
         const recallTool = ctx.tools.find((t) => t.name === "memory_recall");
         expect(recallTool).toBeDefined();
-        await recallTool!.execute(
+        if (!recallTool) {
+          throw new Error("Expected memory_recall tool to be registered");
+        }
+        await recallTool.execute(
           "recall-1",
           { query: "timezone morning" },
           undefined,
@@ -173,7 +179,10 @@ describe("ThinRouter", () => {
     const backend: RouterModelBackend = {
       async runTurn(ctx) {
         const dispatchTool = ctx.tools.find((t) => t.name === "dispatch_worker");
-        await dispatchTool!.execute(
+        if (!dispatchTool) {
+          throw new Error("Expected dispatch_worker tool to be registered");
+        }
+        await dispatchTool.execute(
           "disp-1",
           {
             taskId: "task-verify-1",
@@ -202,8 +211,11 @@ describe("ThinRouter", () => {
 
     const exitEvent = socketEvents.find((e) => e.type === "exit");
     expect(exitEvent).toBeDefined();
+    if (!exitEvent) {
+      throw new Error("Expected exit socket event");
+    }
 
-    const cards = router.socketEventToCards(exitEvent!);
+    const cards = router.socketEventToCards(exitEvent);
     expect(cards.map((c) => c.kind)).toEqual(["task", "memory"]);
     expect(cards[0]?.status).toBe("verified");
     expect(cards[0]?.body).toContain("vitest passed (3/3)");
@@ -419,8 +431,11 @@ describe("ThinRouter", () => {
 
     const beforeDream = backend.buildPinnedSystemPrompt("Runtime A");
     expect(beforeDream).not.toBeNull();
-    expect(beforeDream!.text).toContain("city: Beijing");
-    expect(beforeDream!.report.totalBytes).toBeLessThanOrEqual(SYSTEM_PROMPT_TOTAL_MAX_BYTES);
+    if (!beforeDream) {
+      throw new Error("Expected beforeDream pinned prompt");
+    }
+    expect(beforeDream.text).toContain("city: Beijing");
+    expect(beforeDream.report.totalBytes).toBeLessThanOrEqual(SYSTEM_PROMPT_TOTAL_MAX_BYTES);
 
     // Background Dreaming updates city -> Tokyo
     const dreamRun = await memory.dream.run({
@@ -440,9 +455,12 @@ describe("ThinRouter", () => {
     // Mid-session prompt MUST remain pinned to Beijing and <= 16KB even with huge runtime prompt
     const duringSession = backend.buildPinnedSystemPrompt("Y".repeat(10_000));
     expect(duringSession).not.toBeNull();
-    expect(duringSession!.text).toContain("city: Beijing");
-    expect(duringSession!.text).not.toContain("city: Tokyo");
-    expect(duringSession!.report.totalBytes).toBeLessThanOrEqual(SYSTEM_PROMPT_TOTAL_MAX_BYTES);
+    if (!duringSession) {
+      throw new Error("Expected duringSession pinned prompt");
+    }
+    expect(duringSession.text).toContain("city: Beijing");
+    expect(duringSession.text).not.toContain("city: Tokyo");
+    expect(duringSession.report.totalBytes).toBeLessThanOrEqual(SYSTEM_PROMPT_TOTAL_MAX_BYTES);
 
     // /new resets session and picks up the new Dreamed Zone B snapshot
     await router.newSession();
@@ -459,8 +477,11 @@ describe("ThinRouter", () => {
 
     const afterNew = backend.buildPinnedSystemPrompt("Runtime B");
     expect(afterNew).not.toBeNull();
-    expect(afterNew!.text).toContain("city: Tokyo");
-    expect(afterNew!.text).not.toContain("city: Beijing");
+    if (!afterNew) {
+      throw new Error("Expected afterNew pinned prompt");
+    }
+    expect(afterNew.text).toContain("city: Tokyo");
+    expect(afterNew.text).not.toContain("city: Beijing");
 
     await router.dispose();
   });
@@ -492,7 +513,10 @@ describe("ThinRouter", () => {
       const backend: RouterModelBackend = {
         async runTurn(ctx) {
           const recallTool = ctx.tools.find((t) => t.name === "memory_recall");
-          const recallRes = await recallTool!.execute(
+          if (!recallTool) {
+            throw new Error("Expected memory_recall tool to be registered");
+          }
+          const recallRes = await recallTool.execute(
             "recall-topics",
             { query: "consolidation" },
             undefined,
@@ -504,7 +528,10 @@ describe("ThinRouter", () => {
 
           const obeliskTool = ctx.tools.find((t) => t.name === "obelisk_search");
           expect(obeliskTool).toBeDefined();
-          const obeliskRes = await obeliskTool!.execute(
+          if (!obeliskTool) {
+            throw new Error("Expected obelisk_search tool to be registered");
+          }
+          const obeliskRes = await obeliskTool.execute(
             "obelisk-1",
             { query: "fallback" },
             undefined,
@@ -535,8 +562,11 @@ describe("ThinRouter", () => {
       expect(activityCalls).toBe(1);
       const memoryCard = turn.cards.find((c) => c.kind === "memory");
       expect(memoryCard).toBeDefined();
-      expect(memoryCard!.provenance.some((p) => p.layer === "L1_TOPIC")).toBe(true);
-      expect(memoryCard!.provenance.some((p) => p.layer === "L3_LEDGER")).toBe(true);
+      if (!memoryCard) {
+        throw new Error("Expected memory card");
+      }
+      expect(memoryCard.provenance.some((p) => p.layer === "L1_TOPIC")).toBe(true);
+      expect(memoryCard.provenance.some((p) => p.layer === "L3_LEDGER")).toBe(true);
     } finally {
       fallbackMemory.close();
       fs.rmSync(tmpDir, { recursive: true, force: true });
@@ -1376,8 +1406,11 @@ describe("ThinRouter", () => {
     let outputs: Array<{ error?: string; code?: string; key?: string; content?: string }> = [];
     const backend: RouterModelBackend = {
       async runTurn(ctx) {
-        const setSlot = ctx.tools.find((t) => t.name === "memory_set_slot")!;
-        const logNarrative = ctx.tools.find((t) => t.name === "memory_log_narrative")!;
+        const setSlot = ctx.tools.find((t) => t.name === "memory_set_slot");
+        const logNarrative = ctx.tools.find((t) => t.name === "memory_log_narrative");
+        if (!setSlot || !logNarrative) {
+          throw new Error("Expected memory_set_slot and memory_log_narrative tools");
+        }
         // Rejected write (oversized value > 1024B) must NOT consume turn write budget
         const badSlot = await setSlot.execute(
           "bad-slot",
@@ -1422,7 +1455,10 @@ describe("ThinRouter", () => {
     expect(outputs[1]?.key).toBe("valid_key");
     expect(outputs[2]?.code).toBe("WRITE_BUDGET_EXCEEDED");
 
-    const dispatchTool = router.createRouterTools().find((t) => t.name === "dispatch_worker")!;
+    const dispatchTool = router.createRouterTools().find((t) => t.name === "dispatch_worker");
+    if (!dispatchTool) {
+      throw new Error("Expected dispatch_worker tool to be registered");
+    }
     const schemaJson = JSON.stringify(dispatchTool.parameters);
     expect(schemaJson).toContain("dreaming");
   });
@@ -1453,7 +1489,10 @@ describe("ThinRouter", () => {
       async runTurn(ctx) {
         order.push(`start:${ctx.userMessage}`);
         if (ctx.userMessage === "first") {
-          const dispatchTool = ctx.tools.find((t) => t.name === "dispatch_worker")!;
+          const dispatchTool = ctx.tools.find((t) => t.name === "dispatch_worker");
+          if (!dispatchTool) {
+            throw new Error("Expected dispatch_worker tool to be registered");
+          }
           await dispatchTool.execute(
             "d-fast",
             {
@@ -1477,7 +1516,10 @@ describe("ThinRouter", () => {
           return { text: "first done" };
         }
         if (ctx.userMessage === "throw-after-dispatch") {
-          const dispatchTool = ctx.tools.find((t) => t.name === "dispatch_worker")!;
+          const dispatchTool = ctx.tools.find((t) => t.name === "dispatch_worker");
+          if (!dispatchTool) {
+            throw new Error("Expected dispatch_worker tool to be registered");
+          }
           await dispatchTool.execute(
             "d-throw",
             {
@@ -1492,7 +1534,10 @@ describe("ThinRouter", () => {
           );
           throw new Error("model exploded after dispatch");
         }
-        const recallTool = ctx.tools.find((t) => t.name === "memory_recall")!;
+        const recallTool = ctx.tools.find((t) => t.name === "memory_recall");
+        if (!recallTool) {
+          throw new Error("Expected memory_recall tool to be registered");
+        }
         await recallTool.execute("rec-1", { query: "*" }, undefined, undefined, {} as never);
         order.push(`end:${ctx.userMessage}`);
         return { text: "second done" };
@@ -1549,7 +1594,11 @@ describe("ThinRouter", () => {
     });
     const pending = memory.dream.listPendingL0Proposals();
     expect(pending).toHaveLength(1);
-    const propId = pending[0]!.id;
+    const firstPending = pending[0];
+    if (!firstPending) {
+      throw new Error("Expected pending L0 proposal");
+    }
+    const propId = firstPending.id;
 
     const completedNotify = router.notifyDreamCompleted(proposalRun);
     expect(completedNotify.shouldSurface).toBe(true);
@@ -1624,8 +1673,11 @@ describe("ThinRouter", () => {
     await router.dispatchTask(originalSpec);
     const done1 = await supervisor.waitForTask("task-term-rework");
     expect(done1.status).toBe("completed");
+    if (!done1.receipt) {
+      throw new Error("Expected done1 receipt");
+    }
 
-    const r1 = await router.verifyReceiptWithRework(done1.receipt!, {
+    const r1 = await router.verifyReceiptWithRework(done1.receipt, {
       maxAutoReworks: 1,
       originalSpec,
     });
@@ -1635,7 +1687,10 @@ describe("ThinRouter", () => {
     expect(r1.reworkTaskId).toBe("task-term-rework-rework-1");
 
     const done2 = await supervisor.waitForTask("task-term-rework-rework-1");
-    const r2 = await router.verifyReceiptWithRework(done2.receipt!, {
+    if (!done2.receipt) {
+      throw new Error("Expected done2 receipt");
+    }
+    const r2 = await router.verifyReceiptWithRework(done2.receipt, {
       maxAutoReworks: 1,
       originalSpec,
     });
@@ -1754,7 +1809,10 @@ describe("ThinRouter", () => {
     });
     await new Promise((r) => setTimeout(r, 20));
 
-    const resumeTool = router.createRouterTools().find((t) => t.name === "resume_blocked_task")!;
+    const resumeTool = router.createRouterTools().find((t) => t.name === "resume_blocked_task");
+    if (!resumeTool) {
+      throw new Error("Expected resume_blocked_task tool to be registered");
+    }
     await resumeTool.execute(
       "res-1",
       { taskId: "task-cancel-1", payload: { answer: "UTC" } },

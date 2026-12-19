@@ -24,7 +24,10 @@ function makeTempDir(): string {
 
 afterEach(() => {
   while (cleanupPaths.length > 0) {
-    const p = cleanupPaths.pop()!;
+    const p = cleanupPaths.pop();
+    if (!p) {
+      continue;
+    }
     try {
       fs.rmSync(p, { recursive: true, force: true });
     } catch {

@@ -112,8 +112,15 @@ describe("@pa/memory", () => {
       expect(recalled.narratives[2]?.content).toContain("twenty days ago");
 
       // Verify ~0.5x decay per 10 days when text relevance and importance match
-      const ratio10 = recalled.narratives[1]!.score / recalled.narratives[0]!.score;
-      const ratio20 = recalled.narratives[2]!.score / recalled.narratives[0]!.score;
+      const [n0, n1, n2] = recalled.narratives;
+      expect(n0).toBeDefined();
+      expect(n1).toBeDefined();
+      expect(n2).toBeDefined();
+      if (!n0 || !n1 || !n2) {
+        throw new Error("Expected 3 recalled narratives");
+      }
+      const ratio10 = n1.score / n0.score;
+      const ratio20 = n2.score / n0.score;
       expect(ratio10).toBeCloseTo(0.5, 4);
       expect(ratio20).toBeCloseTo(0.25, 4);
 

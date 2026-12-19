@@ -261,7 +261,11 @@ export class DurableTaskStore {
         updatedAt: record.updatedAt,
       });
 
-    return this.getTask(record.taskId)!;
+    const saved = this.getTask(record.taskId);
+    if (!saved) {
+      throw new Error(`Failed to load persisted task "${record.taskId}"`);
+    }
+    return saved;
   }
 
   getTask(taskId: string): DurableTaskRecord | undefined {

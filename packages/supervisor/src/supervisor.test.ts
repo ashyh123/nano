@@ -30,7 +30,10 @@ const cleanupPaths: string[] = [];
 
 afterEach(() => {
   while (cleanupPaths.length > 0) {
-    const p = cleanupPaths.pop()!;
+    const p = cleanupPaths.pop();
+    if (!p) {
+      continue;
+    }
     try {
       fs.rmSync(p, { recursive: true, force: true });
     } catch {
@@ -352,6 +355,179 @@ describe("git-worktree & HerdrAdapter", () => {
     const herdrWt = await insideAdapter.createWorktree(repoRoot, "inside-1");
     expect(herdrWt.backend).toBe("herdr");
     expect(herdrWt.workspaceId).toBe("ws-99");
+  });
+
+  it("cleans up task worktrees via cleanupWorktree(taskId) and cleanupWorktreeOnExit", async () => {
+    const repoRoot = fs.mkdtempSync(path.join(os.tmpdir(), "pa-sup-wt-"));
+    cleanupPaths.push(repoRoot);
+
+    await execFileAsync("git", ["init", repoRoot]);
+    await execFileAsync("git", ["-C", repoRoot, "config", "user.email", "test@example.com"]);
+    await execFileAsync("git", ["-C", repoRoot, "config", "user.name", "Test"]);
+    fs.writeFileSync(path.join(repoRoot, "README.md"), "# test\n", "utf8");
+    await execFileAsync("git", ["-C", repoRoot, "add", "README.md"]);
+    await execFileAsync("git", ["-C", repoRoot, "commit", "-m", "init"]);
+
+    const manualSock = nextTempSocketPath();
+    cleanupPaths.push(manualSock);
+    const manualSup = new TaskSupervisor({ socketPath: manualSock });
+    manualSup.registerRunner("pi", {
+      async execute(spec) {
+        return {
+          taskId: spec.taskId,
+          workerKind: "pi",
+          status: "completed",
+          summary: "ok",
+          artifacts: [],
+          verification: { passed: true, evidence: "ok" },
+          fileTrails: [],
+          nextActions: [],
+        };
+      },
+    });
+    await manualSup.start();
+
+    try {
+      await manualSup.dispatch({
+        taskId: "wt-manual-1",
+        workerKind: "pi",
+        goal: "Keep worktree by default",
+        instructions: "noop",
+        repoRoot,
+      });
+      const rec = await manualSup.waitForTask("wt-manual-1");
+      expect(rec.status).toBe("completed");
+      expect(rec.worktreePath).toBeDefined();
+      const wtPath = rec.worktreePath ?? "";
+      expect(fs.existsSync(wtPath)).toBe(true);
+
+      expect(await manualSup.cleanupWorktree("wt-manual-1")).toBe(true);
+      expect(fs.existsSync(wtPath)).toBe(false);
+      expect(await manualSup.cleanupWorktree("wt-manual-1")).toBe(false);
+      expect(await manualSup.cleanupWorktree("missing-task")).toBe(false);
+    } finally {
+      await manualSup.stop();
+    }
+
+    const autoSock = nextTempSocketPath();
+    cleanupPaths.push(autoSock);
+    const autoSup = new TaskSupervisor({
+      socketPath: autoSock,
+      cleanupWorktreeOnExit: true,
+    });
+    autoSup.registerRunner("pi", {
+      async execute(spec, ctx) {
+        if (spec.taskId === "wt-auto-cancel") {
+          return await new Promise((_resolve, reject) => {
+            ctx.signal.addEventListener("abort", () => reject(new Error("aborted")));
+          });
+        }
+        return {
+          taskId: spec.taskId,
+          workerKind: "pi",
+          status: spec.taskId === "wt-auto-fail" ? "failed" : "completed",
+          summary: spec.taskId,
+          artifacts: [],
+          verification: {
+            passed: spec.taskId !== "wt-auto-fail",
+            evidence: spec.taskId,
+          },
+          fileTrails: [],
+          nextActions: [],
+        };
+      },
+    });
+    await autoSup.start();
+
+    try {
+      const doneSpec = await autoSup.dispatch({
+        taskId: "wt-auto-done",
+        workerKind: "pi",
+        goal: "Auto-clean completed",
+        instructions: "noop",
+        repoRoot,
+      });
+      const doneRec = await autoSup.waitForTask("wt-auto-done");
+      expect(doneRec.status).toBe("completed");
+      expect(doneSpec.worktreePath).toBeDefined();
+      expect(fs.existsSync(doneSpec.worktreePath ?? "")).toBe(false);
+
+      const cancelSpec = await autoSup.dispatch({
+        taskId: "wt-auto-cancel",
+        workerKind: "pi",
+        goal: "Auto-clean cancelled",
+        instructions: "wait for cancel",
+        repoRoot,
+      });
+      await viWaitFor(() => autoSup.getTask("wt-auto-cancel")?.status === "running");
+      autoSup.cancelTask("wt-auto-cancel", "cancel test");
+      const cancelRec = await autoSup.waitForTask("wt-auto-cancel");
+      expect(cancelRec.status).toBe("cancelled");
+      expect(cancelSpec.worktreePath).toBeDefined();
+      expect(fs.existsSync(cancelSpec.worktreePath ?? "")).toBe(false);
+
+      const failSpec = await autoSup.dispatch({
+        taskId: "wt-auto-fail",
+        workerKind: "pi",
+        goal: "Preserve failed worktree",
+        instructions: "fail",
+        repoRoot,
+      });
+      const failRec = await autoSup.waitForTask("wt-auto-fail");
+      expect(failRec.status).toBe("failed");
+      expect(failSpec.worktreePath).toBeDefined();
+      expect(fs.existsSync(failSpec.worktreePath ?? "")).toBe(true);
+      expect(await autoSup.cleanupWorktree("wt-auto-fail")).toBe(true);
+      expect(fs.existsSync(failSpec.worktreePath ?? "")).toBe(false);
+    } finally {
+      await autoSup.stop();
+    }
+
+    // Verify cleanup errors on exit are ignored cleanly
+    const errSock = nextTempSocketPath();
+    cleanupPaths.push(errSock);
+    const failingAdapter = new HerdrAdapter({ env: {} });
+    const originalRemove = failingAdapter.removeWorktree.bind(failingAdapter);
+    failingAdapter.removeWorktree = async () => {
+      throw new Error("simulated cleanup error");
+    };
+    const errSup = new TaskSupervisor({
+      socketPath: errSock,
+      herdr: failingAdapter,
+      cleanupWorktreeOnExit: true,
+    });
+    errSup.registerRunner("pi", {
+      async execute(spec) {
+        return {
+          taskId: spec.taskId,
+          workerKind: "pi",
+          status: "completed",
+          summary: "ok",
+          artifacts: [],
+          verification: { passed: true, evidence: "ok" },
+          fileTrails: [],
+          nextActions: [],
+        };
+      },
+    });
+    await errSup.start();
+
+    try {
+      const errSpec = await errSup.dispatch({
+        taskId: "wt-err-ignore",
+        workerKind: "pi",
+        goal: "Ignore cleanup failure on exit",
+        instructions: "noop",
+        repoRoot,
+      });
+      const errRec = await errSup.waitForTask("wt-err-ignore");
+      expect(errRec.status).toBe("completed");
+      if (errSpec.worktreePath) {
+        await originalRemove(repoRoot, errSpec.worktreePath);
+      }
+    } finally {
+      await errSup.stop();
+    }
   });
 });
 

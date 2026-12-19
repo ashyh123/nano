@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -30,6 +31,15 @@ function makeCard(overrides: Partial<LayeredCard> = {}): LayeredCard {
     createdAt: "2026-12-19T10:00:00.000Z",
     ...overrides,
   };
+}
+
+function encryptFeishuTestPayload(payload: unknown, encryptKey: string): string {
+  const key = crypto.createHash("sha256").update(encryptKey, "utf8").digest();
+  const iv = crypto.randomBytes(16);
+  const cipher = crypto.createCipheriv("aes-256-cbc", key, iv);
+  const plaintext = Buffer.from(JSON.stringify(payload), "utf8");
+  const encrypted = Buffer.concat([iv, cipher.update(plaintext), cipher.final()]);
+  return encrypted.toString("base64");
 }
 
 describe("TelegramAdapter", () => {
@@ -1182,6 +1192,173 @@ describe("FeishuAdapter", () => {
         },
       });
       expect(sentTargets).toEqual(["oc_origin_7"]);
+    } finally {
+      await runtime.stop();
+      if (fs.existsSync(sockPath)) {
+        fs.rmSync(sockPath, { force: true });
+      }
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("decrypts AES-256-CBC encrypted webhook events, returns 401 without encryptKey, and returns 400 on bad ciphertext or wrong key", async () => {
+    const encryptKey = "feishu-encrypt-secret-key-xyz";
+    const verificationToken = "feishu-vtoken-encrypted";
+    const errors: string[] = [];
+
+    const adapter = new FeishuAdapter({
+      config: {
+        appId: "cli_enc",
+        appSecret: "sec-enc",
+        connectionMode: "webhook",
+        verificationToken,
+        encryptKey,
+      },
+      fetchImpl: async () => jsonResponse({ code: 0 }),
+      onError: (ctx, err) => errors.push(`${ctx}:${err instanceof Error ? err.message : err}`),
+    });
+
+    const received: ChannelInboundMessage[] = [];
+    adapter.onMessage((msg) => {
+      received.push(msg);
+    });
+
+    // 1. Valid encrypted url_verification challenge
+    const encryptedChallenge = encryptFeishuTestPayload(
+      { type: "url_verification", challenge: "chal-enc-ok", token: verificationToken },
+      encryptKey,
+    );
+    const chalRes = await adapter.handleWebhookEvent({ encrypt: encryptedChallenge });
+    expect(chalRes).toEqual({ status: 200, body: { challenge: "chal-enc-ok" } });
+
+    // 2. Valid encrypted im.message.receive_v1 event
+    const encryptedMsg = encryptFeishuTestPayload(
+      {
+        header: {
+          event_id: "evt-enc-1",
+          event_type: "im.message.receive_v1",
+          token: verificationToken,
+        },
+        event: {
+          sender: { sender_id: { open_id: "ou_enc_1" } },
+          message: {
+            message_id: "om_enc_1",
+            chat_id: "oc_enc_1",
+            message_type: "text",
+            content: JSON.stringify({ text: "hello encrypted" }),
+          },
+        },
+      },
+      encryptKey,
+    );
+    const msgRes = await adapter.handleWebhookEvent({ encrypt: encryptedMsg });
+    expect(msgRes).toEqual({ status: 200, body: { ok: true } });
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(received).toHaveLength(1);
+    expect(received[0]).toMatchObject({
+      id: "feishu-msg-om_enc_1",
+      text: "hello encrypted",
+      senderId: "ou_enc_1",
+    });
+
+    // 3. Valid encrypted payload with wrong verificationToken inside -> 401
+    const badInnerToken = encryptFeishuTestPayload(
+      { type: "url_verification", challenge: "chal-bad", token: "wrong-inner-token" },
+      encryptKey,
+    );
+    expect((await adapter.handleWebhookEvent({ encrypt: badInnerToken })).status).toBe(401);
+
+    // 4. Encrypted payload when encryptKey is NOT configured -> 401 (no secret leaked)
+    const noKeyAdapter = new FeishuAdapter({
+      config: {
+        appId: "cli_no_enc",
+        appSecret: "sec-no-enc",
+        connectionMode: "webhook",
+        verificationToken,
+      },
+      fetchImpl: async () => jsonResponse({ code: 0 }),
+    });
+    const noKeyRes = await noKeyAdapter.handleWebhookEvent({ encrypt: encryptedChallenge });
+    expect(noKeyRes.status).toBe(401);
+    expect(JSON.stringify(noKeyRes.body)).not.toContain(encryptKey);
+
+    // 5. Wrong key -> 400 with redacted error
+    const wrongKeyCipher = encryptFeishuTestPayload(
+      { type: "url_verification", challenge: "chal-wrong", token: verificationToken },
+      "different-encrypt-key",
+    );
+    const wrongKeyRes = await adapter.handleWebhookEvent({ encrypt: wrongKeyCipher });
+    expect(wrongKeyRes.status).toBe(400);
+
+    // 6. Corrupted ciphertext & short buffer (< 16 bytes) -> 400
+    const shortRes = await adapter.handleWebhookEvent({
+      encrypt: Buffer.from("short").toString("base64"),
+    });
+    expect(shortRes.status).toBe(400);
+    const corruptRes = await adapter.handleWebhookEvent({
+      encrypt: Buffer.alloc(32, 0xaa).toString("base64"),
+    });
+    expect(corruptRes.status).toBe(400);
+
+    expect(errors.length).toBeGreaterThanOrEqual(3);
+    expect(errors.every((e) => !e.includes(encryptKey))).toBe(true);
+  });
+
+  it("wires custom feishu.webhookPath in createDaemonRuntime", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pa-daemon-feishu-path-"));
+    const sockPath = path.join("/tmp", `pa-fpath-${process.pid}-${Date.now()}.sock`);
+    const l0Dir = path.join(tmpDir, "data", "l0");
+    fs.mkdirSync(l0Dir, { recursive: true });
+    fs.writeFileSync(path.join(l0Dir, "identity.md"), "# Identity\nTest", "utf8");
+    fs.writeFileSync(path.join(l0Dir, "profile.md"), "# Profile\nTest", "utf8");
+    fs.writeFileSync(path.join(l0Dir, "rules.md"), "# Rules\nTest", "utf8");
+
+    const runtime = await createDaemonRuntime({
+      dataDir: path.join(tmpDir, "data"),
+      socketPath: sockPath,
+      webhookHost: "127.0.0.1",
+      webhookPort: 0,
+      webhookSecret: "test-webhook-secret-path-12345",
+      startImAdapters: false,
+      feishu: {
+        appId: "cli_custom_path",
+        appSecret: "sec-path",
+        verificationToken: "vt-custom-path",
+        webhookPath: "hooks/feishu-custom/",
+        connectionMode: "webhook",
+        fetchImpl: async () => jsonResponse({ code: 0 }),
+      },
+    });
+
+    try {
+      const addr = runtime.webhookAddress;
+      expect(addr).not.toBeNull();
+      const baseUrl = `http://${addr?.host}:${addr?.port}`;
+
+      // Default path must return 404 when custom webhookPath is configured
+      const defaultRes = await fetch(`${baseUrl}/webhooks/feishu`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          type: "url_verification",
+          challenge: "no",
+          token: "vt-custom-path",
+        }),
+      });
+      expect(defaultRes.status).toBe(404);
+
+      // Normalized custom path routes properly
+      const customRes = await fetch(`${baseUrl}/hooks/feishu-custom`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          type: "url_verification",
+          challenge: "yes-custom",
+          token: "vt-custom-path",
+        }),
+      });
+      expect(customRes.status).toBe(200);
+      expect(await customRes.json()).toEqual({ challenge: "yes-custom" });
     } finally {
       await runtime.stop();
       if (fs.existsSync(sockPath)) {

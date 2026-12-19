@@ -9,7 +9,12 @@ import {
   SessionManager,
   type ToolDefinition,
 } from "@mariozechner/pi-coding-agent";
-import { type WorkerDoneReceipt, WorkerDoneReceiptSchema, type WorkerTaskSpec } from "@pa/protocol";
+import {
+  type WorkerDoneReceipt,
+  WorkerDoneReceiptSchema,
+  type WorkerMessage,
+  type WorkerTaskSpec,
+} from "@pa/protocol";
 import {
   type ApprovalPolicyConfig,
   requestApprovalIfNeeded,
@@ -22,6 +27,10 @@ import { type SednaHandoffPayload, SednaRunner, type SednaRunResult } from "./se
 
 const MAX_RUN_SUMMARY_LINES = 100;
 
+export type SednaSteeringHandler = (
+  msg: WorkerMessage,
+) => Promise<boolean | undefined> | Promise<void> | boolean | undefined;
+
 export interface SednaAgentRunInput {
   taskId: string;
   sessionId: string;
@@ -30,6 +39,7 @@ export interface SednaAgentRunInput {
   skillGuide: string;
   tools: ToolDefinition[];
   signal?: AbortSignal;
+  onSteeringSubscribe?: (handler: SednaSteeringHandler) => (() => void) | undefined;
 }
 
 export interface SednaAgentRunOutput {
@@ -218,8 +228,54 @@ export async function defaultSednaAgentRunner(
     sessionManager: SessionManager.inMemory(),
   });
 
+  let disposed = false;
+  let promptActive = false;
+  const pendingFallbackPrompts: string[] = [];
+  const sessionWithSteering = session as typeof session & {
+    steer?: (text: string) => Promise<void>;
+    followUp?: (text: string) => Promise<void>;
+  };
+
+  let unsubscribeSteering: (() => void) | undefined;
+  const cleanupSteering = (): void => {
+    const unsub = unsubscribeSteering;
+    unsubscribeSteering = undefined;
+    unsub?.();
+  };
+
+  const forwardSteering = async (msg: WorkerMessage): Promise<boolean> => {
+    if (disposed) return false;
+    if (msg.mode === "steer") {
+      if (typeof sessionWithSteering.steer === "function") {
+        await sessionWithSteering.steer(msg.text);
+        return true;
+      }
+      if (promptActive) {
+        pendingFallbackPrompts.push(msg.text);
+        return true;
+      }
+      await session.prompt(msg.text);
+      return true;
+    }
+    if (msg.mode === "followup") {
+      if (typeof sessionWithSteering.followUp === "function") {
+        await sessionWithSteering.followUp(msg.text);
+        return true;
+      }
+      if (promptActive) {
+        pendingFallbackPrompts.push(msg.text);
+        return true;
+      }
+      await session.prompt(msg.text);
+      return true;
+    }
+    return false;
+  };
+
   let abortListenerAttached = false;
   const onAbort = (): void => {
+    disposed = true;
+    cleanupSteering();
     const maybeAbort = (session as { abort?: () => Promise<void> | void }).abort;
     if (typeof maybeAbort === "function") {
       try {
@@ -244,6 +300,12 @@ export async function defaultSednaAgentRunner(
       abortListenerAttached = true;
     }
 
+    promptActive = true;
+    const maybeUnsubscribe = input.onSteeringSubscribe?.(forwardSteering);
+    if (typeof maybeUnsubscribe === "function") {
+      unsubscribeSteering = maybeUnsubscribe;
+    }
+
     const prompt = [
       input.skillGuide,
       "",
@@ -255,6 +317,16 @@ export async function defaultSednaAgentRunner(
     ].join("\n");
 
     await session.prompt(prompt);
+    while (pendingFallbackPrompts.length > 0 && !disposed) {
+      if (input.signal?.aborted) {
+        break;
+      }
+      const nextPrompt = pendingFallbackPrompts.shift();
+      if (nextPrompt !== undefined) {
+        await session.prompt(nextPrompt);
+      }
+    }
+    promptActive = false;
     if (input.signal?.aborted) {
       const msg = getAbortReasonMessage(input.signal, "Agentic Sedna task aborted");
       return {
@@ -285,6 +357,9 @@ export async function defaultSednaAgentRunner(
       evidence: msg,
     };
   } finally {
+    promptActive = false;
+    disposed = true;
+    cleanupSteering();
     if (abortListenerAttached && input.signal) {
       input.signal.removeEventListener("abort", onAbort);
     }
@@ -374,8 +449,9 @@ export class SednaWorker implements WorkerRunner {
 
   async execute(spec: WorkerTaskSpec, ctx: WorkerContext): Promise<WorkerDoneReceipt> {
     const sessionId = ctx.sednaSessionId ?? spec.sednaSessionId ?? `pa-${spec.taskId}`;
-    const steeringNotes: string[] = [];
+    const steeringNotes: Array<{ msg: WorkerMessage; entry: string }> = [];
     const runSummaries: string[] = [];
+    let liveSteeringHandler: SednaSteeringHandler | undefined;
     const appendSummary = (line: string): void => {
       const cleaned = line.trim();
       if (!cleaned) return;
@@ -384,12 +460,30 @@ export class SednaWorker implements WorkerRunner {
         runSummaries.splice(0, runSummaries.length - MAX_RUN_SUMMARY_LINES);
       }
     };
-    const drainSteeringNotes = (): string[] => steeringNotes.splice(0, steeringNotes.length);
+    const drainSteeringNotes = (): string[] =>
+      steeringNotes.splice(0, steeringNotes.length).map((n) => n.entry);
+    const dispatchToLiveHandler = async (
+      handler: SednaSteeringHandler,
+      note: { msg: WorkerMessage; entry: string },
+    ): Promise<void> => {
+      try {
+        const handled = await handler(note.msg);
+        if (handled === false) {
+          steeringNotes.push(note);
+        }
+      } catch {
+        steeringNotes.push(note);
+      }
+    };
 
     ctx.onSteeringMessage((msg) => {
       const entry = `[${msg.mode}] ${msg.text}`;
-      steeringNotes.push(entry);
+      const note = { msg, entry };
       appendSummary(`steering ${entry}`);
+      if (liveSteeringHandler) {
+        return dispatchToLiveHandler(liveSteeringHandler, note);
+      }
+      steeringNotes.push(note);
     });
     ctx.registerInspector((tailLines) => sliceTailLines(runSummaries.join("\n"), tailLines));
 
@@ -458,15 +552,40 @@ export class SednaWorker implements WorkerRunner {
       const tools: ToolDefinition[] = [...sednaTools, createAskRouterTool(ctx)];
 
       const runAgent = this.agentRunner ?? defaultSednaAgentRunner;
-      const agentOut = await runAgent({
-        taskId: spec.taskId,
-        sessionId,
-        goal: spec.goal,
-        instructions: spec.instructions,
-        skillGuide: loadSednaSkillGuide(spec.cwd),
-        tools,
-        signal: ctx.signal,
-      });
+      let agentOut: SednaAgentRunOutput;
+      try {
+        agentOut = await runAgent({
+          taskId: spec.taskId,
+          sessionId,
+          goal: spec.goal,
+          instructions: spec.instructions,
+          skillGuide: loadSednaSkillGuide(spec.cwd),
+          tools,
+          signal: ctx.signal,
+          onSteeringSubscribe: (handler) => {
+            liveSteeringHandler = handler;
+            if (steeringNotes.length > 0) {
+              const pending = steeringNotes.splice(0, steeringNotes.length);
+              void (async () => {
+                for (const note of pending) {
+                  if (liveSteeringHandler !== handler) {
+                    steeringNotes.push(note);
+                    continue;
+                  }
+                  await dispatchToLiveHandler(handler, note);
+                }
+              })();
+            }
+            return () => {
+              if (liveSteeringHandler === handler) {
+                liveSteeringHandler = undefined;
+              }
+            };
+          },
+        });
+      } finally {
+        liveSteeringHandler = undefined;
+      }
       appendSummary(`agent(${sessionId}): ok=${agentOut.ok} ${agentOut.summary}`);
 
       return WorkerDoneReceiptSchema.parse({

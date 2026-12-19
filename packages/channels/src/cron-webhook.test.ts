@@ -389,4 +389,34 @@ describe("SednaWebhookServer", () => {
     });
     expect(res.status).toBe(404);
   });
+
+  it("normalizes and routes a custom feishuWebhookPath", async () => {
+    const server = new SednaWebhookServer({
+      port: 0,
+      secret,
+      feishuWebhookPath: "custom/feishu/",
+      onFeishuWebhook: (payload) => ({
+        status: 200,
+        body: { ok: true, custom: true, echoed: payload },
+      }),
+    });
+    servers.push(server);
+    const addr = await server.start();
+    const baseUrl = `http://${addr.host}:${addr.port}`;
+
+    const defaultRes = await fetch(`${baseUrl}/webhooks/feishu`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ ping: 1 }),
+    });
+    expect(defaultRes.status).toBe(404);
+
+    const customRes = await fetch(`${baseUrl}/custom/feishu`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ ping: 2 }),
+    });
+    expect(customRes.status).toBe(200);
+    expect(await customRes.json()).toEqual({ ok: true, custom: true, echoed: { ping: 2 } });
+  });
 });

@@ -113,8 +113,10 @@ function parseJsonSafe(raw: string): unknown {
     // Try last non-empty line if stdout contains preamble logs
     const lines = trimmed.split(/\r?\n/).filter((l) => l.trim().length > 0);
     for (let i = lines.length - 1; i >= 0; i--) {
+      const line = lines[i];
+      if (line === undefined) continue;
       try {
-        return JSON.parse(lines[i]!);
+        return JSON.parse(line);
       } catch {
         // continue
       }
