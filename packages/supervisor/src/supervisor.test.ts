@@ -227,6 +227,68 @@ describe("SocketBus & TaskSupervisor", () => {
       db.close();
     }
   });
+
+  it("rejects sendMessage on terminal tasks without emitting a running state event", async () => {
+    const socketPath = nextTempSocketPath();
+    cleanupPaths.push(socketPath);
+
+    const supervisor = new TaskSupervisor({ socketPath });
+    const events: SocketEvent[] = [];
+    supervisor.registerRunner("headless", {
+      async execute(spec) {
+        if (spec.taskId === "term-failed") {
+          throw new Error("boom");
+        }
+        return {
+          taskId: spec.taskId,
+          workerKind: "headless",
+          status: "completed",
+          summary: "done",
+          artifacts: [],
+          verification: { passed: true, evidence: "ok" },
+          fileTrails: [],
+          nextActions: [],
+        };
+      },
+    });
+
+    await supervisor.start();
+    const client = new SocketBusClient(socketPath);
+    client.onEvent((ev) => events.push(ev));
+    await client.connect();
+
+    try {
+      await supervisor.dispatch({
+        taskId: "term-completed",
+        workerKind: "headless",
+        goal: "Complete",
+        instructions: "Complete quickly",
+      });
+      await supervisor.waitForTask("term-completed");
+
+      await supervisor.dispatch({
+        taskId: "term-failed",
+        workerKind: "headless",
+        goal: "Fail",
+        instructions: "Fail quickly",
+      });
+      await supervisor.waitForTask("term-failed");
+
+      await new Promise((r) => setTimeout(r, 20));
+      const beforeCompleted = events.length;
+      await expect(supervisor.sendMessage("term-completed", "hi", "steer")).rejects.toThrow(
+        /Cannot send message to terminal task term-completed \(status: completed\)/,
+      );
+      await expect(supervisor.sendMessage("term-failed", "hi", "followup")).rejects.toThrow(
+        /Cannot send message to terminal task term-failed \(status: failed\)/,
+      );
+      await new Promise((r) => setTimeout(r, 20));
+      expect(events).toHaveLength(beforeCompleted);
+    } finally {
+      await client.close();
+      await supervisor.stop();
+    }
+  });
 });
 
 describe("git-worktree & HerdrAdapter", () => {
@@ -394,6 +456,40 @@ describe("approval guardrails", () => {
     });
     expect(highRiskBrowser.risk).toBe("high_risk");
     expect(highRiskBrowser.requiresApproval).toBe(true);
+  });
+
+  it("rejects shell metacharacters, newlines, and dangerous find flags from read_only classification", () => {
+    const nonReadOnlyCommands = [
+      "ls; rm -rf /tmp/x",
+      "cat a && touch b",
+      "find . -exec sh {} +",
+      "echo hi > file",
+      "cat a | sh",
+      "echo `id`",
+      "echo $(id)",
+      "cat < /etc/passwd",
+      "ls\ntouch /tmp/x",
+      "find . -execdir rm {} ;",
+      "find . -ok cat {} ;",
+      "find . -okdir ls {} ;",
+      "find . -delete",
+    ];
+    for (const detail of nonReadOnlyCommands) {
+      const decision = evaluateActionRisk({
+        kind: "bash",
+        summary: "Run command",
+        detail,
+      });
+      expect(decision.risk, `expected "${detail}" not to be read_only`).not.toBe("read_only");
+    }
+
+    expect(
+      evaluateActionRisk({
+        kind: "bash",
+        summary: "Find TypeScript files",
+        detail: 'find . -name "*.ts"',
+      }).risk,
+    ).toBe("read_only");
   });
 
   it("emits approval_required over UDS and handles approve/deny resume", async () => {

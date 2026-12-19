@@ -1,6 +1,17 @@
 import { randomUUID } from "node:crypto";
 import { type L2RollingRecap, L2RollingRecapSchema } from "@pa/protocol";
 import type Database from "better-sqlite3";
+import { MemoryWriteBoundError } from "./l1-right-brain.js";
+import { containsForbiddenPromptMarker } from "./system-prompt-budget.js";
+
+function assertNoForbiddenPromptMarker(label: string, value: string): void {
+  if (containsForbiddenPromptMarker(value)) {
+    throw new MemoryWriteBoundError(
+      "FORBIDDEN_PROMPT_MARKER",
+      `Forbidden prompt marker detected in L2 recap ${label}`,
+    );
+  }
+}
 
 export interface CompactionRecapInput {
   goal: string;
@@ -40,6 +51,21 @@ export class L2Compaction {
       ledgerSessionId,
       createdAt: now,
     });
+
+    assertNoForbiddenPromptMarker("goal", validatedRecap.goal);
+    assertNoForbiddenPromptMarker("state", validatedRecap.state);
+    for (const item of validatedRecap.decisions) {
+      assertNoForbiddenPromptMarker("decisions", item);
+    }
+    for (const item of validatedRecap.artifacts) {
+      assertNoForbiddenPromptMarker("artifacts", item);
+    }
+    for (const item of validatedRecap.risks) {
+      assertNoForbiddenPromptMarker("risks", item);
+    }
+    for (const item of validatedRecap.next) {
+      assertNoForbiddenPromptMarker("next", item);
+    }
     const recapId = randomUUID();
     const recapJson = JSON.stringify(validatedRecap);
     const summary = `${validatedRecap.goal} — ${validatedRecap.state}`;

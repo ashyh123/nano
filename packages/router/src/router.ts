@@ -277,6 +277,35 @@ export interface DreamCompletionResult {
   card?: LayeredCard;
 }
 
+export type SupervisorExitOutcome = RouteOutcome | "cancelled" | "interrupted";
+
+export interface RecordSupervisorExitOptions {
+  workerKind?: WorkerKind;
+  latencyMs?: number;
+  reason?: string;
+  skipCircuitBreaker?: boolean;
+}
+
+export interface VerifyReceiptWithReworkOptions {
+  maxAutoReworks?: number;
+  originalSpec?: WorkerTaskSpec;
+}
+
+export interface VerifyReceiptWithReworkResult {
+  cards: LayeredCard[];
+  needsRework: boolean;
+  reworkAttempt: number;
+  reworkMessageSent: boolean;
+  reworkTaskId?: string;
+}
+
+const TERMINAL_TASK_STATUSES: ReadonlySet<string> = new Set([
+  "completed",
+  "failed",
+  "cancelled",
+  "interrupted",
+]);
+
 export function serializeSessionEntries(entries: readonly SessionEntry[]): string {
   return entries.map((e) => JSON.stringify(e)).join("\n");
 }
@@ -347,6 +376,8 @@ export class PiRouterModelBackend implements RouterModelBackend {
   private forceNewSession = false;
   private pendingLedgerSessionId?: string;
   private pendingBranchEntries: readonly SessionEntry[] = [];
+  private compactionHandledInHook = false;
+  private lastCompactionResult: RecordCompactionResult | null = null;
 
   constructor(options: PiRouterModelBackendOptions = {}) {
     this.cwd = options.cwd ?? process.cwd();
@@ -435,32 +466,27 @@ export class PiRouterModelBackend implements RouterModelBackend {
 
       pi.on("session_before_compact", (event) => {
         this.pendingBranchEntries = event.branchEntries;
-        this.pendingLedgerSessionId = `sess-${randomUUID().slice(0, 12)}`;
-        if (memoryStore) {
-          const result = memoryStore.l2.recordCompaction({
-            sessionId: this.pendingLedgerSessionId,
-            channel: "router",
-            transcriptJsonl: serializeSessionEntries(event.branchEntries),
-            recap: buildAutoCompactionRecap(event.branchEntries),
-          });
-          this.onCompactionComplete?.(result);
-        }
+        this.pendingLedgerSessionId =
+          this.pendingLedgerSessionId ?? `sess-${randomUUID().slice(0, 12)}`;
+        this.compactionHandledInHook = false;
+        this.lastCompactionResult = null;
         return { cancel: false };
       });
 
       pi.on("session_compact", (event) => {
         if (memoryStore) {
           const sessionId = this.pendingLedgerSessionId ?? `sess-${randomUUID().slice(0, 12)}`;
+          const entries = this.pendingBranchEntries;
           const result = memoryStore.l2.recordCompaction({
             sessionId,
             channel: "router",
-            transcriptJsonl: serializeSessionEntries(this.pendingBranchEntries),
-            recap: buildAutoCompactionRecap(
-              this.pendingBranchEntries,
-              event.compactionEntry.summary,
-              sessionId,
-            ),
+            transcriptJsonl: serializeSessionEntries(entries),
+            recap: buildAutoCompactionRecap(entries, event.compactionEntry.summary, sessionId),
           });
+          this.lastCompactionResult = result;
+          this.compactionHandledInHook = true;
+          this.pendingLedgerSessionId = undefined;
+          this.pendingBranchEntries = [];
           this.onCompactionComplete?.(result);
         }
       });
@@ -512,18 +538,32 @@ export class PiRouterModelBackend implements RouterModelBackend {
     }
     const entries = this.activeSession.sessionManager.getBranch();
     const sessionId = `sess-${randomUUID().slice(0, 12)}`;
-    const compactionResult = await this.activeSession.compact(customInstructions);
-    if (this.memory) {
-      const record = this.memory.l2.recordCompaction({
-        sessionId,
-        channel: "router",
-        transcriptJsonl: serializeSessionEntries(entries),
-        recap: buildAutoCompactionRecap(entries, compactionResult.summary, sessionId),
-      });
-      this.onCompactionComplete?.(record);
-      return record;
+    this.pendingBranchEntries = entries;
+    this.pendingLedgerSessionId = sessionId;
+    this.compactionHandledInHook = false;
+    this.lastCompactionResult = null;
+    try {
+      const compactionResult = await this.activeSession.compact(customInstructions);
+      if (this.compactionHandledInHook && this.lastCompactionResult) {
+        return this.lastCompactionResult;
+      }
+      if (this.memory) {
+        const record = this.memory.l2.recordCompaction({
+          sessionId,
+          channel: "router",
+          transcriptJsonl: serializeSessionEntries(entries),
+          recap: buildAutoCompactionRecap(entries, compactionResult.summary, sessionId),
+        });
+        this.onCompactionComplete?.(record);
+        return record;
+      }
+      return null;
+    } finally {
+      this.pendingBranchEntries = [];
+      this.pendingLedgerSessionId = undefined;
+      this.compactionHandledInHook = false;
+      this.lastCompactionResult = null;
     }
-    return null;
   }
 
   async dispose(): Promise<void> {
@@ -762,10 +802,14 @@ export class ThinRouter {
   private pinnedZoneB: RenderDreamedZoneBResult;
   private pendingMemoryRefresh = false;
   private activeTurnCount = 0;
+  private turnQueue: Promise<unknown> = Promise.resolve();
+  private turnUsedMemoryRecall = false;
   private readonly turnProvenance: MemoryProvenance[] = [];
   private readonly turnDispatchedTaskIds: string[] = [];
   private readonly turnDispatchedRecordIds: string[] = [];
   private readonly reworkAttempts = new Map<string, number>();
+  private readonly reworkRootByTaskId = new Map<string, string>();
+  private readonly dispatchRecordIdByTaskId = new Map<string, string>();
 
   constructor(options: ThinRouterOptions) {
     this.memory = options.memory;
@@ -865,7 +909,8 @@ export class ThinRouter {
       this.pendingMemoryRefresh = true;
     }
 
-    const pendingProposals = this.memory.dream.listPendingL0Proposals();
+    const pendingProposals =
+      record.status === "completed" ? this.memory.dream.listPendingL0Proposals() : [];
     const pendingL0ProposalCount = pendingProposals.length;
     const decision = this.calm.shouldSurfaceBackgroundEvent({
       kind: "dreaming",
@@ -893,7 +938,11 @@ export class ThinRouter {
     if (pendingL0ProposalCount > 0) {
       lines.push(`Pending L0 proposals: ${pendingL0ProposalCount}`);
       for (const prop of pendingProposals.slice(0, 3)) {
-        lines.push(`- ${prop.targetFile}: ${prop.proposedAddition}`);
+        const shortRationale = prop.rationale.trim().slice(0, 120);
+        lines.push(
+          `- [${prop.id}] ${prop.targetFile}: ${prop.proposedAddition} (${shortRationale})`,
+        );
+        lines.push(`  /dream approve ${prop.id} | /dream reject ${prop.id}`);
       }
     }
 
@@ -920,21 +969,68 @@ export class ThinRouter {
 
   /**
    * Updates routing records and CalmGuard circuit state when a supervised task exits.
+   * Cancelled and interrupted exits are persisted as `blocked` and never trip the
+   * worker circuit breaker. Prior rework notes are preserved in `reason`.
    */
   recordSupervisorExit(
     taskId: string,
-    outcome: RouteOutcome,
-    options?: { workerKind?: WorkerKind; latencyMs?: number; reason?: string },
+    outcome: SupervisorExitOutcome,
+    options?: RecordSupervisorExitOptions,
   ): void {
-    const updated = this.memory.routing.updateByTaskId(taskId, {
-      outcome,
-      workerKind: options?.workerKind,
-      latencyMs: options?.latencyMs,
-      reason: options?.reason,
-    });
-    const workerKind = options?.workerKind ?? updated?.workerKind;
-    if (workerKind && (outcome === "completed" || outcome === "failed")) {
-      this.calm.recordWorkerOutcome(workerKind, outcome);
+    const isCancelledOrInterrupted = outcome === "cancelled" || outcome === "interrupted";
+    const routeOutcome: RouteOutcome = isCancelledOrInterrupted ? "blocked" : outcome;
+
+    const knownRecordId = this.dispatchRecordIdByTaskId.get(taskId);
+    const existing = knownRecordId
+      ? this.memory.routing.getById(knownRecordId)
+      : (this.memory.routing.listRecent(100).find((r) => r.taskId === taskId) ?? null);
+
+    let nextReason = options?.reason;
+    if (isCancelledOrInterrupted) {
+      const trimmed = nextReason?.trim() ?? "";
+      nextReason =
+        trimmed.length === 0
+          ? outcome
+          : trimmed.toLowerCase().startsWith(outcome)
+            ? trimmed
+            : `${outcome}: ${trimmed}`;
+    }
+
+    let finalReason = nextReason;
+    if (existing && existing.reworkCount > 0 && nextReason !== undefined) {
+      const prior = existing.reason.trim().slice(0, 120);
+      const exitPart = nextReason.trim().slice(0, 100);
+      if (exitPart.length > 0 && !existing.reason.includes(exitPart)) {
+        finalReason = `${prior} | exit: ${exitPart}`;
+      } else {
+        finalReason = existing.reason;
+      }
+    }
+
+    const updated = knownRecordId
+      ? this.memory.routing.updateOutcome(knownRecordId, {
+          outcome: routeOutcome,
+          workerKind: options?.workerKind,
+          latencyMs: options?.latencyMs,
+          reason: finalReason,
+        })
+      : this.memory.routing.updateByTaskId(taskId, {
+          outcome: routeOutcome,
+          workerKind: options?.workerKind,
+          latencyMs: options?.latencyMs,
+          reason: finalReason,
+        });
+
+    this.dispatchRecordIdByTaskId.delete(taskId);
+
+    const workerKind = options?.workerKind ?? updated?.workerKind ?? existing?.workerKind;
+    if (
+      !options?.skipCircuitBreaker &&
+      !isCancelledOrInterrupted &&
+      workerKind &&
+      (outcome === "completed" || outcome === "failed")
+    ) {
+      this.calm.recordWorkerOutcome(workerKind, outcome, undefined, taskId);
     }
     this.calm.resetTask(taskId);
   }
@@ -1012,6 +1108,7 @@ export class ThinRouter {
         slotPrefix: Type.Optional(Type.String({ description: "Optional slot key prefix" })),
       }),
       execute: async (_toolCallId, params) => {
+        this.turnUsedMemoryRecall = true;
         const result = this.memory.l1.recall(params.query, {
           limit: params.limit,
           slotPrefix: params.slotPrefix,
@@ -1037,12 +1134,22 @@ export class ThinRouter {
       }),
       execute: async (_toolCallId, params) => {
         try {
-          this.writeBudgetTracker.consume();
+          if (this.writeBudgetTracker.remaining() <= 0) {
+            throw new MemoryWriteBoundError(
+              "WRITE_BUDGET_EXCEEDED",
+              `Online memory write budget exceeded (${this.writeBudgetTracker.count() + 1}/${this.writeBudgetTracker.maxOnlineWritesPerTurn} writes this turn)`,
+              {
+                bytes: this.writeBudgetTracker.count() + 1,
+                maxBytes: this.writeBudgetTracker.maxOnlineWritesPerTurn,
+              },
+            );
+          }
           const slot = this.memory.l1.slots.setSlot(
             params.key,
             params.value,
             params.source ?? "router",
           );
+          this.writeBudgetTracker.consume(1);
           this.turnProvenance.push(
             MemoryProvenanceSchema.parse({
               layer: "L1_SLOT",
@@ -1080,12 +1187,22 @@ export class ThinRouter {
       }),
       execute: async (_toolCallId, params) => {
         try {
-          this.writeBudgetTracker.consume();
+          if (this.writeBudgetTracker.remaining() <= 0) {
+            throw new MemoryWriteBoundError(
+              "WRITE_BUDGET_EXCEEDED",
+              `Online memory write budget exceeded (${this.writeBudgetTracker.count() + 1}/${this.writeBudgetTracker.maxOnlineWritesPerTurn} writes this turn)`,
+              {
+                bytes: this.writeBudgetTracker.count() + 1,
+                maxBytes: this.writeBudgetTracker.maxOnlineWritesPerTurn,
+              },
+            );
+          }
           const entry = this.memory.l1.narratives.append(
             params.content,
             params.tags,
             params.importance,
           );
+          this.writeBudgetTracker.consume(1);
           this.turnProvenance.push(
             MemoryProvenanceSchema.parse({
               layer: "L1_NARRATIVE",
@@ -1198,7 +1315,7 @@ export class ThinRouter {
       name: "dispatch_worker",
       label: "Dispatch Worker",
       description:
-        "Dispatch an asynchronous background worker task via TaskSupervisor (pi: isolated coding worktree; headless: stateless audits/scripts/builds; sedna: browser automation; herdr: gemini/codex/devin interactive coding panes).",
+        "Dispatch an asynchronous background worker task via TaskSupervisor (pi: isolated coding worktree; headless: stateless audits/scripts/builds; sedna: browser automation; herdr: gemini/codex/devin interactive coding panes; dreaming: nightly memory consolidation into Zone B).",
       parameters: Type.Object({
         taskId: Type.Optional(Type.String()),
         workerKind: Type.Union([
@@ -1206,6 +1323,7 @@ export class ThinRouter {
           Type.Literal("sedna"),
           Type.Literal("headless"),
           Type.Literal("herdr"),
+          Type.Literal("dreaming"),
         ]),
         herdrAgent: Type.Optional(
           Type.Union([
@@ -1260,19 +1378,39 @@ export class ThinRouter {
           repoRoot: params.repoRoot,
           sednaSpace: params.sednaSpace,
         };
-        const record = await this.supervisor.dispatch(spec);
         const routingEntry = this.memory.routing.record({
           sessionId: this.sessionId,
           channel: this.channel,
           promptSummary: spec.goal,
           routeType: "worker_dispatch",
           workerKind,
-          taskId: record.taskId,
+          taskId: spec.taskId,
           reason: `dispatch_worker:${workerKind}:${spec.goal.slice(0, 80)}`,
           outcome: "pending",
         });
-        this.turnDispatchedTaskIds.push(record.taskId);
         this.turnDispatchedRecordIds.push(routingEntry.id);
+        this.dispatchRecordIdByTaskId.set(spec.taskId, routingEntry.id);
+
+        let record: TaskRecord;
+        try {
+          record = await this.supervisor.dispatch(spec);
+        } catch (err) {
+          this.memory.routing.updateOutcome(routingEntry.id, {
+            outcome: "failed",
+            reason: err instanceof Error ? err.message : "dispatch_failed",
+          });
+          this.dispatchRecordIdByTaskId.delete(spec.taskId);
+          throw err;
+        }
+        if (record.taskId !== spec.taskId) {
+          this.dispatchRecordIdByTaskId.delete(spec.taskId);
+          this.dispatchRecordIdByTaskId.set(record.taskId, routingEntry.id);
+          this.memory.routing.updateOutcome(routingEntry.id, {
+            outcome: "pending",
+            taskId: record.taskId,
+          });
+        }
+        this.turnDispatchedTaskIds.push(record.taskId);
         return makeToolTextResult(record);
       },
     });
@@ -1289,8 +1427,31 @@ export class ThinRouter {
         if (!this.supervisor) {
           throw new Error("TaskSupervisor is not configured on ThinRouter");
         }
-        this.supervisor.resumeTask(params.taskId, params.payload);
-        const task = this.supervisor.getTask(params.taskId);
+        const taskBefore = this.supervisor.getTask(params.taskId);
+        try {
+          this.supervisor.resumeTask(params.taskId, params.payload);
+        } catch (err) {
+          this.memory.routing.record({
+            sessionId: this.sessionId,
+            channel: this.channel,
+            promptSummary: taskBefore?.goal ?? `Resume ${params.taskId}`,
+            routeType: "blocked_resume",
+            workerKind: taskBefore?.workerKind,
+            reason: `resume_blocked_task:${params.taskId}:${err instanceof Error ? err.message : "failed"}`,
+            outcome: "failed",
+          });
+          throw err;
+        }
+        const task = this.supervisor.getTask(params.taskId) ?? taskBefore;
+        this.memory.routing.record({
+          sessionId: this.sessionId,
+          channel: this.channel,
+          promptSummary: task?.goal ?? `Resume ${params.taskId}`,
+          routeType: "blocked_resume",
+          workerKind: task?.workerKind,
+          reason: `resume_blocked_task:${params.taskId}`,
+          outcome: "completed",
+        });
         return makeToolTextResult(task ?? { taskId: params.taskId, resumed: true });
       },
     });
@@ -1359,10 +1520,19 @@ export class ThinRouter {
 
   /**
    * Handles a user message via Fast Triage or worker dispatch.
+   * Serializes overlapping turns so per-turn state is never clobbered.
    */
-  async handleMessage(userMessage: string): Promise<RouterTurnResult> {
+  handleMessage(userMessage: string): Promise<RouterTurnResult> {
+    const next = this.turnQueue.then(() => this.runSerializedTurn(userMessage));
+    this.turnQueue = next.catch(() => {});
+    return next;
+  }
+
+  private async runSerializedTurn(userMessage: string): Promise<RouterTurnResult> {
     this.onActivity?.();
+    this.refreshMemorySnapshotIfIdle();
     this.writeBudgetTracker.resetTurn();
+    this.turnUsedMemoryRecall = false;
     this.turnProvenance.length = 0;
     this.turnDispatchedTaskIds.length = 0;
     this.turnDispatchedRecordIds.length = 0;
@@ -1387,15 +1557,28 @@ export class ThinRouter {
         supervisor: this.supervisor,
       });
     } catch (err) {
-      this.memory.routing.record({
-        sessionId: this.sessionId,
-        channel: this.channel,
-        promptSummary: userMessage,
-        routeType: "fast_triage",
-        reason: err instanceof Error ? err.message.slice(0, 120) : "turn_error",
-        outcome: "failed",
-        latencyMs: Date.now() - startedAt,
-      });
+      const turnLatencyMs = Date.now() - startedAt;
+      if (this.turnDispatchedRecordIds.length > 0) {
+        for (const recId of this.turnDispatchedRecordIds) {
+          const existing = this.memory.routing.getById(recId);
+          if (existing && existing.latencyMs === undefined && !existing.completedAt) {
+            this.memory.routing.updateOutcome(recId, {
+              outcome: existing.outcome,
+              latencyMs: turnLatencyMs,
+            });
+          }
+        }
+      } else {
+        this.memory.routing.record({
+          sessionId: this.sessionId,
+          channel: this.channel,
+          promptSummary: userMessage,
+          routeType: "fast_triage",
+          reason: err instanceof Error ? err.message.slice(0, 120) : "turn_error",
+          outcome: "failed",
+          latencyMs: turnLatencyMs,
+        });
+      }
       throw err;
     } finally {
       this.activeTurnCount -= 1;
@@ -1435,21 +1618,31 @@ export class ThinRouter {
     );
 
     if (this.turnDispatchedRecordIds.length === 0) {
-      const routeType: RouteType = dispatchedTaskIds.length > 0 ? "worker_dispatch" : "fast_triage";
+      const routeType: RouteType =
+        dispatchedTaskIds.length > 0
+          ? "worker_dispatch"
+          : this.turnUsedMemoryRecall
+            ? "memory_recall"
+            : "fast_triage";
       this.memory.routing.record({
         sessionId: this.sessionId,
         channel: this.channel,
         promptSummary: userMessage,
         routeType,
         taskId: dispatchedTaskIds[0],
-        reason: routeType === "worker_dispatch" ? "worker_dispatch_turn" : "fast_triage_reply",
+        reason:
+          routeType === "worker_dispatch"
+            ? "worker_dispatch_turn"
+            : routeType === "memory_recall"
+              ? "memory_recall_turn"
+              : "fast_triage_reply",
         outcome: "completed",
         latencyMs,
       });
     } else {
       for (const recId of this.turnDispatchedRecordIds) {
         const existing = this.memory.routing.getById(recId);
-        if (existing) {
+        if (existing && existing.latencyMs === undefined && !existing.completedAt) {
           this.memory.routing.updateOutcome(recId, {
             outcome: existing.outcome,
             latencyMs,
@@ -1489,17 +1682,37 @@ export class ThinRouter {
       });
       throw new Error(circuit.message ?? `Circuit breaker open for worker "${spec.workerKind}"`);
     }
-    const record = await this.supervisor.dispatch(spec);
-    this.memory.routing.record({
+    const routingEntry = this.memory.routing.record({
       sessionId: this.sessionId,
       channel: this.channel,
       promptSummary: spec.goal,
       routeType: "worker_dispatch",
       workerKind: spec.workerKind,
-      taskId: record.taskId,
+      taskId: spec.taskId,
       reason: `dispatchTask:${spec.workerKind}:${spec.goal.slice(0, 80)}`,
       outcome: "pending",
     });
+    this.dispatchRecordIdByTaskId.set(spec.taskId, routingEntry.id);
+
+    let record: TaskRecord;
+    try {
+      record = await this.supervisor.dispatch(spec);
+    } catch (err) {
+      this.memory.routing.updateOutcome(routingEntry.id, {
+        outcome: "failed",
+        reason: err instanceof Error ? err.message : "dispatch_failed",
+      });
+      this.dispatchRecordIdByTaskId.delete(spec.taskId);
+      throw err;
+    }
+    if (record.taskId !== spec.taskId) {
+      this.dispatchRecordIdByTaskId.delete(spec.taskId);
+      this.dispatchRecordIdByTaskId.set(record.taskId, routingEntry.id);
+      this.memory.routing.updateOutcome(routingEntry.id, {
+        outcome: "pending",
+        taskId: record.taskId,
+      });
+    }
     return record;
   }
 
@@ -1597,8 +1810,18 @@ export class ThinRouter {
       try {
         this.supervisor.resumeTask(event.taskId, { answer });
       } catch {
-        // Task may already be resumed or no longer blocked.
+        return { answered: false, provenance: [] };
       }
+
+      this.memory.routing.record({
+        sessionId: this.sessionId,
+        channel: this.channel,
+        promptSummary: `Auto-answer ${event.taskId}: ${event.reason}`,
+        routeType: "blocked_resume",
+        workerKind: event.workerKind,
+        reason: `auto_answer_need_input:${event.taskId}:${slot.key}`,
+        outcome: "completed",
+      });
 
       const memoryCard = LayeredCardSchema.parse({
         id: randomUUID(),
@@ -1637,28 +1860,26 @@ export class ThinRouter {
   }
 
   /**
-   * Verifies a `WorkerDoneReceipt` and sends a structured follow-up rework message
-   * when verification fails, capped at `maxAutoReworks` (default `2`) per `taskId`.
+   * Verifies a `WorkerDoneReceipt` and either steers a live task with a follow-up
+   * rework message or re-dispatches a rework task when the original task has
+   * already exited and `originalSpec` is supplied. Capped at `maxAutoReworks`
+   * (default `2`) per root `taskId`.
    */
   async verifyReceiptWithRework(
     receipt: WorkerDoneReceipt,
-    opts?: { maxAutoReworks?: number; originalSpec?: WorkerTaskSpec },
-  ): Promise<{
-    cards: LayeredCard[];
-    needsRework: boolean;
-    reworkAttempt: number;
-    reworkMessageSent: boolean;
-  }> {
+    opts?: VerifyReceiptWithReworkOptions,
+  ): Promise<VerifyReceiptWithReworkResult> {
     const maxAutoReworks = opts?.maxAutoReworks ?? 2;
     const cards = this.verifyReceipt(receipt);
-    const previous = this.reworkAttempts.get(receipt.taskId) ?? 0;
+    const rootTaskId = this.reworkRootByTaskId.get(receipt.taskId) ?? receipt.taskId;
+    const previous = this.reworkAttempts.get(rootTaskId) ?? 0;
 
     if (receipt.verification.passed) {
       this.memory.routing.updateByTaskId(receipt.taskId, {
         outcome: "completed",
         workerKind: receipt.workerKind,
       });
-      this.calm.recordWorkerOutcome(receipt.workerKind, "completed");
+      this.calm.recordWorkerOutcome(receipt.workerKind, "completed", undefined, receipt.taskId);
       return {
         cards,
         needsRework: false,
@@ -1669,7 +1890,7 @@ export class ThinRouter {
 
     const nextAttempt = previous + 1;
     if (nextAttempt <= maxAutoReworks && this.supervisor) {
-      this.reworkAttempts.set(receipt.taskId, nextAttempt);
+      this.reworkAttempts.set(rootTaskId, nextAttempt);
       this.memory.routing.updateByTaskId(receipt.taskId, {
         outcome: "reworked",
         workerKind: receipt.workerKind,
@@ -1684,12 +1905,62 @@ export class ThinRouter {
         `Failed verification: ${receipt.verification.evidence}${goalLine}${nextLine}`,
       ].join("\n");
 
+      const currentTask = this.supervisor.getTask(receipt.taskId);
+      const isTerminal =
+        currentTask !== undefined && TERMINAL_TASK_STATUSES.has(currentTask.status);
+
       let reworkMessageSent = false;
-      try {
-        await this.supervisor.sendMessage(receipt.taskId, reworkMessage, "followup");
-        reworkMessageSent = true;
-      } catch {
-        reworkMessageSent = false;
+      let reworkTaskId: string | undefined;
+
+      if (isTerminal) {
+        if (opts?.originalSpec) {
+          const nextTaskId = `${rootTaskId}-rework-${nextAttempt}`;
+          const reworkSpec: WorkerTaskSpec = {
+            ...opts.originalSpec,
+            taskId: nextTaskId,
+            instructions: `${opts.originalSpec.instructions}\n\n${reworkMessage}`,
+          };
+          const reworkRouting = this.memory.routing.record({
+            sessionId: this.sessionId,
+            channel: this.channel,
+            promptSummary: reworkSpec.goal,
+            routeType: "worker_dispatch",
+            workerKind: reworkSpec.workerKind,
+            taskId: nextTaskId,
+            reason: `auto_rework:${rootTaskId}:${nextAttempt}/${maxAutoReworks}`,
+            outcome: "pending",
+          });
+          this.dispatchRecordIdByTaskId.set(nextTaskId, reworkRouting.id);
+          this.reworkRootByTaskId.set(nextTaskId, rootTaskId);
+          try {
+            const dispatched = await this.supervisor.dispatch(reworkSpec);
+            reworkTaskId = dispatched.taskId;
+            reworkMessageSent = true;
+            if (dispatched.taskId !== nextTaskId) {
+              this.dispatchRecordIdByTaskId.delete(nextTaskId);
+              this.dispatchRecordIdByTaskId.set(dispatched.taskId, reworkRouting.id);
+              this.reworkRootByTaskId.set(dispatched.taskId, rootTaskId);
+              this.memory.routing.updateOutcome(reworkRouting.id, {
+                outcome: "pending",
+                taskId: dispatched.taskId,
+              });
+            }
+          } catch (err) {
+            this.memory.routing.updateOutcome(reworkRouting.id, {
+              outcome: "failed",
+              reason: err instanceof Error ? err.message : "rework_dispatch_failed",
+            });
+            this.dispatchRecordIdByTaskId.delete(nextTaskId);
+            reworkMessageSent = false;
+          }
+        }
+      } else {
+        try {
+          await this.supervisor.sendMessage(receipt.taskId, reworkMessage, "followup");
+          reworkMessageSent = true;
+        } catch {
+          reworkMessageSent = false;
+        }
       }
 
       return {
@@ -1697,6 +1968,7 @@ export class ThinRouter {
         needsRework: true,
         reworkAttempt: nextAttempt,
         reworkMessageSent,
+        ...(reworkTaskId ? { reworkTaskId } : {}),
       };
     }
 
@@ -1705,7 +1977,7 @@ export class ThinRouter {
       workerKind: receipt.workerKind,
       reason: receipt.verification.evidence.slice(0, 120),
     });
-    this.calm.recordWorkerOutcome(receipt.workerKind, "failed");
+    this.calm.recordWorkerOutcome(receipt.workerKind, "failed", undefined, receipt.taskId);
 
     return {
       cards,

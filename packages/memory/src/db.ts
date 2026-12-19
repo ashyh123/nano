@@ -218,7 +218,8 @@ CREATE TABLE IF NOT EXISTS routing_records (
   rework_count INTEGER NOT NULL DEFAULT 0,
   latency_ms REAL,
   created_at TEXT NOT NULL,
-  completed_at TEXT
+  completed_at TEXT,
+  updated_at TEXT
 );
 
 CREATE INDEX IF NOT EXISTS idx_routing_records_created_at
@@ -255,12 +256,30 @@ export function openSqliteDb(
   return db;
 }
 
+function migrateMemoryDb(db: Database.Database): void {
+  const columns = db.prepare("PRAGMA table_info(routing_records)").all() as Array<{ name: string }>;
+  const hasUpdatedAt = columns.some((col) => col.name === "updated_at");
+  if (!hasUpdatedAt) {
+    db.exec("ALTER TABLE routing_records ADD COLUMN updated_at TEXT");
+    db.exec(
+      "UPDATE routing_records SET updated_at = COALESCE(completed_at, created_at) WHERE updated_at IS NULL",
+    );
+  }
+  db.exec(
+    "CREATE INDEX IF NOT EXISTS idx_routing_records_updated_at ON routing_records(updated_at DESC)",
+  );
+}
+
 /**
  * Open and initialize the SQLite memory database with WAL mode, foreign keys,
  * and all L1/L2/L3 tables + FTS5 indexes.
  */
 export function openMemoryDb(dbPath: string, options?: { readonly?: boolean }): Database.Database {
-  return openSqliteDb(dbPath, SCHEMA_SQL, options);
+  const db = openSqliteDb(dbPath, SCHEMA_SQL, options);
+  if (!options?.readonly) {
+    migrateMemoryDb(db);
+  }
+  return db;
 }
 
 /**

@@ -10,7 +10,7 @@ import {
 import { MemoryStore } from "@pa/memory";
 import { WorkerDoneReceiptSchema, type WorkerMessage, type WorkerTaskSpec } from "@pa/protocol";
 import { HerdrAdapter, TaskSupervisor, type WorkerContext } from "@pa/supervisor";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   DreamingWorker,
   type ExecFn,
@@ -26,6 +26,32 @@ import {
   SednaWorker,
   sednaExtension,
 } from "./index.js";
+
+const piMocks = vi.hoisted(() => ({
+  createAgentSessionImpl: undefined as ((...args: unknown[]) => Promise<unknown>) | undefined,
+  stubResourceLoader: false,
+}));
+
+vi.mock("@mariozechner/pi-coding-agent", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@mariozechner/pi-coding-agent")>();
+  return {
+    ...actual,
+    createAgentSession: (...args: unknown[]) => {
+      if (piMocks.createAgentSessionImpl) {
+        return piMocks.createAgentSessionImpl(...args);
+      }
+      return actual.createAgentSession(...(args as Parameters<typeof actual.createAgentSession>));
+    },
+    DefaultResourceLoader: class MockableResourceLoader extends actual.DefaultResourceLoader {
+      override async reload(): Promise<void> {
+        if (piMocks.stubResourceLoader) {
+          return;
+        }
+        return super.reload();
+      }
+    },
+  };
+});
 
 function makeCtx(overrides: Partial<WorkerContext> = {}): {
   ctx: WorkerContext;
@@ -1362,12 +1388,423 @@ describe("DreamingWorker", () => {
 
       expect(called).toBe(false);
       expect(receipt.status).toBe("failed");
+      expect(receipt.artifacts).toEqual([]);
+      expect(receipt.summary).toContain("aborted before start");
       expect(receipt.verification.passed).toBe(false);
       expect(receipt.verification.evidence).toContain("cancelled by user");
       const inspected = JSON.parse(await inspect(10)) as Record<string, unknown>;
       expect(inspected.phase).toBe("failed");
     } finally {
       cleanup();
+    }
+  });
+
+  it("returns failed receipt with no fake dream_run artifact when memory.dream.run throws", async () => {
+    const { store, cleanup } = createTempMemoryStore();
+    try {
+      const originalRun = store.dream.run.bind(store.dream);
+      store.dream.run = async () => {
+        throw new Error("storage unavailable");
+      };
+      try {
+        const worker = new DreamingWorker({
+          memory: store,
+          generator: async () => ({
+            upsertSlots: [],
+            deleteSlots: [],
+            upsertTopics: [],
+            archiveTopics: [],
+            pruneNarrativeIds: [],
+            l0Proposals: [],
+          }),
+        });
+        const { ctx, inspect } = makeCtx({ taskId: "dream-throw-1" });
+        const receipt = await worker.execute(
+          {
+            taskId: "dream-throw-1",
+            workerKind: "dreaming",
+            goal: "Thrown dream run",
+            instructions: "Simulate memory.dream.run throwing",
+          },
+          ctx,
+        );
+
+        expect(receipt.status).toBe("failed");
+        expect(receipt.artifacts).toEqual([]);
+        expect(receipt.summary).toContain("Dream run failed");
+        expect(receipt.summary).toContain("storage unavailable");
+        expect(receipt.verification.passed).toBe(false);
+        expect(receipt.verification.evidence).toBe("storage unavailable");
+        const inspected = JSON.parse(await inspect(10)) as Record<string, unknown>;
+        expect(inspected.phase).toBe("failed");
+        expect(inspected.runId).toBeUndefined();
+      } finally {
+        store.dream.run = originalRun;
+      }
+    } finally {
+      cleanup();
+    }
+  });
+});
+
+function trackAbortListeners(signal: AbortSignal): {
+  added: EventListenerOrEventListenerObject[];
+  removed: EventListenerOrEventListenerObject[];
+  restore: () => void;
+} {
+  const added: EventListenerOrEventListenerObject[] = [];
+  const removed: EventListenerOrEventListenerObject[] = [];
+  const origAdd = signal.addEventListener.bind(signal);
+  const origRemove = signal.removeEventListener.bind(signal);
+
+  const addSpy = vi.spyOn(signal, "addEventListener").mockImplementation((type, listener, opts) => {
+    if (type === "abort" && listener) {
+      added.push(listener);
+    }
+    return origAdd(type, listener, opts);
+  });
+  const removeSpy = vi
+    .spyOn(signal, "removeEventListener")
+    .mockImplementation((type, listener, opts) => {
+      if (type === "abort" && listener) {
+        removed.push(listener);
+      }
+      return origRemove(type, listener, opts);
+    });
+
+  return {
+    added,
+    removed,
+    restore: () => {
+      addSpy.mockRestore();
+      removeSpy.mockRestore();
+    },
+  };
+}
+
+describe("AbortSignal wiring for defaultPiSessionRunner and defaultSednaAgentRunner", () => {
+  it("PiWorker short-circuits pre-aborted signal without creating session or prompting", async () => {
+    const createSpy = vi.fn(async () => {
+      throw new Error("createAgentSession should not be called");
+    });
+    piMocks.stubResourceLoader = true;
+    piMocks.createAgentSessionImpl = createSpy;
+    const controller = new AbortController();
+    controller.abort(new Error("pi pre-abort"));
+    const tracker = trackAbortListeners(controller.signal);
+
+    try {
+      const worker = new PiWorker({
+        exec: async () => ({ exitCode: 0, stdout: "false\n", stderr: "" }),
+      });
+      const { ctx } = makeCtx({ taskId: "pi-pre-abort", signal: controller.signal });
+      const receipt = await worker.execute(
+        {
+          taskId: "pi-pre-abort",
+          workerKind: "pi",
+          goal: "Should abort before session creation",
+          instructions: "Do nothing",
+          cwd: os.tmpdir(),
+        },
+        ctx,
+      );
+
+      expect(createSpy).not.toHaveBeenCalled();
+      expect(tracker.added).toHaveLength(0);
+      expect(receipt.status).toBe("failed");
+      expect(receipt.verification.passed).toBe(false);
+      expect(receipt.summary).toContain("pi pre-abort");
+      expect(receipt.verification.evidence).toContain("pi pre-abort");
+    } finally {
+      tracker.restore();
+      piMocks.createAgentSessionImpl = undefined;
+      piMocks.stubResourceLoader = false;
+    }
+  });
+
+  it("PiWorker aborts active session mid-run, skips prompt if aborted during setup, and cleans up listeners", async () => {
+    let promptCalls = 0;
+    let abortCalls = 0;
+    let disposeCalls = 0;
+    let resolvePrompt: (() => void) | undefined;
+
+    piMocks.stubResourceLoader = true;
+    piMocks.createAgentSessionImpl = async () => ({
+      session: {
+        prompt: async () => {
+          promptCalls += 1;
+          await new Promise<void>((resolve) => {
+            resolvePrompt = resolve;
+          });
+        },
+        abort: async () => {
+          abortCalls += 1;
+          resolvePrompt?.();
+        },
+        getLastAssistantText: () => "partial text",
+        dispose: () => {
+          disposeCalls += 1;
+        },
+      },
+    });
+
+    const controller = new AbortController();
+    const tracker = trackAbortListeners(controller.signal);
+    try {
+      const worker = new PiWorker({
+        exec: async () => ({ exitCode: 0, stdout: "false\n", stderr: "" }),
+      });
+      const { ctx } = makeCtx({ taskId: "pi-mid-abort", signal: controller.signal });
+      const promise = worker.execute(
+        {
+          taskId: "pi-mid-abort",
+          workerKind: "pi",
+          goal: "Run abortable Pi session",
+          instructions: "Wait until aborted",
+          cwd: os.tmpdir(),
+        },
+        ctx,
+      );
+
+      await vi.waitFor(() => {
+        expect(promptCalls).toBe(1);
+      });
+      controller.abort(new Error("pi mid-run abort"));
+      const receipt = await promise;
+
+      expect(abortCalls).toBe(1);
+      expect(disposeCalls).toBe(1);
+      expect(tracker.added).toHaveLength(1);
+      expect(tracker.removed).toEqual(tracker.added);
+      expect(receipt.status).toBe("failed");
+      expect(receipt.verification.passed).toBe(false);
+      expect(receipt.summary).toContain("pi mid-run abort");
+      expect(receipt.verification.evidence).toContain("pi mid-run abort");
+    } finally {
+      tracker.restore();
+      piMocks.createAgentSessionImpl = undefined;
+      piMocks.stubResourceLoader = false;
+    }
+
+    // Abort firing while createAgentSession is awaiting must skip session.prompt()
+    const setupController = new AbortController();
+    let setupPromptCalls = 0;
+    let setupDisposeCalls = 0;
+    piMocks.stubResourceLoader = true;
+    piMocks.createAgentSessionImpl = async () => {
+      setupController.abort(new Error("pi abort during setup"));
+      return {
+        session: {
+          prompt: async () => {
+            setupPromptCalls += 1;
+          },
+          getLastAssistantText: () => "",
+          dispose: () => {
+            setupDisposeCalls += 1;
+          },
+        },
+      };
+    };
+
+    try {
+      const worker = new PiWorker({
+        exec: async () => ({ exitCode: 0, stdout: "false\n", stderr: "" }),
+      });
+      const { ctx } = makeCtx({ taskId: "pi-setup-abort", signal: setupController.signal });
+      const receipt = await worker.execute(
+        {
+          taskId: "pi-setup-abort",
+          workerKind: "pi",
+          goal: "Abort during session creation",
+          instructions: "Should not prompt",
+          cwd: os.tmpdir(),
+        },
+        ctx,
+      );
+
+      expect(setupPromptCalls).toBe(0);
+      expect(setupDisposeCalls).toBe(1);
+      expect(receipt.status).toBe("failed");
+      expect(receipt.verification.evidence).toContain("pi abort during setup");
+    } finally {
+      piMocks.createAgentSessionImpl = undefined;
+      piMocks.stubResourceLoader = false;
+    }
+  });
+
+  it("PiWorker removes abort listener on normal completion and tolerates sessions without abort()", async () => {
+    piMocks.stubResourceLoader = true;
+    piMocks.createAgentSessionImpl = async () => ({
+      session: {
+        prompt: async () => {},
+        getLastAssistantText: () => "Pi completed cleanly",
+        dispose: () => {},
+      },
+    });
+    const controller = new AbortController();
+    const tracker = trackAbortListeners(controller.signal);
+
+    try {
+      const worker = new PiWorker({
+        exec: async () => ({ exitCode: 0, stdout: "false\n", stderr: "" }),
+      });
+      const { ctx } = makeCtx({ taskId: "pi-clean-1", signal: controller.signal });
+      const receipt = await worker.execute(
+        {
+          taskId: "pi-clean-1",
+          workerKind: "pi",
+          goal: "Complete normally",
+          instructions: "Finish fast",
+          cwd: os.tmpdir(),
+        },
+        ctx,
+      );
+
+      expect(receipt.status).toBe("completed");
+      expect(receipt.summary).toBe("Pi completed cleanly");
+      expect(tracker.added).toHaveLength(1);
+      expect(tracker.removed).toEqual(tracker.added);
+    } finally {
+      tracker.restore();
+      piMocks.createAgentSessionImpl = undefined;
+      piMocks.stubResourceLoader = false;
+    }
+  });
+
+  it("SednaWorker short-circuits pre-aborted signal without creating session or prompting", async () => {
+    const createSpy = vi.fn(async () => {
+      throw new Error("createAgentSession should not be called");
+    });
+    piMocks.createAgentSessionImpl = createSpy;
+    const controller = new AbortController();
+    controller.abort(new Error("sedna pre-abort"));
+    const tracker = trackAbortListeners(controller.signal);
+
+    try {
+      const worker = new SednaWorker({
+        runner: new SednaRunner({ exec: async () => ({ exitCode: 0, stdout: "{}", stderr: "" }) }),
+      });
+      const { ctx } = makeCtx({ taskId: "sedna-pre-abort", signal: controller.signal });
+      const receipt = await worker.execute(
+        {
+          taskId: "sedna-pre-abort",
+          workerKind: "sedna",
+          goal: "Inspect page",
+          instructions: "Open the page and summarize it.",
+          cwd: os.tmpdir(),
+        },
+        ctx,
+      );
+
+      expect(createSpy).not.toHaveBeenCalled();
+      expect(tracker.added).toHaveLength(0);
+      expect(receipt.status).toBe("failed");
+      expect(receipt.verification.passed).toBe(false);
+      expect(receipt.summary).toContain("sedna pre-abort");
+      expect(receipt.verification.evidence).toContain("sedna pre-abort");
+    } finally {
+      tracker.restore();
+      piMocks.createAgentSessionImpl = undefined;
+    }
+  });
+
+  it("SednaWorker aborts active session mid-run, cleans up listeners, and preserves summary on success", async () => {
+    let promptCalls = 0;
+    let abortCalls = 0;
+    let disposeCalls = 0;
+    let resolvePrompt: (() => void) | undefined;
+
+    piMocks.createAgentSessionImpl = async () => ({
+      session: {
+        prompt: async () => {
+          promptCalls += 1;
+          await new Promise<void>((resolve) => {
+            resolvePrompt = resolve;
+          });
+        },
+        abort: async () => {
+          abortCalls += 1;
+          resolvePrompt?.();
+        },
+        getLastAssistantText: () => "partial sedna text",
+        dispose: () => {
+          disposeCalls += 1;
+        },
+      },
+    });
+
+    const controller = new AbortController();
+    const tracker = trackAbortListeners(controller.signal);
+    try {
+      const worker = new SednaWorker({
+        runner: new SednaRunner({ exec: async () => ({ exitCode: 0, stdout: "{}", stderr: "" }) }),
+      });
+      const { ctx, inspect } = makeCtx({ taskId: "sedna-mid-abort", signal: controller.signal });
+      const promise = worker.execute(
+        {
+          taskId: "sedna-mid-abort",
+          workerKind: "sedna",
+          goal: "Inspect abortable page",
+          instructions: "Wait until aborted",
+          cwd: os.tmpdir(),
+        },
+        ctx,
+      );
+
+      await vi.waitFor(() => {
+        expect(promptCalls).toBe(1);
+      });
+      controller.abort(new Error("sedna mid-run abort"));
+      const receipt = await promise;
+
+      expect(abortCalls).toBe(1);
+      expect(disposeCalls).toBe(1);
+      expect(tracker.added).toHaveLength(1);
+      expect(tracker.removed).toEqual(tracker.added);
+      expect(receipt.status).toBe("failed");
+      expect(receipt.verification.passed).toBe(false);
+      expect(receipt.summary).toContain("sedna mid-run abort");
+      expect(receipt.verification.evidence).toContain("sedna mid-run abort");
+      expect(await inspect(5)).toContain("sedna mid-run abort");
+    } finally {
+      tracker.restore();
+      piMocks.createAgentSessionImpl = undefined;
+    }
+
+    // Normal completion preserves summary and removes abort listener.
+    piMocks.createAgentSessionImpl = async () => ({
+      session: {
+        prompt: async () => {},
+        getLastAssistantText: () => "Observed 3 rows",
+        dispose: () => {},
+      },
+    });
+    const okController = new AbortController();
+    const okTracker = trackAbortListeners(okController.signal);
+    try {
+      const worker = new SednaWorker({
+        runner: new SednaRunner({ exec: async () => ({ exitCode: 0, stdout: "{}", stderr: "" }) }),
+      });
+      const { ctx, inspect } = makeCtx({ taskId: "sedna-ok-1", signal: okController.signal });
+      const receipt = await worker.execute(
+        {
+          taskId: "sedna-ok-1",
+          workerKind: "sedna",
+          goal: "Count rows",
+          instructions: "Open the page and count rows.",
+          cwd: os.tmpdir(),
+        },
+        ctx,
+      );
+
+      expect(receipt.status).toBe("completed");
+      expect(receipt.summary).toBe("Observed 3 rows");
+      expect(await inspect(5)).toContain("Observed 3 rows");
+      expect(okTracker.added).toHaveLength(1);
+      expect(okTracker.removed).toEqual(okTracker.added);
+    } finally {
+      okTracker.restore();
+      piMocks.createAgentSessionImpl = undefined;
     }
   });
 });

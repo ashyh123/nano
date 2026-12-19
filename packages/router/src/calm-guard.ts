@@ -39,6 +39,8 @@ const TERMINAL_OR_ACTIONABLE_STATES: ReadonlySet<string> = new Set([
   "interrupted",
 ]);
 
+const MAX_SEEN_TASK_OUTCOMES = 1024;
+
 interface WorkerFailureState {
   failureTimestamps: number[];
   openUntil: number;
@@ -48,6 +50,7 @@ export class CalmGuard {
   readonly policy: CalmPolicy;
   private readonly lastStateNotifyAt = new Map<string, number>();
   private readonly workerFailures = new Map<string, WorkerFailureState>();
+  private readonly seenTaskOutcomes = new Set<string>();
 
   constructor(policy?: Partial<CalmPolicy>) {
     this.policy = {
@@ -147,13 +150,30 @@ export class CalmGuard {
 
   /**
    * Tracks consecutive failures per workerKind within `failureWindowMs`.
-   * Resets failure state when a task completes.
+   * Resets failure state when a task completes. When `taskId` is supplied,
+   * duplicate terminal outcomes for the same `(workerKind, taskId, outcome)`
+   * are ignored so a single task cannot be double-counted.
    */
   recordWorkerOutcome(
     workerKind: string,
     outcome: "completed" | "failed",
     now: number = Date.now(),
+    taskId?: string,
   ): void {
+    if (taskId) {
+      const outcomeKey = `${workerKind}:${taskId}:${outcome}`;
+      if (this.seenTaskOutcomes.has(outcomeKey)) {
+        return;
+      }
+      this.seenTaskOutcomes.add(outcomeKey);
+      if (this.seenTaskOutcomes.size > MAX_SEEN_TASK_OUTCOMES) {
+        const oldest = this.seenTaskOutcomes.values().next().value;
+        if (oldest !== undefined) {
+          this.seenTaskOutcomes.delete(oldest);
+        }
+      }
+    }
+
     if (outcome === "completed") {
       this.workerFailures.delete(workerKind);
       return;
@@ -163,6 +183,11 @@ export class CalmGuard {
       failureTimestamps: [],
       openUntil: 0,
     };
+
+    if (entry.openUntil > 0 && entry.openUntil <= now) {
+      entry.openUntil = 0;
+      entry.failureTimestamps = [];
+    }
 
     entry.failureTimestamps = entry.failureTimestamps.filter(
       (ts) => now - ts <= this.policy.failureWindowMs,
@@ -203,6 +228,9 @@ export class CalmGuard {
 
     if (entry.openUntil > 0 && entry.openUntil <= now) {
       entry.openUntil = 0;
+      entry.failureTimestamps = [];
+      this.workerFailures.delete(workerKind);
+      return { open: false, failures: 0, retryAfterMs: 0 };
     }
 
     if (entry.failureTimestamps.length === 0) {
@@ -224,5 +252,6 @@ export class CalmGuard {
   resetAll(): void {
     this.lastStateNotifyAt.clear();
     this.workerFailures.clear();
+    this.seenTaskOutcomes.clear();
   }
 }

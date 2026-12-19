@@ -115,9 +115,30 @@ export interface PiWorkerOptions {
   approvalConfig?: ApprovalPolicyConfig;
 }
 
+function getAbortReasonMessage(signal: AbortSignal, fallback: string): string {
+  if (signal.reason instanceof Error && signal.reason.message) {
+    return signal.reason.message;
+  }
+  if (typeof signal.reason === "string" && signal.reason.length > 0) {
+    return signal.reason;
+  }
+  return fallback;
+}
+
 export async function defaultPiSessionRunner(
   input: PiSessionRunInput,
 ): Promise<PiSessionRunOutput> {
+  if (input.signal?.aborted) {
+    const msg = getAbortReasonMessage(input.signal, "Pi session aborted");
+    return {
+      ok: false,
+      summary: `Pi session aborted: ${msg}`,
+      outputText: "",
+      stderr: msg,
+      verificationEvidence: msg,
+    };
+  }
+
   const approvalExtension: ExtensionFactory = (pi) => {
     pi.on("tool_call", async (event) => {
       if (isToolCallEventType("bash", event) && input.onApprovalRequired) {
@@ -192,17 +213,58 @@ export async function defaultPiSessionRunner(
     }
   };
 
+  let abortListenerAttached = false;
+  const onAbort = (): void => {
+    disposed = true;
+    const maybeAbort = (session as { abort?: () => Promise<void> | void }).abort;
+    if (typeof maybeAbort === "function") {
+      try {
+        void Promise.resolve(maybeAbort.call(session)).catch(() => {});
+      } catch {
+        // Best-effort abort during cancellation.
+      }
+    }
+  };
+
   try {
+    if (input.signal?.aborted) {
+      const msg = getAbortReasonMessage(input.signal, "Pi session aborted");
+      return {
+        ok: false,
+        summary: `Pi session aborted: ${msg}`,
+        outputText: "",
+        stderr: msg,
+        verificationEvidence: msg,
+      };
+    }
+    if (input.signal) {
+      input.signal.addEventListener("abort", onAbort, { once: true });
+      abortListenerAttached = true;
+    }
+
     promptActive = true;
     input.onSteeringSubscribe?.(forwardSteering);
     const fullPrompt = `${input.systemPromptGuidance}\n\n${input.prompt}`;
     await session.prompt(fullPrompt);
     promptActive = false;
     while (pendingFallbackPrompts.length > 0 && !disposed) {
+      if (input.signal?.aborted) {
+        break;
+      }
       const nextPrompt = pendingFallbackPrompts.shift();
       if (nextPrompt !== undefined) {
         await session.prompt(nextPrompt);
       }
+    }
+    if (input.signal?.aborted) {
+      const msg = getAbortReasonMessage(input.signal, "Pi session aborted");
+      return {
+        ok: false,
+        summary: `Pi session aborted: ${msg}`,
+        outputText: "",
+        stderr: msg,
+        verificationEvidence: msg,
+      };
     }
     const outputText = session.getLastAssistantText() ?? "";
     return {
@@ -212,6 +274,16 @@ export async function defaultPiSessionRunner(
       verificationEvidence: outputText || "Pi agent session completed without error",
     };
   } catch (err) {
+    if (input.signal?.aborted) {
+      const msg = getAbortReasonMessage(input.signal, "Pi session aborted");
+      return {
+        ok: false,
+        summary: `Pi session aborted: ${msg}`,
+        outputText: "",
+        stderr: msg,
+        verificationEvidence: msg,
+      };
+    }
     const msg = err instanceof Error ? err.message : String(err);
     return {
       ok: false,
@@ -223,6 +295,9 @@ export async function defaultPiSessionRunner(
   } finally {
     promptActive = false;
     disposed = true;
+    if (abortListenerAttached && input.signal) {
+      input.signal.removeEventListener("abort", onAbort);
+    }
     unsubscribe?.();
     session.dispose();
   }

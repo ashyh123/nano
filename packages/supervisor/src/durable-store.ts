@@ -321,10 +321,14 @@ export class DurableTaskStore {
     const safeLimit = Math.max(1, Math.floor(limit));
     const rows = this.db
       .prepare(
-        `SELECT * FROM supervisor_events
-         WHERE task_id = ?
-         ORDER BY id ASC
-         LIMIT ?`,
+        `SELECT id, task_id, event_type, payload_json, created_at FROM (
+           SELECT id, task_id, event_type, payload_json, created_at
+           FROM supervisor_events
+           WHERE task_id = ?
+           ORDER BY id DESC
+           LIMIT ?
+         )
+         ORDER BY id ASC`,
       )
       .all(taskId, safeLimit) as EventRow[];
     return rows.map(rowToEvent);

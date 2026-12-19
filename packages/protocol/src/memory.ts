@@ -22,12 +22,12 @@ export const MemoryProvenanceSchema = z.object({
 export type MemoryProvenance = z.infer<typeof MemoryProvenanceSchema>;
 
 export const L2RollingRecapSchema = z.object({
-  goal: z.string().min(1),
-  decisions: z.array(z.string()).default([]),
-  state: z.string().min(1),
-  artifacts: z.array(z.string()).default([]),
-  risks: z.array(z.string()).default([]),
-  next: z.array(z.string()).default([]),
+  goal: z.string().min(1).max(2048),
+  decisions: z.array(z.string().max(512)).max(32).default([]),
+  state: z.string().min(1).max(2048),
+  artifacts: z.array(z.string().max(512)).max(32).default([]),
+  risks: z.array(z.string().max(512)).max(32).default([]),
+  next: z.array(z.string().max(512)).max(32).default([]),
   ledgerSessionId: z.string().min(1),
   createdAt: z.string().min(1),
 });

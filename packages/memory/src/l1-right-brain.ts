@@ -23,6 +23,7 @@ export type MemoryWriteBoundCode =
   | "NARRATIVE_TOO_LARGE"
   | "NARRATIVE_TOO_MANY_TAGS"
   | "NARRATIVE_TAG_TOO_LARGE"
+  | "INVALID_IMPORTANCE"
   | "FORBIDDEN_PROMPT_MARKER"
   | "WRITE_BUDGET_EXCEEDED";
 
@@ -392,6 +393,12 @@ export class NarrativeStream {
     importance: number = 1.0,
     createdAt: string = new Date().toISOString(),
   ): NarrativeEntry {
+    if (!Number.isFinite(importance) || importance < 0) {
+      throw new MemoryWriteBoundError(
+        "INVALID_IMPORTANCE",
+        `Narrative importance must be a finite non-negative number (got ${importance})`,
+      );
+    }
     this.guard.assertNarrativeWrite(content, tags);
 
     const id = randomUUID();
@@ -606,6 +613,21 @@ export class TopicIndex {
   constructor(private readonly db: Database.Database) {}
 
   upsertTopic(input: UpsertTopicInput): TopicEntry {
+    const fieldsToCheck: ReadonlyArray<[string, string]> = [
+      ["slug", input.slug],
+      ["title", input.title],
+      ["summary", input.summary],
+      ...(input.synonyms ?? []).map((s): [string, string] => ["synonym", s]),
+    ];
+    for (const [field, value] of fieldsToCheck) {
+      if (containsForbiddenPromptMarker(value)) {
+        throw new MemoryWriteBoundError(
+          "FORBIDDEN_PROMPT_MARKER",
+          `Forbidden prompt marker detected in topic "${input.slug}" ${field}`,
+        );
+      }
+    }
+
     const existing = this.getBySlug(input.slug);
     const nowIso = input.now ?? new Date().toISOString();
     const entry = TopicEntrySchema.parse({

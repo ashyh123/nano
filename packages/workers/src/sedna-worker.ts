@@ -180,9 +180,28 @@ export function resolveSednaAgentModelConfig(
   return { model, thinkingLevel };
 }
 
+function getAbortReasonMessage(signal: AbortSignal, fallback: string): string {
+  if (signal.reason instanceof Error && signal.reason.message) {
+    return signal.reason.message;
+  }
+  if (typeof signal.reason === "string" && signal.reason.length > 0) {
+    return signal.reason;
+  }
+  return fallback;
+}
+
 export async function defaultSednaAgentRunner(
   input: SednaAgentRunInput,
 ): Promise<SednaAgentRunOutput> {
+  if (input.signal?.aborted) {
+    const msg = getAbortReasonMessage(input.signal, "Agentic Sedna task aborted");
+    return {
+      ok: false,
+      summary: `Agentic Sedna task aborted: ${msg}`,
+      evidence: msg,
+    };
+  }
+
   const authStorage = AuthStorage.create();
   const modelRegistry = ModelRegistry.create(authStorage);
   registerSednaDeepSeekModels(modelRegistry);
@@ -199,7 +218,32 @@ export async function defaultSednaAgentRunner(
     sessionManager: SessionManager.inMemory(),
   });
 
+  let abortListenerAttached = false;
+  const onAbort = (): void => {
+    const maybeAbort = (session as { abort?: () => Promise<void> | void }).abort;
+    if (typeof maybeAbort === "function") {
+      try {
+        void Promise.resolve(maybeAbort.call(session)).catch(() => {});
+      } catch {
+        // Best-effort abort during cancellation.
+      }
+    }
+  };
+
   try {
+    if (input.signal?.aborted) {
+      const msg = getAbortReasonMessage(input.signal, "Agentic Sedna task aborted");
+      return {
+        ok: false,
+        summary: `Agentic Sedna task aborted: ${msg}`,
+        evidence: msg,
+      };
+    }
+    if (input.signal) {
+      input.signal.addEventListener("abort", onAbort, { once: true });
+      abortListenerAttached = true;
+    }
+
     const prompt = [
       input.skillGuide,
       "",
@@ -211,6 +255,14 @@ export async function defaultSednaAgentRunner(
     ].join("\n");
 
     await session.prompt(prompt);
+    if (input.signal?.aborted) {
+      const msg = getAbortReasonMessage(input.signal, "Agentic Sedna task aborted");
+      return {
+        ok: false,
+        summary: `Agentic Sedna task aborted: ${msg}`,
+        evidence: msg,
+      };
+    }
     const text = session.getLastAssistantText() ?? "";
     return {
       ok: text.trim().length > 0,
@@ -218,6 +270,14 @@ export async function defaultSednaAgentRunner(
       evidence: text || `Completed in session ${input.sessionId}`,
     };
   } catch (err) {
+    if (input.signal?.aborted) {
+      const msg = getAbortReasonMessage(input.signal, "Agentic Sedna task aborted");
+      return {
+        ok: false,
+        summary: `Agentic Sedna task aborted: ${msg}`,
+        evidence: msg,
+      };
+    }
     const msg = err instanceof Error ? err.message : String(err);
     return {
       ok: false,
@@ -225,6 +285,9 @@ export async function defaultSednaAgentRunner(
       evidence: msg,
     };
   } finally {
+    if (abortListenerAttached && input.signal) {
+      input.signal.removeEventListener("abort", onAbort);
+    }
     session.dispose();
   }
 }

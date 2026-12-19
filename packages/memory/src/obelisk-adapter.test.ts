@@ -315,4 +315,54 @@ describe("ObeliskAdapter", () => {
 
     store.close();
   });
+
+  it("falls back to L3Ledger on unexpected non-array JSON search payloads and retries binary lookup after miss", async () => {
+    const store = new MemoryStore({
+      dbPath: join(tempDir, "memory.db"),
+      l0Dir: join(tempDir, "l0"),
+    });
+
+    store.l3.appendSession({
+      id: "sess-fallback-shape",
+      summary: "Fallback shape target",
+      transcriptJsonl: '{"role":"user","content":"shape check fallback"}',
+      createdAt: "2026-12-18T11:00:00.000Z",
+    });
+
+    for (const badPayload of ["{}", '{"ok":true}', '"plain string"', "42", "null"]) {
+      const adapter = new ObeliskAdapter(store.l3, {
+        binPath: "/usr/local/bin/obelisk",
+        execFileFn: vi.fn(async () => ({ stdout: badPayload, stderr: "" })),
+      });
+      const res = await adapter.search("shape", 5);
+      expect(res.source).toBe("l3_fallback");
+      expect(res.hits[0]?.id).toBe("sess-fallback-shape");
+    }
+
+    // Lookup miss must not be cached permanently
+    let installed = false;
+    const execFileFn = vi.fn(async (file: string, args: readonly string[]) => {
+      if (file === "which" && args[0] === "obelisk") {
+        if (!installed) {
+          throw new Error("not found");
+        }
+        return { stdout: "/opt/bin/obelisk\n", stderr: "" };
+      }
+      if (file === "/opt/bin/obelisk" && args[0] === "--version") {
+        return { stdout: "0.5.0\n", stderr: "" };
+      }
+      throw new Error(`Unexpected call: ${file} ${args.join(" ")}`);
+    });
+
+    const dynamicAdapter = new ObeliskAdapter(store.l3, { execFileFn });
+    const before = await dynamicAdapter.status();
+    expect(before.available).toBe(false);
+
+    installed = true;
+    const after = await dynamicAdapter.status();
+    expect(after.available).toBe(true);
+    expect(after.binPath).toBe("/opt/bin/obelisk");
+
+    store.close();
+  });
 });

@@ -69,6 +69,9 @@ const READ_ONLY_BASH_PREFIXES = [
   "sedna doctor",
 ];
 
+const SHELL_METACHAR_OR_NEWLINE_RE = /[;|&><`\r\n]|\$\(/;
+const DANGEROUS_FIND_FLAG_RE = /(?:^|\s)-(?:exec|execdir|ok|okdir|delete)(?=\s|$)/;
+
 function classifyRisk(action: ApprovalAction): { risk: ActionRiskLevel; reason?: string } {
   const combined = `${action.summary}\n${action.detail}\n${action.target ?? ""}`;
 
@@ -93,7 +96,10 @@ function classifyRisk(action: ApprovalAction): { risk: ActionRiskLevel; reason?:
 
   if (action.kind === "bash") {
     const trimmed = action.detail.trim();
+    const isFind = trimmed === "find" || trimmed.startsWith("find ");
     if (
+      !SHELL_METACHAR_OR_NEWLINE_RE.test(trimmed) &&
+      !(isFind && DANGEROUS_FIND_FLAG_RE.test(trimmed)) &&
       READ_ONLY_BASH_PREFIXES.some(
         (prefix) => trimmed === prefix || trimmed.startsWith(`${prefix} `),
       )

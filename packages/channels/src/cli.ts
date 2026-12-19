@@ -23,6 +23,7 @@ import {
   type RouteOutcome,
   type WorkerInspectResult,
   type WorkerKind,
+  type WorkerTaskSpec,
   WorkerTaskSpecSchema,
 } from "@pa/protocol";
 import {
@@ -31,7 +32,13 @@ import {
   hasConfiguredLlmKey,
   ThinRouter,
 } from "@pa/router";
-import { defaultSocketPath, HerdrAdapter, SocketBusClient, TaskSupervisor } from "@pa/supervisor";
+import {
+  defaultSocketPath,
+  HerdrAdapter,
+  SocketBusClient,
+  type TaskStatus,
+  TaskSupervisor,
+} from "@pa/supervisor";
 import {
   DreamingWorker,
   HeadlessWorker,
@@ -177,7 +184,13 @@ function makeSystemCard(title: string, body: string): LayeredCard {
   });
 }
 
-export function mapExitEventToRouteOutcome(event: ExitEvent): RouteOutcome {
+export function mapExitEventToRouteOutcome(
+  event: ExitEvent,
+  taskStatus?: TaskStatus,
+): RouteOutcome | "cancelled" | "interrupted" {
+  if (taskStatus === "cancelled" || taskStatus === "interrupted") {
+    return taskStatus;
+  }
   if (event.receipt) {
     if (event.receipt.status === "blocked") {
       return "blocked";
@@ -196,15 +209,59 @@ export function findDreamRunFromExit(memory: MemoryStore, event: ExitEvent): Dre
   )?.location;
   const runId = artifactLoc?.slice("dream_run:".length);
   if (runId) {
-    const matched = memory.dream.listRuns(10).find((r) => r.id === runId);
-    if (matched) {
-      return matched;
-    }
-  }
-  if (event.exitCode === 0 && event.receipt?.status === "completed") {
-    return memory.dream.getStatus().latestRun ?? null;
+    return memory.dream.getRunById(runId);
   }
   return null;
+}
+
+export function formatDreamStatusBody(memory: MemoryStore, includeWatermarks = false): string {
+  const status = memory.dream.getStatus();
+  const latest = status.latestRun
+    ? `${status.latestRun.id} (${status.latestRun.status}, mode=${status.latestRun.triggerMode}, diff=${status.latestRun.diffSummary ?? "none"}, zoneB=${status.latestRun.zoneBBytes ?? "n/a"}B)`
+    : "none";
+  const lines = [
+    `RunDate: ${status.runDate}`,
+    `CompletedToday: ${status.hasCompletedToday}`,
+    `MissedRunDate: ${status.missedRunDate ?? "none"}`,
+    `HasNewData: ${status.hasNewData}`,
+    `PendingL0Proposals: ${status.pendingL0ProposalCount}`,
+    `LatestRun: ${latest}`,
+  ];
+  if (includeWatermarks) {
+    lines.push(
+      `Watermarks: session=${status.watermarks.sessionId ?? "none"}, narrativeAt=${status.watermarks.narrativeAt ?? "none"}`,
+    );
+  }
+  return lines.join("\n");
+}
+
+export function formatDreamDiffBody(memory: MemoryStore): string {
+  const diff = memory.dream.getLatestDiff();
+  if (!diff) {
+    return "No completed dream runs yet.";
+  }
+  return [
+    `RunId: ${diff.runId} (${diff.runDate})`,
+    `Summary: ${diff.diffSummary}`,
+    `ZoneBBytes: ${diff.zoneBBytes ?? "n/a"}`,
+    `FinishedAt: ${diff.finishedAt ?? "n/a"}`,
+    diff.patch ? `Patch:\n${JSON.stringify(diff.patch, null, 2)}` : "Patch: (none)",
+  ].join("\n");
+}
+
+export function formatDreamProposalsBody(memory: MemoryStore): string {
+  const proposals = memory.dream.listPendingL0Proposals();
+  if (proposals.length === 0) {
+    return "No pending L0 proposals.";
+  }
+  const lines: string[] = [`Pending L0 Proposals (${proposals.length}):`];
+  for (const proposal of proposals) {
+    lines.push(`- id=${proposal.id} targetFile=${proposal.targetFile}`);
+    lines.push(`  proposedAddition: ${proposal.proposedAddition}`);
+    lines.push(`  rationale: ${proposal.rationale}`);
+  }
+  lines.push("Use /dream approve <id> or /dream reject <id> to resolve.");
+  return lines.join("\n");
 }
 
 export function parseRoutesLimit(rawArg: string, defaultLimit: number = 10): number | null {
@@ -251,7 +308,7 @@ export function formatRoutesBody(memory: MemoryStore, limit: number): string {
   for (const rec of records) {
     const workerTag = rec.workerKind ? `[${rec.workerKind}] ` : "";
     const taskTag = rec.taskId ? `task=${rec.taskId} ` : "";
-    const latency = rec.latencyMs !== undefined ? `${rec.latencyMs}ms` : "n/a";
+    const latency = rec.latencyMs !== undefined ? `${Math.round(rec.latencyMs)}ms` : "n/a";
     lines.push(
       `- [${rec.routeType}/${rec.outcome}] ${workerTag}${taskTag}reworks=${rec.reworkCount} latency=${latency} — ${rec.promptSummary} (${rec.reason})`,
     );
@@ -395,9 +452,12 @@ export async function createCliRuntime(options: CliChannelOptions = {}): Promise
     },
   });
 
+  const dispatchedSpecs = new Map<string, WorkerTaskSpec>();
+
   dreamScheduler = new DreamScheduler({
     consolidator: memory.dream,
     generator: dreamGenerator,
+    canRun: () => Boolean(options.dreamGenerator || hasConfiguredLlmKey()),
     hasActiveTasks: () =>
       supervisor
         .listTasks()
@@ -429,7 +489,12 @@ export async function createCliRuntime(options: CliChannelOptions = {}): Promise
   if (options.enableDreamScheduler) {
     dreamScheduler.start();
     if (options.dreamGenerator || hasConfiguredLlmKey()) {
-      startupCatchUpPromise = dreamScheduler.runStartupCatchUp().catch(() => null);
+      startupCatchUpPromise = dreamScheduler.runStartupCatchUp().catch((err) => {
+        void channel.sendCard(
+          makeSystemCard("Dream Catch-Up Error", err instanceof Error ? err.message : String(err)),
+        );
+        return null;
+      });
     }
   }
 
@@ -470,12 +535,25 @@ export async function createCliRuntime(options: CliChannelOptions = {}): Promise
 
     const parsedSpec = CliCronWorkerDispatchPayloadSchema.parse(rawPayload);
     const taskId = parsedSpec.taskId ?? `${parsedSpec.workerKind}-${randomUUID().slice(0, 8)}`;
-    const record = await supervisor.dispatch({
+    const spec: WorkerTaskSpec = {
       ...parsedSpec,
       taskId,
       instructions: parsedSpec.instructions ?? parsedSpec.goal,
       cwd: parsedSpec.cwd ?? process.cwd(),
-    });
+    };
+    let record: Awaited<ReturnType<typeof router.dispatchTask>>;
+    try {
+      record = await router.dispatchTask(spec);
+    } catch (err) {
+      await channel.sendCard(
+        makeSystemCard(
+          `Cron Worker Dispatch Blocked (${job.name})`,
+          err instanceof Error ? err.message : String(err),
+        ),
+      );
+      return;
+    }
+    dispatchedSpecs.set(record.taskId, { ...spec, taskId: record.taskId });
     await channel.sendCard(
       LayeredCardSchema.parse({
         id: randomUUID(),
@@ -509,7 +587,10 @@ export async function createCliRuntime(options: CliChannelOptions = {}): Promise
       return;
     }
     if (event.type === "exit") {
-      const outcome = mapExitEventToRouteOutcome(event);
+      const taskStatus = supervisor.getTask(event.taskId)?.status;
+      const outcome = mapExitEventToRouteOutcome(event, taskStatus);
+      const originalSpec = dispatchedSpecs.get(event.taskId);
+      dispatchedSpecs.delete(event.taskId);
       const exitReason =
         event.receipt?.verification.evidence ||
         event.stderr?.trim() ||
@@ -530,9 +611,51 @@ export async function createCliRuntime(options: CliChannelOptions = {}): Promise
           status: outcome,
           error: outcome === "failed" ? exitReason : undefined,
         });
-        if (!decision.surface) {
-          return;
+        if (decision.surface || outcome === "failed") {
+          void channel.sendCard(
+            LayeredCardSchema.parse({
+              id: randomUUID(),
+              kind: "memory",
+              title: "Dreaming Failed",
+              body: `Task ${event.taskId} exited without a dream run artifact (${outcome}): ${exitReason}`,
+              taskId: event.taskId,
+              status: outcome === "failed" ? "failed" : outcome,
+              provenance: [],
+              createdAt: new Date().toISOString(),
+            }),
+          );
         }
+        return;
+      }
+      if (
+        event.receipt &&
+        outcome !== "cancelled" &&
+        outcome !== "interrupted" &&
+        (event.receipt.verification.passed || originalSpec !== undefined)
+      ) {
+        const receipt = event.receipt;
+        void router
+          .verifyReceiptWithRework(
+            receipt,
+            originalSpec && !receipt.verification.passed ? { originalSpec } : undefined,
+          )
+          .then((res) => {
+            if (res.reworkTaskId && originalSpec) {
+              dispatchedSpecs.set(res.reworkTaskId, {
+                ...originalSpec,
+                taskId: res.reworkTaskId,
+              });
+            }
+          })
+          .catch((err) => {
+            void channel.sendCard(
+              makeSystemCard(
+                "Receipt Verification Error",
+                err instanceof Error ? err.message : String(err),
+              ),
+            );
+          });
+        return;
       }
     }
     // Note: router.socketEventToCards already applies router.calm.shouldNotifyState on "state" events.
@@ -792,12 +915,25 @@ export async function createCliRuntime(options: CliChannelOptions = {}): Promise
       }
 
       const taskId = `sedna-${randomUUID().slice(0, 8)}`;
-      const record = await supervisor.dispatch({
+      const spec: WorkerTaskSpec = {
         taskId,
         workerKind: "sedna",
         goal: arg,
         instructions: arg,
-      });
+      };
+      let record: Awaited<ReturnType<typeof router.dispatchTask>>;
+      try {
+        record = await router.dispatchTask(spec);
+      } catch (err) {
+        await channel.sendCard(
+          makeSystemCard(
+            "Worker Dispatch Blocked",
+            err instanceof Error ? err.message : String(err),
+          ),
+        );
+        return true;
+      }
+      dispatchedSpecs.set(record.taskId, { ...spec, taskId: record.taskId });
       await channel.sendCard(
         LayeredCardSchema.parse({
           id: randomUUID(),
@@ -847,43 +983,53 @@ export async function createCliRuntime(options: CliChannelOptions = {}): Promise
       const arg = line.slice("/dream".length).trim();
 
       if (arg === "" || arg === "status") {
-        const status = memory.dream.getStatus();
-        const latest = status.latestRun
-          ? `${status.latestRun.id} (${status.latestRun.status}, mode=${status.latestRun.triggerMode}, diff=${status.latestRun.diffSummary ?? "none"}, zoneB=${status.latestRun.zoneBBytes ?? "n/a"}B)`
-          : "none";
+        await channel.sendCard(makeSystemCard("Dream Status", formatDreamStatusBody(memory, true)));
+        return true;
+      }
+
+      if (arg === "diff") {
+        await channel.sendCard(makeSystemCard("Dream Diff", formatDreamDiffBody(memory)));
+        return true;
+      }
+
+      if (arg === "proposals") {
+        await channel.sendCard(
+          makeSystemCard("Dream L0 Proposals", formatDreamProposalsBody(memory)),
+        );
+        return true;
+      }
+
+      if (arg === "approve" || arg.startsWith("approve ")) {
+        const id = arg.slice("approve".length).trim();
+        if (!id) {
+          await channel.sendCard(makeSystemCard("Usage", "/dream approve <id>"));
+          return true;
+        }
+        const resolved = memory.dream.resolveL0Proposal(id, "approved");
         await channel.sendCard(
           makeSystemCard(
-            "Dream Status",
-            [
-              `RunDate: ${status.runDate}`,
-              `CompletedToday: ${status.hasCompletedToday}`,
-              `MissedRunDate: ${status.missedRunDate ?? "none"}`,
-              `HasNewData: ${status.hasNewData}`,
-              `PendingL0Proposals: ${status.pendingL0ProposalCount}`,
-              `LatestRun: ${latest}`,
-              `Watermarks: session=${status.watermarks.sessionId ?? "none"}, narrativeAt=${status.watermarks.narrativeAt ?? "none"}`,
-            ].join("\n"),
+            resolved ? "Dream L0 Proposal Approved" : "Dream L0 Proposal Not Found",
+            resolved
+              ? `Approved proposal ${resolved.id} (${resolved.targetFile}): ${resolved.proposedAddition}`
+              : `No pending L0 proposal found with id "${id}".`,
           ),
         );
         return true;
       }
 
-      if (arg === "diff") {
-        const diff = memory.dream.getLatestDiff();
-        if (!diff) {
-          await channel.sendCard(makeSystemCard("Dream Diff", "No completed dream runs yet."));
+      if (arg === "reject" || arg.startsWith("reject ")) {
+        const id = arg.slice("reject".length).trim();
+        if (!id) {
+          await channel.sendCard(makeSystemCard("Usage", "/dream reject <id>"));
           return true;
         }
+        const resolved = memory.dream.resolveL0Proposal(id, "rejected");
         await channel.sendCard(
           makeSystemCard(
-            "Dream Diff",
-            [
-              `RunId: ${diff.runId} (${diff.runDate})`,
-              `Summary: ${diff.diffSummary}`,
-              `ZoneBBytes: ${diff.zoneBBytes ?? "n/a"}`,
-              `FinishedAt: ${diff.finishedAt ?? "n/a"}`,
-              diff.patch ? `Patch:\n${JSON.stringify(diff.patch, null, 2)}` : "Patch: (none)",
-            ].join("\n"),
+            resolved ? "Dream L0 Proposal Rejected" : "Dream L0 Proposal Not Found",
+            resolved
+              ? `Rejected proposal ${resolved.id} (${resolved.targetFile}): ${resolved.proposedAddition}`
+              : `No pending L0 proposal found with id "${id}".`,
           ),
         );
         return true;
@@ -948,7 +1094,10 @@ export async function createCliRuntime(options: CliChannelOptions = {}): Promise
       }
 
       await channel.sendCard(
-        makeSystemCard("Usage", "Usage: /dream [status | diff | rollback | now [--force]]"),
+        makeSystemCard(
+          "Usage",
+          "Usage: /dream [status | diff | rollback | now [--force] | proposals | approve <id> | reject <id>]",
+        ),
       );
       return true;
     }
@@ -1122,13 +1271,26 @@ export async function createCliRuntime(options: CliChannelOptions = {}): Promise
         const force = tail === "force" || tail === "--force";
         const goal = tail && !force ? tail : "Run dreaming memory consolidation";
         const taskId = `dreaming-${randomUUID().slice(0, 8)}`;
-        const record = await supervisor.dispatch({
+        const spec: WorkerTaskSpec = {
           taskId,
           workerKind: "dreaming",
           goal,
           instructions: goal,
           metadata: { triggerMode: "manual", force },
-        });
+        };
+        let record: Awaited<ReturnType<typeof router.dispatchTask>>;
+        try {
+          record = await router.dispatchTask(spec);
+        } catch (err) {
+          await channel.sendCard(
+            makeSystemCard(
+              "Worker Dispatch Blocked",
+              err instanceof Error ? err.message : String(err),
+            ),
+          );
+          return true;
+        }
+        dispatchedSpecs.set(record.taskId, { ...spec, taskId: record.taskId });
         await channel.sendCard(
           LayeredCardSchema.parse({
             id: randomUUID(),
@@ -1185,14 +1347,27 @@ export async function createCliRuntime(options: CliChannelOptions = {}): Promise
         return true;
       }
       const taskId = `${kind}-${randomUUID().slice(0, 8)}`;
-      const record = await supervisor.dispatch({
+      const spec: WorkerTaskSpec = {
         taskId,
         workerKind: kind,
         ...(herdrAgent ? { herdrAgent } : {}),
         goal,
         instructions: goal,
         cwd: process.cwd(),
-      });
+      };
+      let record: Awaited<ReturnType<typeof router.dispatchTask>>;
+      try {
+        record = await router.dispatchTask(spec);
+      } catch (err) {
+        await channel.sendCard(
+          makeSystemCard(
+            "Worker Dispatch Blocked",
+            err instanceof Error ? err.message : String(err),
+          ),
+        );
+        return true;
+      }
+      dispatchedSpecs.set(record.taskId, { ...spec, taskId: record.taskId });
       await channel.sendCard(
         LayeredCardSchema.parse({
           id: randomUUID(),
@@ -1263,14 +1438,14 @@ export async function runCli(options: CliChannelOptions = {}): Promise<void> {
     await runtime.channel.sendCard(
       makeSystemCard(
         "Personal Agent CLI (Offline Triage Mode)",
-        "No LLM API key detected (DEEPSEEK_API_KEY / ANTHROPIC_API_KEY / OPENAI_API_KEY / GEMINI_API_KEY / OPENROUTER_API_KEY).\nCommands available: /slots, /recap, /tasks, /routes [limit], /new, /compact, /dream [status|diff|rollback|now], /cron [list|add|del], /prompt-budget, /obelisk <query>, /approve <id>, /deny <id>, /resume <id> [answer...], /msg <id> <text>, /inspect <id>, /herdr, /sedna, /ledger <query>, /dispatch <pi|headless|sedna|herdr|dreaming> [agent|force] <goal>, /quit.",
+        "No LLM API key detected (DEEPSEEK_API_KEY / ANTHROPIC_API_KEY / OPENAI_API_KEY / GEMINI_API_KEY / OPENROUTER_API_KEY).\nCommands available: /slots, /recap, /tasks, /routes [limit], /new, /compact, /dream [status|diff|rollback|now|proposals|approve|reject], /cron [list|add|del], /prompt-budget, /obelisk <query>, /approve <id>, /deny <id>, /resume <id> [answer...], /msg <id> <text>, /inspect <id>, /herdr, /sedna, /ledger <query>, /dispatch <pi|headless|sedna|herdr|dreaming> [agent|force] <goal>, /quit.",
       ),
     );
   } else {
     await runtime.channel.sendCard(
       makeSystemCard(
         "Personal Agent CLI Ready",
-        "Commands: /slots, /recap, /tasks, /routes [limit], /new, /compact, /dream [status|diff|rollback|now], /cron [list|add|del], /prompt-budget, /obelisk <query>, /approve <id>, /deny <id>, /resume <id> [answer...], /msg <id> <text>, /inspect <id>, /herdr, /sedna, /ledger <query>, /dispatch <pi|headless|sedna|herdr|dreaming> [agent|force] <goal>, /quit.",
+        "Commands: /slots, /recap, /tasks, /routes [limit], /new, /compact, /dream [status|diff|rollback|now|proposals|approve|reject], /cron [list|add|del], /prompt-budget, /obelisk <query>, /approve <id>, /deny <id>, /resume <id> [answer...], /msg <id> <text>, /inspect <id>, /herdr, /sedna, /ledger <query>, /dispatch <pi|headless|sedna|herdr|dreaming> [agent|force] <goal>, /quit.",
       ),
     );
   }

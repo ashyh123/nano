@@ -181,6 +181,7 @@ export interface FeishuAdapterOptions {
   apiBaseUrl?: string;
   wsClientFactory?: FeishuWsClientFactory;
   onError?: (context: string, err: unknown) => void;
+  logger?: (message: string) => void;
 }
 
 export interface FeishuWebhookResponse {
@@ -340,8 +341,10 @@ export class FeishuAdapter implements ChannelAdapter {
   private readonly apiBaseUrl: string;
   private readonly wsClientFactory?: FeishuWsClientFactory;
   private readonly onError?: (context: string, err: unknown) => void;
+  private readonly logger?: (message: string) => void;
   private readonly handlers: ChannelMessageHandler[] = [];
   private readonly seenMessageIds = new Set<string>();
+  private readonly seenActionEventIds = new Set<string>();
 
   private cachedToken: string | null = null;
   private tokenExpiresAtMs = 0;
@@ -359,10 +362,15 @@ export class FeishuAdapter implements ChannelAdapter {
     this.apiBaseUrl = (options.apiBaseUrl ?? DEFAULT_FEISHU_API_BASE_URL).replace(/\/+$/, "");
     this.wsClientFactory = options.wsClientFactory;
     this.onError = options.onError;
+    this.logger = options.logger;
   }
 
   getConnectionMode(): FeishuConnectionMode {
     return this.connectionMode;
+  }
+
+  getLastReceiveId(): string | undefined {
+    return this.lastReceiveId;
   }
 
   onMessage(handler: ChannelMessageHandler): void {
@@ -453,37 +461,60 @@ export class FeishuAdapter implements ChannelAdapter {
 
     const token = await this.getTenantAccessToken();
     const interactiveCard = formatFeishuInteractiveCard(card);
-    const url = `${this.apiBaseUrl}/open-apis/im/v1/messages?receive_id_type=${encodeURIComponent(this.receiveIdType)}`;
+    const resolvedReceiveIdType: FeishuReceiveIdType = targetReceiveId.startsWith("ou_")
+      ? "open_id"
+      : targetReceiveId.startsWith("oc_")
+        ? "chat_id"
+        : this.receiveIdType;
+    const url = `${this.apiBaseUrl}/open-apis/im/v1/messages?receive_id_type=${encodeURIComponent(resolvedReceiveIdType)}`;
 
-    const response = await this.fetchImpl(url, {
-      method: "POST",
-      headers: {
-        authorization: `Bearer ${token}`,
-        "content-type": "application/json; charset=utf-8",
-      },
-      body: JSON.stringify({
-        receive_id: targetReceiveId,
-        msg_type: "interactive",
-        content: JSON.stringify(interactiveCard),
-      }),
-    });
+    let response: Response;
+    try {
+      response = await this.fetchImpl(url, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${token}`,
+          "content-type": "application/json; charset=utf-8",
+        },
+        body: JSON.stringify({
+          receive_id: targetReceiveId,
+          msg_type: "interactive",
+          content: JSON.stringify(interactiveCard),
+        }),
+      });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      throw new Error(`Feishu sendCard request failed: ${this.redactSecret(message)}`);
+    }
 
     if (!response.ok) {
       throw new Error(`Feishu sendCard HTTP ${response.status}`);
     }
 
-    const parsed = FeishuApiResponseSchema.safeParse(await response.json());
+    let rawJson: unknown;
+    try {
+      rawJson = await response.json();
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      throw new Error(`Feishu sendCard invalid JSON: ${this.redactSecret(message)}`);
+    }
+
+    const parsed = FeishuApiResponseSchema.safeParse(rawJson);
     if (!parsed.success || parsed.data.code !== 0) {
       const reason = parsed.success
         ? (parsed.data.msg ?? `code ${parsed.data.code}`)
         : "invalid body";
-      throw new Error(`Feishu sendCard failed: ${reason}`);
+      throw new Error(`Feishu sendCard failed: ${this.redactSecret(reason)}`);
     }
   }
 
   async handleWebhookEvent(payload: unknown): Promise<FeishuWebhookResponse> {
     if (typeof payload !== "object" || payload === null) {
       return { status: 400, body: { error: "Invalid webhook payload" } };
+    }
+
+    if (this.connectionMode === "webhook" && !this.config.verificationToken) {
+      return { status: 401, body: { error: "Verification token is required in webhook mode" } };
     }
 
     if (this.config.verificationToken !== undefined) {
@@ -498,15 +529,20 @@ export class FeishuAdapter implements ChannelAdapter {
       return { status: 200, body: { challenge: verification.data.challenge } };
     }
 
+    const asyncAck = this.connectionMode === "webhook";
+
     const messageEvent = FeishuReceiveMessageEventSchema.safeParse(payload);
     if (messageEvent.success) {
       const { header, event } = messageEvent.data;
-      const dispatched = await this.handleReceiveMessageEvent({
-        eventId: header.event_id ?? undefined,
-        eventType: header.event_type,
-        sender: event.sender,
-        message: event.message,
-      });
+      const dispatched = await this.handleReceiveMessageEvent(
+        {
+          eventId: header.event_id ?? undefined,
+          eventType: header.event_type,
+          sender: event.sender,
+          message: event.message,
+        },
+        { asyncDispatch: asyncAck },
+      );
       return dispatched
         ? { status: 200, body: { ok: true } }
         : { status: 200, body: { ok: true, ignored: true } };
@@ -515,30 +551,36 @@ export class FeishuAdapter implements ChannelAdapter {
     const cardActionV2 = FeishuCardActionV2Schema.safeParse(payload);
     if (cardActionV2.success) {
       const { header, event } = cardActionV2.data;
-      await this.handleCardActionEvent({
-        eventId: header.event_id,
-        eventType: header.event_type,
-        senderId: event.operator?.open_id ?? event.operator?.user_id ?? "unknown",
-        chatId: event.context?.open_chat_id,
-        messageId: event.context?.open_message_id,
-        actionValue: event.action.value,
-        actionTag: event.action.tag,
-        actionOption: event.action.option,
-      });
+      await this.handleCardActionEvent(
+        {
+          eventId: header.event_id,
+          eventType: header.event_type,
+          senderId: event.operator?.open_id ?? event.operator?.user_id ?? "unknown",
+          chatId: event.context?.open_chat_id,
+          messageId: event.context?.open_message_id,
+          actionValue: event.action.value,
+          actionTag: event.action.tag,
+          actionOption: event.action.option,
+        },
+        { asyncDispatch: asyncAck },
+      );
       return { status: 200, body: { ok: true } };
     }
 
     const cardActionV1 = FeishuCardActionV1Schema.safeParse(payload);
     if (cardActionV1.success) {
       const data = cardActionV1.data;
-      await this.handleCardActionEvent({
-        senderId: data.open_id ?? data.user_id ?? "unknown",
-        chatId: data.open_chat_id,
-        messageId: data.open_message_id,
-        actionValue: data.action.value,
-        actionTag: data.action.tag,
-        actionOption: data.action.option,
-      });
+      await this.handleCardActionEvent(
+        {
+          senderId: data.open_id ?? data.user_id ?? "unknown",
+          chatId: data.open_chat_id,
+          messageId: data.open_message_id,
+          actionValue: data.action.value,
+          actionTag: data.action.tag,
+          actionOption: data.action.option,
+        },
+        { asyncDispatch: asyncAck },
+      );
       return { status: 200, body: { ok: true } };
     }
 
@@ -610,28 +652,47 @@ export class FeishuAdapter implements ChannelAdapter {
     });
   }
 
-  private async handleReceiveMessageEvent(params: {
-    eventId?: string;
-    eventType: string;
-    sender?: z.infer<typeof FeishuSenderSchema> | null;
-    message: z.infer<typeof FeishuMessageBodySchema>;
-  }): Promise<boolean> {
-    const { eventId, eventType, sender, message } = params;
-    if (this.seenMessageIds.has(message.message_id)) {
+  private markSeen(set: Set<string>, id: string): boolean {
+    if (set.has(id)) {
       return false;
     }
-    this.seenMessageIds.add(message.message_id);
-    if (this.seenMessageIds.size > 500) {
-      const oldest = this.seenMessageIds.values().next().value;
+    set.add(id);
+    if (set.size > 500) {
+      const oldest = set.values().next().value;
       if (oldest !== undefined) {
-        this.seenMessageIds.delete(oldest);
+        set.delete(oldest);
       }
     }
+    return true;
+  }
 
-    if (message.chat_id) {
-      this.lastReceiveId = message.chat_id;
+  private async handleReceiveMessageEvent(
+    params: {
+      eventId?: string;
+      eventType: string;
+      sender?: z.infer<typeof FeishuSenderSchema> | null;
+      message: z.infer<typeof FeishuMessageBodySchema>;
+    },
+    opts?: { asyncDispatch?: boolean },
+  ): Promise<boolean> {
+    const { eventId, eventType, sender, message } = params;
+    if (!this.markSeen(this.seenMessageIds, message.message_id)) {
+      return false;
+    }
+
+    const senderIds = sender?.sender_id;
+    const senderId = senderIds?.open_id ?? senderIds?.user_id ?? senderIds?.union_id ?? "unknown";
+    const candidateReceiveId =
+      this.receiveIdType === "open_id"
+        ? (senderIds?.open_id ?? undefined)
+        : (message.chat_id ?? undefined);
+    if (candidateReceiveId) {
+      this.lastReceiveId = candidateReceiveId;
     }
     if (message.message_type !== "text") {
+      this.logInfo(
+        `[feishu] ignoring non-text message type=${message.message_type} id=${message.message_id}`,
+      );
       return false;
     }
 
@@ -653,8 +714,6 @@ export class FeishuAdapter implements ChannelAdapter {
       return false;
     }
 
-    const senderIds = sender?.sender_id;
-    const senderId = senderIds?.open_id ?? senderIds?.user_id ?? senderIds?.union_id ?? "unknown";
     const inbound: ChannelInboundMessage = {
       id: `feishu-msg-${message.message_id}`,
       channel: this.channelName,
@@ -671,20 +730,29 @@ export class FeishuAdapter implements ChannelAdapter {
       },
       receivedAt: parseFeishuTimestamp(message.create_time),
     };
+    if (opts?.asyncDispatch) {
+      void this.dispatch(inbound).catch((err) => {
+        this.reportError("webhook:im.message.receive_v1", err);
+      });
+      return true;
+    }
     await this.dispatch(inbound);
     return true;
   }
 
-  private async handleCardActionEvent(params: {
-    eventId?: string;
-    eventType?: string;
-    senderId: string;
-    chatId?: string;
-    messageId?: string;
-    actionValue: unknown;
-    actionTag?: string;
-    actionOption?: string;
-  }): Promise<void> {
+  private async handleCardActionEvent(
+    params: {
+      eventId?: string;
+      eventType?: string;
+      senderId: string;
+      chatId?: string;
+      messageId?: string;
+      actionValue: unknown;
+      actionTag?: string;
+      actionOption?: string;
+    },
+    opts?: { asyncDispatch?: boolean },
+  ): Promise<void> {
     const {
       eventId,
       eventType,
@@ -695,8 +763,13 @@ export class FeishuAdapter implements ChannelAdapter {
       actionTag,
       actionOption,
     } = params;
-    if (chatId) {
-      this.lastReceiveId = chatId;
+    if (eventId && !this.markSeen(this.seenActionEventIds, eventId)) {
+      return;
+    }
+    const candidateReceiveId =
+      this.receiveIdType === "open_id" ? (senderId !== "unknown" ? senderId : undefined) : chatId;
+    if (candidateReceiveId) {
+      this.lastReceiveId = candidateReceiveId;
     }
     const inbound: ChannelInboundMessage = {
       id: `feishu-action-${eventId ?? messageId ?? Date.now()}`,
@@ -714,7 +787,22 @@ export class FeishuAdapter implements ChannelAdapter {
       },
       receivedAt: new Date().toISOString(),
     };
+    if (opts?.asyncDispatch) {
+      void this.dispatch(inbound).catch((err) => {
+        this.reportError("webhook:card.action.trigger", err);
+      });
+      return;
+    }
     await this.dispatch(inbound);
+  }
+
+  private logInfo(message: string): void {
+    const redacted = this.redactSecret(message);
+    if (this.logger) {
+      this.logger(redacted);
+    } else {
+      console.debug(redacted);
+    }
   }
 
   private reportError(context: string, err: unknown): void {
@@ -726,7 +814,19 @@ export class FeishuAdapter implements ChannelAdapter {
   }
 
   private redactSecret(text: string): string {
-    return this.config.appSecret ? text.split(this.config.appSecret).join("[REDACTED]") : text;
+    const secrets = [
+      this.config.appSecret,
+      this.config.verificationToken,
+      this.config.encryptKey,
+      this.cachedToken,
+    ];
+    let redacted = text;
+    for (const secret of secrets) {
+      if (secret && secret.length > 0) {
+        redacted = redacted.split(secret).join("[REDACTED]");
+      }
+    }
+    return redacted;
   }
 
   private async getTenantAccessToken(): Promise<string> {
@@ -746,25 +846,39 @@ export class FeishuAdapter implements ChannelAdapter {
 
   private async fetchTenantAccessToken(): Promise<string> {
     const url = `${this.apiBaseUrl}/open-apis/auth/v3/tenant_access_token/internal`;
-    const response = await this.fetchImpl(url, {
-      method: "POST",
-      headers: { "content-type": "application/json; charset=utf-8" },
-      body: JSON.stringify({
-        app_id: this.config.appId,
-        app_secret: this.config.appSecret,
-      }),
-    });
+    let response: Response;
+    try {
+      response = await this.fetchImpl(url, {
+        method: "POST",
+        headers: { "content-type": "application/json; charset=utf-8" },
+        body: JSON.stringify({
+          app_id: this.config.appId,
+          app_secret: this.config.appSecret,
+        }),
+      });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      throw new Error(`Feishu tenant_access_token request failed: ${this.redactSecret(message)}`);
+    }
 
     if (!response.ok) {
       throw new Error(`Feishu tenant_access_token HTTP ${response.status}`);
     }
 
-    const parsed = FeishuTokenResponseSchema.safeParse(await response.json());
+    let rawJson: unknown;
+    try {
+      rawJson = await response.json();
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      throw new Error(`Feishu tenant_access_token invalid JSON: ${this.redactSecret(message)}`);
+    }
+
+    const parsed = FeishuTokenResponseSchema.safeParse(rawJson);
     if (!parsed.success || parsed.data.code !== 0 || !parsed.data.tenant_access_token) {
       const reason = parsed.success
         ? (parsed.data.msg ?? `code ${parsed.data.code}`)
         : "invalid body";
-      throw new Error(`Feishu tenant_access_token failed: ${reason}`);
+      throw new Error(`Feishu tenant_access_token failed: ${this.redactSecret(reason)}`);
     }
 
     const expireSeconds = parsed.data.expire ?? DEFAULT_TOKEN_EXPIRE_SECONDS;

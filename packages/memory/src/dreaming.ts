@@ -8,13 +8,19 @@ import {
   type DreamTriggerMode,
   type L0Proposal,
   L0ProposalSchema,
+  L0ProposalStatusSchema,
   type L2RollingRecap,
   type RoutingRecord,
   type TopicEntry,
 } from "@pa/protocol";
 import type Database from "better-sqlite3";
 import { ZodError } from "zod";
-import type { L1RightBrain, NarrativeEntry, StateSlot } from "./l1-right-brain.js";
+import {
+  type L1RightBrain,
+  MemoryWriteBoundError,
+  type NarrativeEntry,
+  type StateSlot,
+} from "./l1-right-brain.js";
 import type { L2Compaction } from "./l2-compaction.js";
 import type { L3Ledger, L3Session } from "./l3-ledger.js";
 import { RoutingRecordStore } from "./routing-records.js";
@@ -31,6 +37,8 @@ export const DEFAULT_DREAM_SCHEDULE_HOUR = 23;
 export const DEFAULT_DREAM_SCHEDULE_MINUTE = 0;
 export const DEFAULT_DREAM_IDLE_MINUTES = 10;
 export const DEFAULT_DREAM_WINDOW_END_HOUR = 5;
+export const DEFAULT_DREAM_MAX_FAILED_ATTEMPTS_PER_DAY = 3;
+export const DEFAULT_DREAM_FAILURE_COOLDOWN_MS = 15 * 60_000;
 
 const META_WATERMARK_SESSION_ID = "watermark_session_id";
 const META_WATERMARK_SESSION_AT = "watermark_session_at";
@@ -181,7 +189,7 @@ export class DreamConsolidator {
       .prepare(
         `SELECT finished_at FROM dream_runs
          WHERE status = 'completed' AND finished_at IS NOT NULL
-         ORDER BY started_at DESC, rowid DESC
+         ORDER BY finished_at DESC, rowid DESC
          LIMIT 1`,
       )
       .get() as { finished_at: string } | undefined;
@@ -234,7 +242,7 @@ export class DreamConsolidator {
         .prepare(
           `SELECT id, channel, transcript_jsonl, summary, created_at
            FROM l3_sessions
-           ORDER BY created_at ASC, rowid ASC
+           ORDER BY created_at ASC, id ASC
            LIMIT 50`,
         )
         .all() as Array<{
@@ -257,8 +265,8 @@ export class DreamConsolidator {
       .prepare(
         `SELECT id, channel, transcript_jsonl, summary, created_at
          FROM l3_sessions
-         WHERE created_at > ? OR (created_at = ? AND id != ?)
-         ORDER BY created_at ASC, rowid ASC
+         WHERE created_at > ? OR (created_at = ? AND id > ?)
+         ORDER BY created_at ASC, id ASC
          LIMIT 50`,
       )
       .all(afterAt, afterAt, afterId ?? "") as Array<{
@@ -393,6 +401,7 @@ export class DreamConsolidator {
       ? this.routing.listSince(lastFinishedAt, 50)
       : this.routing.listRecent(50);
 
+    const finishedAt = options.now ? options.now.toISOString() : new Date().toISOString();
     let validatedPatch: DreamPatch;
     try {
       const rawPatch = await options.generator({
@@ -410,7 +419,8 @@ export class DreamConsolidator {
       const isRejection =
         err instanceof ZodError ||
         err instanceof SystemPromptIntegrityError ||
-        err instanceof SystemPromptBudgetError;
+        err instanceof SystemPromptBudgetError ||
+        err instanceof MemoryWriteBoundError;
       const message = err instanceof Error ? err.message : String(err);
       return this.recordTerminalRun({
         id: runId,
@@ -421,7 +431,7 @@ export class DreamConsolidator {
         watermarkNarrativeAt: prevNarrativeAt,
         error: message,
         startedAt,
-        finishedAt: new Date().toISOString(),
+        finishedAt,
       });
     }
 
@@ -430,7 +440,6 @@ export class DreamConsolidator {
     const nextSessionId = nextSession?.id ?? prevSessionId;
     const nextSessionAt = nextSession?.createdAt ?? prevSessionAt;
     const nextNarrativeAt = nextNarrative?.createdAt ?? prevNarrativeAt;
-    const finishedAt = now.toISOString();
 
     try {
       let zoneBBytes = 0;
@@ -563,7 +572,9 @@ export class DreamConsolidator {
       });
     } catch (err) {
       const isRejection =
-        err instanceof SystemPromptBudgetError || err instanceof SystemPromptIntegrityError;
+        err instanceof SystemPromptBudgetError ||
+        err instanceof SystemPromptIntegrityError ||
+        err instanceof MemoryWriteBoundError;
       const message = err instanceof Error ? err.message : String(err);
       return this.recordTerminalRun({
         id: runId,
@@ -574,7 +585,7 @@ export class DreamConsolidator {
         watermarkNarrativeAt: prevNarrativeAt,
         error: message,
         startedAt,
-        finishedAt: new Date().toISOString(),
+        finishedAt,
       });
     }
   }
@@ -674,6 +685,27 @@ export class DreamConsolidator {
     };
   }
 
+  getRunById(id: string): DreamRunRecord | null {
+    const row = this.db.prepare("SELECT * FROM dream_runs WHERE id = ?").get(id) as
+      | DreamRunRow
+      | undefined;
+    return row ? mapDreamRunRow(row) : null;
+  }
+
+  getFailureStatsForDate(runDate: string): { count: number; lastFinishedAt: string | null } {
+    const row = this.db
+      .prepare(
+        `SELECT COUNT(*) AS cnt, MAX(COALESCE(finished_at, started_at)) AS last_at
+         FROM dream_runs
+         WHERE run_date = ? AND trigger_mode = 'scheduled' AND status = 'failed'`,
+      )
+      .get(runDate) as { cnt: number; last_at: string | null };
+    return {
+      count: row.cnt,
+      lastFinishedAt: row.last_at,
+    };
+  }
+
   listRuns(limit: number = 20): DreamRunRecord[] {
     const safeLimit = Math.max(1, limit);
     const rows = this.db
@@ -692,6 +724,19 @@ export class DreamConsolidator {
       )
       .all() as L0ProposalRow[];
     return rows.map(mapL0ProposalRow);
+  }
+
+  resolveL0Proposal(id: string, status: "approved" | "rejected"): L0Proposal | null {
+    const validatedStatus = L0ProposalStatusSchema.extract(["approved", "rejected"]).parse(status);
+    const row = this.db
+      .prepare(
+        `UPDATE l0_proposals
+         SET status = ?
+         WHERE id = ? AND status = 'pending'
+         RETURNING id, target_file, rationale, proposed_addition, status, dream_run_id, created_at`,
+      )
+      .get(validatedStatus, id) as L0ProposalRow | undefined;
+    return row ? mapL0ProposalRow(row) : null;
   }
 
   rollback(runId?: string): DreamRollbackResult {
@@ -809,8 +854,11 @@ export interface DreamSchedulerOptions {
   consolidator: DreamConsolidator;
   generator: DreamPatchGenerator;
   hasActiveTasks?: () => boolean;
+  canRun?: () => boolean;
   config?: DreamScheduleConfig;
   pollIntervalMs?: number;
+  maxFailedAttemptsPerDay?: number;
+  failureCooldownMs?: number;
   onRunComplete?: (record: DreamRunRecord, context: { isCatchUp: boolean }) => void;
 }
 
@@ -830,6 +878,10 @@ export class DreamScheduler {
       return null;
     }
 
+    if (this.options.canRun && !this.options.canRun()) {
+      return null;
+    }
+
     const status = this.options.consolidator.getStatus(now);
     const decision = evaluateDreamSchedule({
       now,
@@ -842,6 +894,21 @@ export class DreamScheduler {
 
     if (!decision.shouldRun) {
       return null;
+    }
+
+    const maxFailedAttempts =
+      this.options.maxFailedAttemptsPerDay ?? DEFAULT_DREAM_MAX_FAILED_ATTEMPTS_PER_DAY;
+    const failureCooldownMs = this.options.failureCooldownMs ?? DEFAULT_DREAM_FAILURE_COOLDOWN_MS;
+    const failures = this.options.consolidator.getFailureStatsForDate(decision.logicalRunDate);
+    if (failures.count >= maxFailedAttempts) {
+      return null;
+    }
+    if (failures.lastFinishedAt) {
+      const lastFailedMs = Date.parse(failures.lastFinishedAt);
+      const elapsedMs = now.getTime() - lastFailedMs;
+      if (Number.isFinite(lastFailedMs) && elapsedMs >= 0 && elapsedMs < failureCooldownMs) {
+        return null;
+      }
     }
 
     this.isRunning = true;
@@ -859,7 +926,11 @@ export class DreamScheduler {
   }
 
   async runStartupCatchUp(now: Date = new Date()): Promise<DreamRunRecord | null> {
-    if (this.isRunning || (this.options.hasActiveTasks?.() ?? false)) {
+    if (
+      this.isRunning ||
+      (this.options.hasActiveTasks?.() ?? false) ||
+      (this.options.canRun && !this.options.canRun())
+    ) {
       return null;
     }
 

@@ -11,6 +11,7 @@ import {
   evaluateDreamSchedule,
   formatLocalDate,
   MemoryStore,
+  MemoryWriteBoundError,
   renderDreamedZoneB,
   SYSTEM_PROMPT_TOTAL_MAX_BYTES,
   SystemPromptBudgetError,
@@ -449,6 +450,208 @@ describe("dreaming, topic index, and system prompt budget", () => {
     expect(collapsed?.status).toBe("completed");
     expect(collapsed?.runDate).toBe(formatLocalDate(new Date(2026, 11, 21)));
     expect(generator).toHaveBeenCalledTimes(3);
+
+    store.close();
+  });
+
+  it("supports getRunById, resolveL0Proposal, finished_at ordering, session cursor, MemoryWriteBoundError rejection, and scheduler retry backoff", async () => {
+    const store = new MemoryStore({
+      dbPath: join(tempDir, "dream-audit.db"),
+      l0Dir: join(tempDir, "l0"),
+    });
+
+    // 1. Create a run with an L0 proposal and verify getRunById + resolveL0Proposal
+    store.l3.appendSession({
+      id: "sess-b",
+      transcriptJsonl: '{"role":"user","content":"b"}',
+      createdAt: "2026-12-18T10:00:00.000Z",
+    });
+    store.l3.appendSession({
+      id: "sess-a",
+      transcriptJsonl: '{"role":"user","content":"a"}',
+      createdAt: "2026-12-18T10:00:00.000Z",
+    });
+    store.l3.appendSession({
+      id: "sess-c",
+      transcriptJsonl: '{"role":"user","content":"c"}',
+      createdAt: "2026-12-18T10:00:00.000Z",
+    });
+
+    const seenSessionIds: string[][] = [];
+    const run1 = await store.dream.run({
+      triggerMode: "manual",
+      now: new Date("2026-12-18T12:00:00.000Z"),
+      generator: async (input) => {
+        seenSessionIds.push(input.sessions.map((s) => s.id));
+        return {
+          upsertSlots: [],
+          deleteSlots: [],
+          upsertTopics: [],
+          archiveTopics: [],
+          pruneNarrativeIds: [],
+          l0Proposals: [
+            {
+              targetFile: "profile.md",
+              rationale: "Observed habit",
+              proposedAddition: "- Works in focused blocks.",
+            },
+          ],
+        };
+      },
+    });
+    expect(run1.status).toBe("completed");
+    expect(run1.finishedAt).toBe("2026-12-18T12:00:00.000Z");
+    expect(seenSessionIds[0]).toEqual(["sess-a", "sess-b", "sess-c"]);
+    expect(store.dream.hasNewData()).toBe(false);
+
+    // Same timestamp session with higher id IS picked up; earlier ids are NOT replayed
+    store.l3.appendSession({
+      id: "sess-d",
+      transcriptJsonl: '{"role":"user","content":"d"}',
+      createdAt: "2026-12-18T10:00:00.000Z",
+    });
+    expect(store.dream.hasNewData()).toBe(true);
+    const run2 = await store.dream.run({
+      triggerMode: "manual",
+      now: new Date("2026-12-18T12:05:00.000Z"),
+      generator: async (input) => {
+        seenSessionIds.push(input.sessions.map((s) => s.id));
+        return {
+          upsertSlots: [],
+          deleteSlots: [],
+          upsertTopics: [],
+          archiveTopics: [],
+          pruneNarrativeIds: [],
+          l0Proposals: [],
+        };
+      },
+    });
+    expect(run2.status).toBe("completed");
+    expect(seenSessionIds[1]).toEqual(["sess-d"]);
+    expect(store.dream.hasNewData()).toBe(false);
+
+    // getRunById finds older runs even after > 10 runs exist
+    for (let i = 0; i < 12; i++) {
+      await store.dream.run({
+        triggerMode: "manual",
+        now: new Date(Date.UTC(2026, 11, 18, 12, 10 + i)),
+        generator: async () => ({
+          upsertSlots: [],
+          deleteSlots: [],
+          upsertTopics: [],
+          archiveTopics: [],
+          pruneNarrativeIds: [],
+          l0Proposals: [],
+        }),
+      });
+    }
+    expect(store.dream.getRunById(run1.id)?.id).toBe(run1.id);
+    expect(store.dream.getRunById("missing-run-id")).toBeNull();
+
+    // resolveL0Proposal updates SQLite status and returns null on double-resolve or missing
+    const pending = store.dream.listPendingL0Proposals();
+    expect(pending).toHaveLength(1);
+    const proposalId = pending[0]?.id ?? "";
+    const approved = store.dream.resolveL0Proposal(proposalId, "approved");
+    expect(approved?.status).toBe("approved");
+    expect(store.dream.listPendingL0Proposals()).toHaveLength(0);
+    expect(store.dream.resolveL0Proposal(proposalId, "rejected")).toBeNull();
+    expect(store.dream.resolveL0Proposal("missing-proposal", "approved")).toBeNull();
+
+    // MemoryWriteBoundError classifies as rejected, not failed
+    const boundRejected = await store.dream.run({
+      triggerMode: "manual",
+      force: true,
+      now: new Date("2026-12-18T13:00:00.000Z"),
+      generator: async () => {
+        throw new MemoryWriteBoundError("SLOT_VALUE_TOO_LARGE", "too large");
+      },
+    });
+    expect(boundRejected.status).toBe("rejected");
+
+    // finished_at DESC ordering for getLastCompletedFinishedAt (older started_at with later finished_at wins)
+    store.db
+      .prepare(
+        `INSERT INTO dream_runs (id, run_date, trigger_mode, status, started_at, finished_at)
+         VALUES ('slow-run', '2026-12-17', 'manual', 'completed', '2026-12-17T01:00:00.000Z', '2026-12-18T20:00:00.000Z')`,
+      )
+      .run();
+    store.routing.record({
+      id: "rt-before-slow",
+      sessionId: "s",
+      channel: "cli",
+      promptSummary: "before",
+      routeType: "fast_triage",
+      reason: "before",
+      createdAt: "2026-12-18T19:00:00.000Z",
+    });
+    store.routing.record({
+      id: "rt-after-slow",
+      sessionId: "s",
+      channel: "cli",
+      promptSummary: "after",
+      routeType: "fast_triage",
+      reason: "after",
+      createdAt: "2026-12-18T21:00:00.000Z",
+    });
+    let observedRoutingIds: string[] = [];
+    await store.dream.run({
+      triggerMode: "manual",
+      force: true,
+      now: new Date("2026-12-18T22:00:00.000Z"),
+      generator: async (input) => {
+        observedRoutingIds = (input.routingRecords ?? []).map((r) => r.id);
+        return {
+          upsertSlots: [],
+          deleteSlots: [],
+          upsertTopics: [],
+          archiveTopics: [],
+          pruneNarrativeIds: [],
+          l0Proposals: [],
+        };
+      },
+    });
+    expect(observedRoutingIds).toEqual(["rt-after-slow"]);
+
+    // DreamScheduler canRun=false skips cleanly; persistent failures back off (15m cooldown, max 3/day)
+    store.l1.narratives.append("trigger failure backoff", [], 1.0, "2026-12-19T12:00:00.000Z");
+    let allowRun = false;
+    const failingGen = vi.fn(async () => {
+      throw new Error("LLM 503 unavailable");
+    });
+    const scheduler = new DreamScheduler({
+      consolidator: store.dream,
+      generator: failingGen,
+      canRun: () => allowRun,
+    });
+    scheduler.recordUserActivity(new Date(2026, 11, 19, 22, 0));
+
+    expect(await scheduler.tick(new Date(2026, 11, 19, 23, 0))).toBeNull();
+    expect(failingGen).not.toHaveBeenCalled();
+
+    allowRun = true;
+    const t0 = new Date(2026, 11, 19, 23, 0);
+    expect((await scheduler.tick(t0))?.status).toBe("failed");
+    expect(failingGen).toHaveBeenCalledTimes(1);
+
+    // Within 15-minute cooldown -> skipped
+    expect(await scheduler.tick(new Date(t0.getTime() + 5 * 60_000))).toBeNull();
+    expect(failingGen).toHaveBeenCalledTimes(1);
+
+    // After cooldown -> retry 2 fails
+    const t1 = new Date(t0.getTime() + 16 * 60_000);
+    expect((await scheduler.tick(t1))?.status).toBe("failed");
+    expect(failingGen).toHaveBeenCalledTimes(2);
+
+    // After cooldown -> retry 3 fails (hits cap of 3/day)
+    const t2 = new Date(t1.getTime() + 16 * 60_000);
+    expect((await scheduler.tick(t2))?.status).toBe("failed");
+    expect(failingGen).toHaveBeenCalledTimes(3);
+
+    // Even after another hour -> still capped at 3 failed attempts per day
+    const t3 = new Date(t2.getTime() + 60 * 60_000);
+    expect(await scheduler.tick(t3)).toBeNull();
+    expect(failingGen).toHaveBeenCalledTimes(3);
 
     store.close();
   });

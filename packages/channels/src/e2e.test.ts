@@ -9,7 +9,12 @@ import { CalmGuard, ThinRouter } from "@pa/router";
 import { SocketBusClient, TaskSupervisor } from "@pa/supervisor";
 import { type ExecFn, SednaRunner, SednaWorker } from "@pa/workers";
 import { afterEach, describe, expect, it } from "vitest";
-import { createCliRuntime } from "./cli.js";
+import {
+  createCliRuntime,
+  findDreamRunFromExit,
+  formatRoutesBody,
+  mapExitEventToRouteOutcome,
+} from "./cli.js";
 import { createDaemonRuntime } from "./daemon.js";
 import { formatLayeredCard } from "./formatter.js";
 
@@ -1344,6 +1349,293 @@ describe("End-to-End Pipeline (CLI/Router -> T2 Socket -> SednaWorker -> handOff
     } finally {
       await runtime.close();
       expect(fs.existsSync(sockPath)).toBe(false);
+    }
+  });
+
+  it("handles L0 proposals & daemon /dream parity, routes /dispatch through router.dispatchTask with circuit breaker, runs verifyReceiptWithRework, preserves cancelled/interrupted, and rounds latencyMs", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pa-wave-b2-e2e-"));
+    tempDirs.push(tmpDir);
+
+    const dataDir = path.join(tmpDir, "data");
+    const l0Dir = path.join(dataDir, "l0");
+    fs.mkdirSync(l0Dir, { recursive: true });
+    fs.writeFileSync(path.join(l0Dir, "identity.md"), "# Identity\nWave B2 E2E", "utf8");
+    fs.writeFileSync(path.join(l0Dir, "profile.md"), "# Profile\nOwner: Test", "utf8");
+    fs.writeFileSync(path.join(l0Dir, "rules.md"), "# Rules\nKeep L0 safe.", "utf8");
+
+    const cliOutputs: string[] = [];
+    const cliSock = path.join("/tmp", `pa-b2-cli-${process.pid}-${Date.now()}.sock`);
+    const daemonSock = path.join("/tmp", `pa-b2-daemon-${process.pid}-${Date.now() + 1}.sock`);
+    const imSentBodies: string[] = [];
+    const emittedCards: LayeredCard[] = [];
+    const mockFetch: typeof fetch = async (_input, init) => {
+      imSentBodies.push(typeof init?.body === "string" ? init.body : "");
+      return new Response(JSON.stringify({ ok: true, result: { message_id: 1 } }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    };
+
+    const dreamGen = async () => ({
+      upsertSlots: [{ key: "b2_slot", value: "yes", reason: "b2" }],
+      deleteSlots: [],
+      upsertTopics: [],
+      archiveTopics: [],
+      pruneNarrativeIds: [],
+      l0Proposals: [
+        {
+          targetFile: "rules.md" as const,
+          rationale: "Keep tests strict",
+          proposedAddition: "Verify every fix with regression tests.",
+        },
+      ],
+    });
+
+    const cliRuntime = await createCliRuntime({
+      dataDir,
+      socketPath: cliSock,
+      color: false,
+      enableDreamScheduler: false,
+      enableCronScheduler: false,
+      dreamGenerator: dreamGen,
+      calmGuard: new CalmGuard({ failureThreshold: 2, cooldownMs: 60_000 }),
+      output: (text) => cliOutputs.push(text),
+    });
+
+    const daemonRuntime = await createDaemonRuntime({
+      dataDir: path.join(tmpDir, "daemon-data"),
+      l0Dir,
+      socketPath: daemonSock,
+      startImAdapters: false,
+      enableDreamScheduler: false,
+      enableCronScheduler: true,
+      cronPollIntervalMs: 60_000,
+      dreamGenerator: dreamGen,
+      telegram: {
+        botToken: "test-token",
+        defaultChatId: "12345",
+        fetchImpl: mockFetch,
+      },
+      onCard: (card) => emittedCards.push(card),
+    });
+
+    const waitForCondition = async (predicate: () => boolean, label: string) => {
+      const deadline = Date.now() + 4000;
+      while (Date.now() < deadline) {
+        if (predicate()) return;
+        await new Promise((resolve) => setTimeout(resolve, 15));
+      }
+      throw new Error(`Timed out waiting for: ${label}`);
+    };
+
+    try {
+      // 1. mapExitEventToRouteOutcome maps cancelled/interrupted properly
+      const baseExit = {
+        type: "exit" as const,
+        taskId: "cancel-1",
+        workerKind: "headless" as const,
+        exitCode: 1,
+        durationMs: 12.6,
+        timestamp: new Date().toISOString(),
+      };
+      expect(mapExitEventToRouteOutcome(baseExit, "cancelled")).toBe("cancelled");
+      expect(mapExitEventToRouteOutcome(baseExit, "interrupted")).toBe("interrupted");
+      expect(mapExitEventToRouteOutcome(baseExit, "failed")).toBe("failed");
+
+      // 2. findDreamRunFromExit uses getRunById and does NOT fall back to getStatus()
+      const firstDream = await cliRuntime.memory.dream.run({
+        triggerMode: "manual",
+        force: true,
+        generator: dreamGen,
+      });
+      for (let i = 0; i < 11; i++) {
+        await cliRuntime.memory.dream.run({
+          triggerMode: "manual",
+          force: true,
+          generator: async () => ({
+            upsertSlots: [],
+            deleteSlots: [],
+            upsertTopics: [],
+            archiveTopics: [],
+            pruneNarrativeIds: [],
+            l0Proposals: [],
+          }),
+        });
+      }
+      expect(
+        findDreamRunFromExit(cliRuntime.memory, {
+          ...baseExit,
+          workerKind: "dreaming",
+          exitCode: 0,
+          receipt: {
+            taskId: "d-old",
+            workerKind: "dreaming",
+            status: "completed",
+            summary: "ok",
+            artifacts: [
+              { kind: "data", location: `dream_run:${firstDream.id}`, description: "old run" },
+            ],
+            verification: { passed: true, evidence: "ok" },
+            fileTrails: [],
+            nextActions: [],
+          },
+        })?.id,
+      ).toBe(firstDream.id);
+      expect(
+        findDreamRunFromExit(cliRuntime.memory, {
+          ...baseExit,
+          workerKind: "dreaming",
+          exitCode: 0,
+          receipt: {
+            taskId: "d-missing",
+            workerKind: "dreaming",
+            status: "completed",
+            summary: "ok",
+            artifacts: [],
+            verification: { passed: true, evidence: "ok" },
+            fileTrails: [],
+            nextActions: [],
+          },
+        }),
+      ).toBeNull();
+
+      // 3. Actionable L0 proposals in CLI (/dream proposals, /dream approve, /dream reject)
+      expect(await cliRuntime.handleLine("/dream proposals")).toBe(true);
+      const proposalsOut = cliOutputs.at(-1) ?? "";
+      expect(proposalsOut).toContain("Verify every fix with regression tests.");
+      const firstProposalId = cliRuntime.memory.dream.listPendingL0Proposals()[0]?.id;
+      expect(firstProposalId).toBeDefined();
+      expect(await cliRuntime.handleLine(`/dream approve ${firstProposalId}`)).toBe(true);
+      expect(cliOutputs.at(-1)).toContain("Dream L0 Proposal Approved");
+      expect(cliRuntime.memory.dream.listPendingL0Proposals()).toHaveLength(0);
+
+      // 4. Daemon /dream parity: now --force, diff, proposals, reject, rollback
+      const daemonReplies: LayeredCard[] = [];
+      const sendDaemon = (text: string) =>
+        daemonRuntime.handleInboundMessage(
+          {
+            id: crypto.randomUUID(),
+            channel: "telegram",
+            senderId: "u1",
+            text,
+            receivedAt: new Date().toISOString(),
+          },
+          async (card) => {
+            daemonReplies.push(card);
+          },
+        );
+      daemonRuntime.memory.l1.slots.setSlot("b2_slot", "initial", "seed");
+      await sendDaemon("/dream now --force");
+      expect(daemonReplies.at(-1)?.title).toBe("Dream Run (completed)");
+      await sendDaemon("/dream diff");
+      expect(daemonReplies.at(-1)?.title).toBe("Dream Diff");
+      await sendDaemon("/dream proposals");
+      expect(daemonReplies.at(-1)?.body).toContain("Verify every fix with regression tests.");
+      const daemonProposalId = daemonRuntime.memory.dream.listPendingL0Proposals()[0]?.id;
+      expect(daemonProposalId).toBeDefined();
+      await sendDaemon(`/dream reject ${daemonProposalId}`);
+      expect(daemonReplies.at(-1)?.title).toBe("Dream L0 Proposal Rejected");
+      await sendDaemon("/dream rollback");
+      expect(daemonReplies.at(-1)?.title).toBe("Dream Rollback");
+      expect(daemonRuntime.memory.l1.slots.getSlot("b2_slot")?.value).toBe("initial");
+
+      // 5. Dreaming worker exit without artifact surfaces [Memory] failure card
+      cliRuntime.supervisor.registerRunner("dreaming", {
+        async execute(spec) {
+          return {
+            taskId: spec.taskId,
+            workerKind: "dreaming",
+            status: "failed",
+            summary: "pre-abort failure",
+            artifacts: [],
+            verification: { passed: false, evidence: "missing key" },
+            fileTrails: [],
+            nextActions: [],
+          };
+        },
+      });
+      await cliRuntime.handleLine("/dispatch dreaming");
+      await waitForCondition(
+        () => cliOutputs.some((o) => o.includes("[Memory Provenance] Dreaming Failed")),
+        "memory failure card for dreaming exit without artifact",
+      );
+
+      // 6. formatRoutesBody rounds fractional latencyMs
+      cliRuntime.memory.routing.record({
+        sessionId: "sess-round",
+        channel: "cli",
+        promptSummary: "Check latency rounding",
+        routeType: "fast_triage",
+        reason: "rounding",
+        outcome: "completed",
+        latencyMs: 123.78,
+      });
+      expect(formatRoutesBody(cliRuntime.memory, 5)).toContain("latency=124ms");
+
+      // 7. Live verifyReceiptWithRework re-dispatches up to cap (2) via CLI /dispatch
+      const executedIds: string[] = [];
+      cliRuntime.supervisor.registerRunner("headless", {
+        async execute(spec) {
+          executedIds.push(spec.taskId);
+          return {
+            taskId: spec.taskId,
+            workerKind: "headless",
+            status: "completed",
+            summary: `attempt ${executedIds.length}`,
+            artifacts: [],
+            verification: { passed: false, evidence: "still failing check" },
+            fileTrails: [],
+            nextActions: [],
+          };
+        },
+      });
+      await cliRuntime.handleLine("/dispatch headless verify rework loop");
+      await waitForCondition(
+        () => executedIds.length === 3,
+        "initial attempt + 2 auto-reworks (cap=2)",
+      );
+      await new Promise((resolve) => setTimeout(resolve, 60));
+      expect(executedIds).toHaveLength(3);
+      // Circuit breaker opened after rework cap failure -> subsequent /dispatch returns calm [System] card
+      cliRuntime.router.calm.recordWorkerOutcome("headless", "failed", Date.now(), "extra-cb-fail");
+      expect(await cliRuntime.handleLine("/dispatch headless should be blocked")).toBe(true);
+      expect(cliOutputs.at(-1)).toContain("Worker Dispatch Blocked");
+
+      // 8. Daemon cron router_prompt skipped stays quiet on IM via CalmGuard
+      const prevKey = process.env.DEEPSEEK_API_KEY;
+      const prevOpenAi = process.env.OPENAI_API_KEY;
+      const prevAnthropic = process.env.ANTHROPIC_API_KEY;
+      const prevGemini = process.env.GEMINI_API_KEY;
+      const prevOpenRouter = process.env.OPENROUTER_API_KEY;
+      delete process.env.DEEPSEEK_API_KEY;
+      delete process.env.OPENAI_API_KEY;
+      delete process.env.ANTHROPIC_API_KEY;
+      delete process.env.GEMINI_API_KEY;
+      delete process.env.OPENROUTER_API_KEY;
+      try {
+        const imBefore = imSentBodies.length;
+        daemonRuntime.cronScheduler.addJob({
+          name: "quiet-skipped-prompt",
+          scheduleExpr: "every:1m",
+          actionKind: "router_prompt",
+          payload: { prompt: "summarize daily notes" },
+          now: new Date(Date.now() - 120_000),
+        });
+        await daemonRuntime.cronScheduler.tick(new Date());
+        expect(emittedCards.some((c) => c.title.includes("Cron Skipped"))).toBe(true);
+        expect(imSentBodies.length).toBe(imBefore);
+      } finally {
+        if (prevKey !== undefined) process.env.DEEPSEEK_API_KEY = prevKey;
+        if (prevOpenAi !== undefined) process.env.OPENAI_API_KEY = prevOpenAi;
+        if (prevAnthropic !== undefined) process.env.ANTHROPIC_API_KEY = prevAnthropic;
+        if (prevGemini !== undefined) process.env.GEMINI_API_KEY = prevGemini;
+        if (prevOpenRouter !== undefined) process.env.OPENROUTER_API_KEY = prevOpenRouter;
+      }
+    } finally {
+      await daemonRuntime.stop();
+      await cliRuntime.close();
+      expect(fs.existsSync(cliSock)).toBe(false);
+      expect(fs.existsSync(daemonSock)).toBe(false);
     }
   });
 });

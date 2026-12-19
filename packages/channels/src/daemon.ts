@@ -16,6 +16,7 @@ import {
   type LayeredCard,
   LayeredCardSchema,
   type SednaWebhookEvent,
+  type WorkerTaskSpec,
   WorkerTaskSpecSchema,
 } from "@pa/protocol";
 import {
@@ -40,6 +41,9 @@ import type {
 } from "./adapter.js";
 import {
   findDreamRunFromExit,
+  formatDreamDiffBody,
+  formatDreamProposalsBody,
+  formatDreamStatusBody,
   formatInspectBody,
   formatRoutesBody,
   loadDotEnv,
@@ -350,11 +354,11 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
             `[pa-daemon] feishu error (${ctx}): ${err instanceof Error ? err.message : String(err)}`,
           );
         },
+        logger: log,
       })
     : null;
 
   const telegramHasDefaultTarget = Boolean(telegramOpts?.defaultChatId);
-  const feishuHasDefaultTarget = Boolean(feishuOpts?.defaultReceiveId);
 
   async function broadcastToIm(card: LayeredCard): Promise<void> {
     const sends: Promise<void>[] = [];
@@ -365,9 +369,10 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
         }),
       );
     }
-    if (feishu && feishuHasDefaultTarget) {
+    const feishuTarget = feishuOpts?.defaultReceiveId ?? feishu?.getLastReceiveId();
+    if (feishu && feishuTarget) {
       sends.push(
-        feishu.sendCard(card).catch((err) => {
+        feishu.sendCard(card, feishuTarget).catch((err) => {
           log(`Feishu broadcast error: ${err instanceof Error ? err.message : String(err)}`);
         }),
       );
@@ -411,9 +416,12 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
     },
   });
 
+  const dispatchedSpecs = new Map<string, WorkerTaskSpec>();
+
   dreamScheduler = new DreamScheduler({
     consolidator: memory.dream,
     generator: dreamGenerator,
+    canRun: () => Boolean(options.dreamGenerator || hasConfiguredLlmKey()),
     hasActiveTasks: () =>
       supervisor
         .listTasks()
@@ -442,6 +450,8 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
         (t) => t.status === "running" || t.status === "blocked" || t.status === "queued",
       ).length;
       const hasBlocked = tasks.some((t) => t.status === "blocked");
+      const hasFailed = tasks.some((t) => t.status === "failed");
+      const heartbeatStatus = hasBlocked ? "blocked" : hasFailed ? "failed" : "ok";
       const lines = [
         `Job: ${job.name}`,
         `Timestamp: ${new Date().toISOString()}`,
@@ -454,7 +464,7 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
       options.onCard?.(heartbeatCard);
       const decision = router.calm.shouldSurfaceBackgroundEvent({
         kind: "heartbeat",
-        status: hasBlocked ? "blocked" : "ok",
+        status: heartbeatStatus,
       });
       if (decision.surface) {
         await broadcastToIm(heartbeatCard);
@@ -465,42 +475,83 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
     if (job.actionKind === "router_prompt") {
       const payload = RouterPromptPayloadSchema.parse(rawPayload);
       if (!hasConfiguredLlmKey()) {
-        await broadcastCard(
-          makeSystemCard(
-            `Cron Skipped (${job.name})`,
-            `No LLM API key configured for router_prompt: "${payload.prompt}"`,
-          ),
+        const skippedCard = makeSystemCard(
+          `Cron Skipped (${job.name})`,
+          `No LLM API key configured for router_prompt: "${payload.prompt}"`,
         );
+        options.onCard?.(skippedCard);
+        const decision = router.calm.shouldSurfaceBackgroundEvent({
+          kind: "cron",
+          status: "skipped",
+        });
+        if (decision.surface) {
+          await broadcastToIm(skippedCard);
+        }
         return;
       }
       router.refreshMemorySnapshotIfIdle();
       const result = await router.handleMessage(payload.prompt);
-      for (const card of result.cards) {
-        await broadcastToIm(card);
+      const hasAttentionCard = result.cards.some(
+        (card) => card.status === "failed" || card.status === "blocked",
+      );
+      const decision = router.calm.shouldSurfaceBackgroundEvent({
+        kind: "cron",
+        status: hasAttentionCard ? "failed" : "completed",
+      });
+      if (decision.surface) {
+        for (const card of result.cards) {
+          await broadcastToIm(card);
+        }
       }
       return;
     }
 
     const parsedSpec = CronWorkerDispatchPayloadSchema.parse(rawPayload);
     const taskId = parsedSpec.taskId ?? `${parsedSpec.workerKind}-${randomUUID().slice(0, 8)}`;
-    const record = await supervisor.dispatch({
+    const spec: WorkerTaskSpec = {
       ...parsedSpec,
       taskId,
       instructions: parsedSpec.instructions ?? parsedSpec.goal,
       cwd: parsedSpec.cwd ?? process.cwd(),
+    };
+    let record: Awaited<ReturnType<typeof router.dispatchTask>>;
+    try {
+      record = await router.dispatchTask(spec);
+    } catch (err) {
+      const blockedCard = makeSystemCard(
+        `Cron Worker Dispatch Blocked (${job.name})`,
+        err instanceof Error ? err.message : String(err),
+      );
+      options.onCard?.(blockedCard);
+      const decision = router.calm.shouldSurfaceBackgroundEvent({
+        kind: "cron",
+        status: "blocked",
+        error: err instanceof Error ? err.message : String(err),
+      });
+      if (decision.surface) {
+        await broadcastToIm(blockedCard);
+      }
+      return;
+    }
+    dispatchedSpecs.set(record.taskId, { ...spec, taskId: record.taskId });
+    const dispatchedCard = LayeredCardSchema.parse({
+      id: randomUUID(),
+      kind: "task",
+      title: `Cron Worker Dispatched (${job.name})`,
+      body: `Dispatched ${record.taskId} [${record.workerKind}]: ${record.goal}`,
+      taskId: record.taskId,
+      status: record.status,
+      provenance: [],
+      createdAt: new Date().toISOString(),
     });
-    await broadcastCard(
-      LayeredCardSchema.parse({
-        id: randomUUID(),
-        kind: "task",
-        title: `Cron Worker Dispatched (${job.name})`,
-        body: `Dispatched ${record.taskId} [${record.workerKind}]: ${record.goal}`,
-        taskId: record.taskId,
-        status: record.status,
-        provenance: [],
-        createdAt: new Date().toISOString(),
-      }),
-    );
+    options.onCard?.(dispatchedCard);
+    const decision = router.calm.shouldSurfaceBackgroundEvent({
+      kind: "cron",
+      status: record.status,
+    });
+    if (decision.surface) {
+      await broadcastToIm(dispatchedCard);
+    }
   }
 
   const cronScheduler = new CronScheduler({
@@ -517,7 +568,12 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
   if (options.enableDreamScheduler) {
     dreamScheduler.start();
     if (options.dreamGenerator || hasConfiguredLlmKey()) {
-      startupCatchUpPromise = dreamScheduler.runStartupCatchUp().catch(() => null);
+      startupCatchUpPromise = dreamScheduler.runStartupCatchUp().catch((err) => {
+        log(
+          `[pa-daemon] startup dream catch-up error: ${err instanceof Error ? err.message : String(err)}`,
+        );
+        return null;
+      });
     }
   }
 
@@ -692,22 +748,122 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
       return;
     }
 
-    if (line === "/dream" || line === "/dream status") {
-      const status = memory.dream.getStatus();
-      const latest = status.latestRun
-        ? `${status.latestRun.id} (${status.latestRun.status}, mode=${status.latestRun.triggerMode}, diff=${status.latestRun.diffSummary ?? "none"}, zoneB=${status.latestRun.zoneBBytes ?? "n/a"}B)`
-        : "none";
+    if (line === "/dream" || line.startsWith("/dream ")) {
+      const arg = line.slice("/dream".length).trim();
+
+      if (arg === "" || arg === "status") {
+        await sendReply(makeSystemCard("Dream Status", formatDreamStatusBody(memory)));
+        return;
+      }
+
+      if (arg === "diff") {
+        await sendReply(makeSystemCard("Dream Diff", formatDreamDiffBody(memory)));
+        return;
+      }
+
+      if (arg === "proposals") {
+        await sendReply(makeSystemCard("Dream L0 Proposals", formatDreamProposalsBody(memory)));
+        return;
+      }
+
+      if (arg === "approve" || arg.startsWith("approve ")) {
+        const id = arg.slice("approve".length).trim();
+        if (!id) {
+          await sendReply(makeSystemCard("Usage", "/dream approve <id>"));
+          return;
+        }
+        const resolved = memory.dream.resolveL0Proposal(id, "approved");
+        await sendReply(
+          makeSystemCard(
+            resolved ? "Dream L0 Proposal Approved" : "Dream L0 Proposal Not Found",
+            resolved
+              ? `Approved proposal ${resolved.id} (${resolved.targetFile}): ${resolved.proposedAddition}`
+              : `No pending L0 proposal found with id "${id}".`,
+          ),
+        );
+        return;
+      }
+
+      if (arg === "reject" || arg.startsWith("reject ")) {
+        const id = arg.slice("reject".length).trim();
+        if (!id) {
+          await sendReply(makeSystemCard("Usage", "/dream reject <id>"));
+          return;
+        }
+        const resolved = memory.dream.resolveL0Proposal(id, "rejected");
+        await sendReply(
+          makeSystemCard(
+            resolved ? "Dream L0 Proposal Rejected" : "Dream L0 Proposal Not Found",
+            resolved
+              ? `Rejected proposal ${resolved.id} (${resolved.targetFile}): ${resolved.proposedAddition}`
+              : `No pending L0 proposal found with id "${id}".`,
+          ),
+        );
+        return;
+      }
+
+      if (arg === "rollback") {
+        try {
+          const result = memory.dream.rollback();
+          await sendReply(
+            makeSystemCard(
+              "Dream Rollback",
+              [
+                `RolledBackRunId: ${result.rolledBackRunId}`,
+                `RestoredSlots: ${result.restoredSlots}`,
+                `RestoredTopics: ${result.restoredTopics}`,
+                `RestoredNarratives: ${result.restoredNarratives}`,
+              ].join("\n"),
+            ),
+          );
+        } catch (err) {
+          await sendReply(
+            makeSystemCard(
+              "Dream Rollback Failed",
+              err instanceof Error ? err.message : String(err),
+            ),
+          );
+        }
+        return;
+      }
+
+      if (arg === "now" || arg === "now --force") {
+        if (!options.dreamGenerator && !hasConfiguredLlmKey()) {
+          await sendReply(
+            makeSystemCard(
+              "No LLM API Key Configured",
+              "Set DEEPSEEK_API_KEY (or another configured LLM key) to run Dream consolidation.",
+            ),
+          );
+          return;
+        }
+        const force = arg.includes("--force");
+        const record = await memory.dream.run({
+          triggerMode: "manual",
+          force,
+          generator: dreamGenerator,
+        });
+        router.notifyDreamCompleted(record);
+        await sendReply(
+          makeSystemCard(
+            `Dream Run (${record.status})`,
+            [
+              `RunId: ${record.id}`,
+              `RunDate: ${record.runDate}`,
+              `Status: ${record.status}`,
+              `Diff: ${record.diffSummary ?? "none"}`,
+              `ZoneBBytes: ${record.zoneBBytes ?? "n/a"}`,
+              ...(record.error ? [`Error: ${record.error}`] : []),
+            ].join("\n"),
+          ),
+        );
+        return;
+      }
+
       await sendReply(
         makeSystemCard(
-          "Dream Status",
-          [
-            `RunDate: ${status.runDate}`,
-            `CompletedToday: ${status.hasCompletedToday}`,
-            `MissedRunDate: ${status.missedRunDate ?? "none"}`,
-            `HasNewData: ${status.hasNewData}`,
-            `PendingL0Proposals: ${status.pendingL0ProposalCount}`,
-            `LatestRun: ${latest}`,
-          ].join("\n"),
+          "Usage",
+          "Usage: /dream [status | diff | rollback | now [--force] | proposals | approve <id> | reject <id>]",
         ),
       );
       return;
@@ -722,7 +878,7 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
       await sendReply(
         makeSystemCard(
           "No LLM API Key Configured",
-          "Set an LLM API key for natural-language Router triage. Available commands: /approve <id>, /deny <id>, /resume <id> [answer...], /msg <id> <text>, /inspect <id>, /tasks, /routes [limit], /dream status, /cron list.",
+          "Set an LLM API key for natural-language Router triage. Available commands: /approve <id>, /deny <id>, /resume <id> [answer...], /msg <id> <text>, /inspect <id>, /tasks, /routes [limit], /dream [status|diff|rollback|now|proposals|approve|reject], /cron list.",
         ),
       );
       return;
@@ -749,11 +905,14 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
 
   if (feishu) {
     feishu.onMessage(async (msg) => {
-      const chatId = extractFeishuChatId(msg);
+      const replyTarget =
+        feishuOpts?.receiveIdType === "open_id" && msg.senderId !== "unknown"
+          ? msg.senderId
+          : extractFeishuChatId(msg);
       log(`[pa-daemon] inbound channel=${msg.channel} len=${msg.text.length}`);
       await handleInboundMessage(msg, async (card) => {
         try {
-          await feishu.sendCard(card, chatId);
+          await feishu.sendCard(card, replyTarget);
         } catch (err) {
           log(
             `[pa-daemon] feishu sendCard error: ${err instanceof Error ? err.message : String(err)}`,
@@ -817,7 +976,9 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
       port: webhookPort,
       secret: webhookSecret,
       onSednaEvent: handleSednaWebhookEvent,
-      ...(feishu ? { onFeishuWebhook: (body) => feishu.handleWebhookEvent(body) } : {}),
+      ...(feishu && feishu.getConnectionMode() === "webhook"
+        ? { onFeishuWebhook: (body) => feishu.handleWebhookEvent(body) }
+        : {}),
       getHealth: () => ({
         status: "ok",
         tasks: supervisor.listTasks().length,
@@ -854,7 +1015,10 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
       return;
     }
     if (event.type === "exit") {
-      const outcome = mapExitEventToRouteOutcome(event);
+      const taskStatus = supervisor.getTask(event.taskId)?.status;
+      const outcome = mapExitEventToRouteOutcome(event, taskStatus);
+      const originalSpec = dispatchedSpecs.get(event.taskId);
+      dispatchedSpecs.delete(event.taskId);
       const exitReason =
         event.receipt?.verification.evidence ||
         event.stderr?.trim() ||
@@ -878,9 +1042,51 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
           status: outcome,
           error: outcome === "failed" ? exitReason : undefined,
         });
-        if (!decision.surface) {
-          return;
+        if (decision.surface || outcome === "failed") {
+          void broadcastCard(
+            LayeredCardSchema.parse({
+              id: randomUUID(),
+              kind: "memory",
+              title: "Dreaming Failed",
+              body: `Task ${event.taskId} exited without a dream run artifact (${outcome}): ${exitReason}`,
+              taskId: event.taskId,
+              status: outcome === "failed" ? "failed" : outcome,
+              provenance: [],
+              createdAt: new Date().toISOString(),
+            }),
+          );
         }
+        return;
+      }
+      if (
+        event.receipt &&
+        outcome !== "cancelled" &&
+        outcome !== "interrupted" &&
+        (event.receipt.verification.passed || originalSpec !== undefined)
+      ) {
+        const receipt = event.receipt;
+        void router
+          .verifyReceiptWithRework(
+            receipt,
+            originalSpec && !receipt.verification.passed ? { originalSpec } : undefined,
+          )
+          .then((res) => {
+            if (res.reworkTaskId && originalSpec) {
+              dispatchedSpecs.set(res.reworkTaskId, {
+                ...originalSpec,
+                taskId: res.reworkTaskId,
+              });
+            }
+            for (const card of res.cards) {
+              void broadcastToIm(card);
+            }
+          })
+          .catch((err) => {
+            log(
+              `[pa-daemon] verifyReceiptWithRework error: ${err instanceof Error ? err.message : String(err)}`,
+            );
+          });
+        return;
       }
     }
     // Note: router.socketEventToCards already applies router.calm.shouldNotifyState on "state" events.

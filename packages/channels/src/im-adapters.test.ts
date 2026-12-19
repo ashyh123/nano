@@ -275,6 +275,87 @@ describe("TelegramAdapter", () => {
     await vi.advanceTimersByTimeAsync(1500);
     expect(calls).toBe(2);
   });
+
+  it("fails closed when allowedChatIds is unset or empty", async () => {
+    const updates = {
+      ok: true,
+      result: [
+        {
+          update_id: 1,
+          message: {
+            message_id: 1,
+            chat: { id: 123 },
+            from: { id: 456 },
+            text: "unauthorized hello",
+          },
+        },
+        {
+          update_id: 2,
+          callback_query: {
+            id: "cb-unauth",
+            from: { id: 456 },
+            message: { message_id: 2, chat: { id: 123 } },
+            data: "/approve task-1",
+          },
+        },
+      ],
+    };
+
+    for (const allowedChatIds of [undefined, [] as string[]]) {
+      const received: ChannelInboundMessage[] = [];
+      const adapter = new TelegramAdapter({
+        config: {
+          botToken: "test-bot-token",
+          ...(allowedChatIds !== undefined ? { allowedChatIds } : {}),
+        },
+        fetchImpl: async () => jsonResponse(updates),
+      });
+      adapter.onMessage((msg) => {
+        received.push(msg);
+      });
+
+      const dispatched = await adapter.pollOnce();
+      expect(dispatched).toHaveLength(0);
+      expect(received).toHaveLength(0);
+    }
+  });
+
+  it("awaits in-flight pollOnce() during stop()", async () => {
+    vi.useFakeTimers();
+    let resolvePoll!: () => void;
+    let pollStarted = false;
+    let pollFinished = false;
+    const pollGate = new Promise<void>((resolve) => {
+      resolvePoll = resolve;
+    });
+
+    const adapter = new TelegramAdapter({
+      config: { botToken: "test-bot-token", pollingIntervalMs: 100 },
+      fetchImpl: async () => {
+        pollStarted = true;
+        await pollGate;
+        pollFinished = true;
+        return jsonResponse({ ok: true, result: [] });
+      },
+    });
+
+    await adapter.start();
+    await vi.advanceTimersByTimeAsync(110);
+    expect(pollStarted).toBe(true);
+    expect(pollFinished).toBe(false);
+
+    let stopResolved = false;
+    const stopPromise = adapter.stop().then(() => {
+      stopResolved = true;
+    });
+    await Promise.resolve();
+    expect(stopResolved).toBe(false);
+
+    resolvePoll();
+    await stopPromise;
+    expect(pollFinished).toBe(true);
+    expect(stopResolved).toBe(true);
+  });
 });
 
 describe("FeishuAdapter", () => {
@@ -758,14 +839,19 @@ describe("FeishuAdapter", () => {
     };
 
     const adapter = new FeishuAdapter({
-      config: { appId: "cli_prec", appSecret: "sec", connectionMode: "webhook" },
+      config: {
+        appId: "cli_prec",
+        appSecret: "sec",
+        connectionMode: "webhook",
+        verificationToken: "wh-vtoken",
+      },
       defaultReceiveId: "oc_default",
       apiBaseUrl: "https://feishu.test.local",
       fetchImpl: fetchMock,
     });
 
     await adapter.handleWebhookEvent({
-      header: { event_id: "e1", event_type: "im.message.receive_v1" },
+      header: { event_id: "e1", event_type: "im.message.receive_v1", token: "wh-vtoken" },
       event: {
         sender: { sender_id: { open_id: "ou_1" } },
         message: {
@@ -780,6 +866,265 @@ describe("FeishuAdapter", () => {
     await adapter.sendCard(makeCard({ title: "Default wins over last" }));
     await adapter.sendCard(makeCard({ title: "Explicit wins over default" }), "oc_explicit");
     expect(sentTargets).toEqual(["oc_default", "oc_explicit"]);
+  });
+
+  it("routes open_id correctly, deduplicates card action eventId, logs non-text drops, and redacts secrets", async () => {
+    const sentUrls: string[] = [];
+    const sentTargets: string[] = [];
+    const logs: string[] = [];
+    const errors: string[] = [];
+    let shouldLeakToken = false;
+
+    const fetchMock: typeof fetch = async (input, init) => {
+      const url = String(input);
+      if (url.endsWith("/open-apis/auth/v3/tenant_access_token/internal")) {
+        return jsonResponse({ code: 0, tenant_access_token: "super-cached-tok", expire: 3600 });
+      }
+      sentUrls.push(url);
+      const body = JSON.parse(String(init?.body ?? "{}")) as { receive_id: string };
+      sentTargets.push(body.receive_id);
+      if (shouldLeakToken) {
+        return jsonResponse({
+          code: 999,
+          msg: "leak sec-app vtok-secret enc-secret super-cached-tok",
+        });
+      }
+      return jsonResponse({ code: 0, data: { message_id: "om_ok" } });
+    };
+
+    const adapter = new FeishuAdapter({
+      config: {
+        appId: "cli_openid",
+        appSecret: "sec-app",
+        verificationToken: "vtok-secret",
+        encryptKey: "enc-secret",
+        connectionMode: "webhook",
+      },
+      receiveIdType: "open_id",
+      apiBaseUrl: "https://feishu.test.local",
+      fetchImpl: fetchMock,
+      logger: (msg) => logs.push(msg),
+      onError: (ctx, err) => errors.push(`${ctx}:${err instanceof Error ? err.message : err}`),
+    });
+
+    const received: ChannelInboundMessage[] = [];
+    let resolveAsync!: () => void;
+    const asyncGate = new Promise<void>((resolve) => {
+      resolveAsync = resolve;
+    });
+    adapter.onMessage(async (msg) => {
+      received.push(msg);
+      await asyncGate;
+    });
+
+    // Reject webhook mode when verificationToken is unset
+    const unverifiedWebhook = new FeishuAdapter({
+      config: { appId: "cli_novt", appSecret: "sec", connectionMode: "webhook" },
+      fetchImpl: fetchMock,
+    });
+    expect(
+      (
+        await unverifiedWebhook.handleWebhookEvent({
+          type: "url_verification",
+          challenge: "chal",
+        })
+      ).status,
+    ).toBe(401);
+
+    // Non-text message logs concisely without secrets
+    await adapter.handleWebhookEvent({
+      header: { event_id: "e-img", event_type: "im.message.receive_v1", token: "vtok-secret" },
+      event: {
+        sender: { sender_id: { open_id: "ou_person_1" } },
+        message: {
+          message_id: "om_img_1",
+          chat_id: "oc_should_not_be_used",
+          message_type: "image",
+          content: JSON.stringify({ image_key: "img_1" }),
+        },
+      },
+    });
+    expect(logs.some((l) => l.includes("image") && l.includes("om_img_1"))).toBe(true);
+    expect(logs.some((l) => l.includes("sec-app") || l.includes("vtok-secret"))).toBe(false);
+    // open_id stored as lastReceiveId instead of chat_id
+    expect(adapter.getLastReceiveId()).toBe("ou_person_1");
+
+    // Async ACK returns 200 immediately while handler is still pending
+    const actionPayload = {
+      header: { event_id: "act-dup-1", event_type: "card.action.trigger", token: "vtok-secret" },
+      event: {
+        operator: { open_id: "ou_person_1" },
+        context: { open_chat_id: "oc_chat_x", open_message_id: "om_card_x" },
+        action: { tag: "button", value: { command: "/approve t-1" } },
+      },
+    };
+    const res1 = await adapter.handleWebhookEvent(actionPayload);
+    expect(res1).toEqual({ status: 200, body: { ok: true } });
+    // Duplicate card action eventId must be ignored
+    const res2 = await adapter.handleWebhookEvent(actionPayload);
+    expect(res2).toEqual({ status: 200, body: { ok: true } });
+    resolveAsync();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(received).toHaveLength(1);
+
+    // sendCard derives receive_id_type from target prefix
+    await adapter.sendCard(makeCard({ title: "To OpenId" }));
+    await adapter.sendCard(makeCard({ title: "To ChatId" }), "oc_group_99");
+    expect(sentTargets).toEqual(["ou_person_1", "oc_group_99"]);
+    expect(sentUrls[0]).toContain("receive_id_type=open_id");
+    expect(sentUrls[1]).toContain("receive_id_type=chat_id");
+
+    // Redacts all secrets in thrown sendCard errors
+    shouldLeakToken = true;
+    await expect(adapter.sendCard(makeCard({ title: "Leak Test" }))).rejects.toSatisfy(
+      (err: unknown) => {
+        if (!(err instanceof Error)) return false;
+        return (
+          !err.message.includes("sec-app") &&
+          !err.message.includes("vtok-secret") &&
+          !err.message.includes("enc-secret") &&
+          !err.message.includes("super-cached-tok") &&
+          err.message.includes("[REDACTED]")
+        );
+      },
+    );
+  });
+
+  it("mounts /webhooks/feishu only in webhook mode and falls back to lastReceiveId in broadcastToIm", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pa-daemon-feishu-mode-"));
+    const wsSock = path.join("/tmp", `pa-fwsm-${process.pid}-${Date.now()}.sock`);
+    const whSock = path.join("/tmp", `pa-fwhm-${process.pid}-${Date.now() + 1}.sock`);
+    const l0Dir = path.join(tmpDir, "data", "l0");
+    fs.mkdirSync(l0Dir, { recursive: true });
+    fs.writeFileSync(path.join(l0Dir, "identity.md"), "# Identity\nTest", "utf8");
+    fs.writeFileSync(path.join(l0Dir, "profile.md"), "# Profile\nTest", "utf8");
+    fs.writeFileSync(path.join(l0Dir, "rules.md"), "# Rules\nTest", "utf8");
+
+    const wsSentTargets: string[] = [];
+    const wsFetch: typeof fetch = async (input, init) => {
+      const url = String(input);
+      if (url.endsWith("/open-apis/auth/v3/tenant_access_token/internal")) {
+        return jsonResponse({ code: 0, tenant_access_token: "tok", expire: 3600 });
+      }
+      const body = JSON.parse(String(init?.body ?? "{}")) as { receive_id: string };
+      wsSentTargets.push(body.receive_id);
+      return jsonResponse({ code: 0, data: { message_id: "om_1" } });
+    };
+
+    const wsRuntime = await createDaemonRuntime({
+      dataDir: path.join(tmpDir, "data"),
+      socketPath: wsSock,
+      webhookHost: "127.0.0.1",
+      webhookPort: 0,
+      webhookSecret: "test-webhook-secret-1234567890",
+      startImAdapters: false,
+      feishu: {
+        appId: "cli_ws_mode",
+        appSecret: "sec-ws",
+        connectionMode: "websocket",
+        apiBaseUrl: "https://feishu.test.local",
+        fetchImpl: wsFetch,
+        wsClientFactory: () => ({ start: async () => {}, close: () => {} }),
+      },
+    });
+
+    const whRuntime = await createDaemonRuntime({
+      dataDir: path.join(tmpDir, "data-wh"),
+      l0Dir,
+      socketPath: whSock,
+      webhookHost: "127.0.0.1",
+      webhookPort: 0,
+      webhookSecret: "test-webhook-secret-1234567890",
+      startImAdapters: false,
+      feishu: {
+        appId: "cli_wh_mode",
+        appSecret: "sec-wh",
+        verificationToken: "vt-wh",
+        connectionMode: "webhook",
+        apiBaseUrl: "https://feishu.test.local",
+        fetchImpl: wsFetch,
+      },
+    });
+
+    try {
+      const wsAddr = wsRuntime.webhookAddress;
+      const whAddr = whRuntime.webhookAddress;
+      expect(wsAddr).not.toBeNull();
+      expect(whAddr).not.toBeNull();
+
+      // WebSocket mode must NOT expose /webhooks/feishu
+      const wsWhRes = await fetch(`http://${wsAddr?.host}:${wsAddr?.port}/webhooks/feishu`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ type: "url_verification", challenge: "no" }),
+      });
+      expect(wsWhRes.status).toBe(404);
+
+      // Webhook mode mounts /webhooks/feishu and enforces verificationToken
+      const whWhRes = await fetch(`http://${whAddr?.host}:${whAddr?.port}/webhooks/feishu`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ type: "url_verification", challenge: "yes", token: "vt-wh" }),
+      });
+      expect(whWhRes.status).toBe(200);
+      expect(await whWhRes.json()).toEqual({ challenge: "yes" });
+
+      // Seed lastReceiveId without defaultReceiveId and trigger a blocked heartbeat to verify broadcastToIm fallback
+      await wsRuntime.feishu?.handleWebhookEvent({
+        header: { event_id: "e-fb", event_type: "im.message.receive_v1" },
+        event: {
+          sender: { sender_id: { open_id: "ou_fb" } },
+          message: {
+            message_id: "om_fb",
+            chat_id: "oc_fallback_broadcast",
+            message_type: "text",
+            content: JSON.stringify({ text: "/tasks" }),
+          },
+        },
+      });
+      wsSentTargets.length = 0;
+
+      // Dispatch a task that fails so heartbeat surfaces it over IM via lastReceiveId
+      wsRuntime.supervisor.registerRunner("headless", {
+        async execute(spec) {
+          return {
+            taskId: spec.taskId,
+            workerKind: spec.workerKind,
+            status: "failed",
+            summary: "failed for heartbeat",
+            artifacts: [],
+            verification: { passed: false, evidence: "boom" },
+            fileTrails: [],
+            nextActions: [],
+          };
+        },
+      });
+      await wsRuntime.supervisor.dispatch({
+        taskId: "hb-fail-1",
+        workerKind: "headless",
+        goal: "Fail for heartbeat",
+        instructions: "fail",
+      });
+      await wsRuntime.supervisor.waitForTask("hb-fail-1");
+      wsRuntime.cronScheduler.addJob({
+        name: "hb-check-failed",
+        scheduleExpr: "every:1m",
+        actionKind: "heartbeat",
+        payload: { message: "failed-task-alert" },
+        now: new Date(Date.now() - 120_000),
+      });
+      await wsRuntime.cronScheduler.tick(new Date());
+      expect(wsSentTargets).toContain("oc_fallback_broadcast");
+    } finally {
+      await wsRuntime.stop();
+      await whRuntime.stop();
+      for (const sock of [wsSock, whSock]) {
+        if (fs.existsSync(sock)) {
+          fs.rmSync(sock, { force: true });
+        }
+      }
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 
   it("wires daemon Feishu WebSocket startup, startImAdapters=false, and originating chatId replies", async () => {

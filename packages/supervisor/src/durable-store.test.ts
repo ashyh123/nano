@@ -102,6 +102,26 @@ describe("DurableTaskStore", () => {
       store.close();
     }
   });
+
+  it("listEvents returns the latest events in ascending order when more than 200 exist", () => {
+    const store = new DurableTaskStore(":memory:");
+    try {
+      for (let i = 1; i <= 215; i += 1) {
+        store.appendEvent("t-many", "state", { summary: `ev-${i}` });
+      }
+      const last200 = store.listEvents("t-many", 200);
+      expect(last200).toHaveLength(200);
+      expect((last200[0]?.payload as { summary?: string } | undefined)?.summary).toBe("ev-16");
+      expect((last200[199]?.payload as { summary?: string } | undefined)?.summary).toBe("ev-215");
+
+      const last10 = store.listEvents("t-many", 10);
+      expect(last10.map((ev) => (ev.payload as { summary: string }).summary)).toEqual(
+        Array.from({ length: 10 }, (_, idx) => `ev-${206 + idx}`),
+      );
+    } finally {
+      store.close();
+    }
+  });
 });
 
 describe("TaskSupervisor durability & recovery", () => {
@@ -548,10 +568,13 @@ describe("TaskSupervisor comms & inspection", () => {
     releasePre();
     await sup.waitForTask("steer-pre");
 
-    // Completed task still persists and returns the message.
-    const postDone = await sup.sendMessage("steer-pre", "post-completion note", "followup");
-    expect(postDone.text).toBe("post-completion note");
-    expect(store.listMessages("steer-pre")).toHaveLength(3);
+    // Completed task rejects sendMessage without persisting message or emitting running state.
+    const eventCountBefore = store.listEvents("steer-pre").length;
+    await expect(sup.sendMessage("steer-pre", "post-completion note", "followup")).rejects.toThrow(
+      /Cannot send message to terminal task steer-pre \(status: completed\)/,
+    );
+    expect(store.listMessages("steer-pre")).toHaveLength(2);
+    expect(store.listEvents("steer-pre")).toHaveLength(eventCountBefore);
 
     // Queued before subscribe: messages are delivered in order immediately on subscribe.
     await sup.dispatch({
@@ -642,5 +665,97 @@ describe("TaskSupervisor comms & inspection", () => {
     await sup.waitForTask("inspect-1");
     await sup.stop();
     store.close();
+  });
+
+  it("inspectTask returns the latest 10 events when a task has more than 200 persisted events", async () => {
+    const dir = makeTempDir();
+    const storePath = path.join(dir, "inspect-many-events.db");
+    const socketPath = nextTempSocketPath();
+    cleanupPaths.push(socketPath);
+
+    const store = new DurableTaskStore(storePath);
+    const now = new Date().toISOString();
+    store.upsertTask({
+      taskId: "many-ev",
+      workerKind: "headless",
+      goal: "Emit many events",
+      status: "blocked",
+      blockKind: "approval_required",
+      blockReason: "Waiting",
+      createdAt: now,
+      updatedAt: now,
+    });
+    for (let i = 1; i <= 215; i += 1) {
+      store.appendEvent("many-ev", "state", { summary: `ev-${i}` });
+    }
+
+    const sup = new TaskSupervisor({ socketPath, durableStore: store });
+    await sup.start();
+    sup.recover();
+
+    const inspected = await sup.inspectTask("many-ev", 30);
+    expect(inspected.recentEvents.map((ev) => ev.summary)).toEqual(
+      Array.from({ length: 10 }, (_, idx) => `ev-${206 + idx}`),
+    );
+
+    await sup.stop();
+    store.close();
+  });
+
+  it("marks recovered blocked task cancelled with exitCode 1 on /deny without onRecoveredResume", async () => {
+    const dir = makeTempDir();
+    const storePath = path.join(dir, "recovered-deny.db");
+    const socketPath = nextTempSocketPath();
+    cleanupPaths.push(socketPath);
+
+    const seedStore = new DurableTaskStore(storePath);
+    const now = new Date().toISOString();
+    seedStore.upsertTask({
+      taskId: "blocked-deny",
+      workerKind: "sedna",
+      goal: "Approve risky action",
+      status: "blocked",
+      blockKind: "approval_required",
+      blockReason: "Needs approval",
+      createdAt: now,
+      updatedAt: now,
+    });
+    seedStore.close();
+
+    const sup = new TaskSupervisor({ socketPath, storePath });
+    await sup.start();
+    const client = new SocketBusClient(socketPath);
+    const receivedEvents: SocketEvent[] = [];
+    client.onEvent((ev) => receivedEvents.push(ev));
+    await client.connect();
+
+    expect(sup.recover().recoveredBlocked.map((t) => t.taskId)).toEqual(["blocked-deny"]);
+
+    const waitPromise = sup.waitForTask("blocked-deny");
+    sup.resumeTask("blocked-deny", { approved: false });
+    const finalRecord = await waitPromise;
+
+    expect(finalRecord.status).toBe("cancelled");
+    expect(finalRecord.blockKind).toBeUndefined();
+    expect(finalRecord.blockReason).toBeUndefined();
+
+    await new Promise((r) => setTimeout(r, 30));
+    expect(receivedEvents.some((e) => e.type === "state" && e.phase === "resumed")).toBe(false);
+    const exitEvent = receivedEvents.find((e) => e.type === "exit" && e.taskId === "blocked-deny");
+    expect(exitEvent?.type === "exit" ? exitEvent.exitCode : undefined).toBe(1);
+
+    await client.close();
+    await sup.stop();
+
+    const checkStore = new DurableTaskStore(storePath);
+    try {
+      expect(checkStore.getTask("blocked-deny")?.status).toBe("cancelled");
+      const persistedExit = checkStore
+        .listEvents("blocked-deny")
+        .find((e) => e.eventType === "exit");
+      expect((persistedExit?.payload as { exitCode?: number } | undefined)?.exitCode).toBe(1);
+    } finally {
+      checkStore.close();
+    }
   });
 });

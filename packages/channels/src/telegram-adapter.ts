@@ -151,12 +151,12 @@ export class TelegramAdapter implements ChannelAdapter {
   private readonly fetchImpl: typeof fetch;
   private readonly defaultChatId?: string;
   private readonly apiBaseUrl: string;
-  private readonly allowedChatIds: ReadonlySet<string> | null;
+  private readonly allowedChatIds: ReadonlySet<string>;
   private readonly handlers: ChannelMessageHandler[] = [];
 
   private offset = 0;
   private running = false;
-  private pollingInFlight = false;
+  private inFlightPollPromise: Promise<void> | null = null;
   private pollTimer: ReturnType<typeof setInterval> | null = null;
 
   constructor(options: TelegramAdapterOptions) {
@@ -164,8 +164,7 @@ export class TelegramAdapter implements ChannelAdapter {
     this.fetchImpl = options.fetchImpl ?? globalThis.fetch;
     this.defaultChatId = options.defaultChatId;
     this.apiBaseUrl = (options.apiBaseUrl ?? DEFAULT_TELEGRAM_API_BASE_URL).replace(/\/+$/, "");
-    this.allowedChatIds =
-      this.config.allowedChatIds !== undefined ? new Set(this.config.allowedChatIds) : null;
+    this.allowedChatIds = new Set(this.config.allowedChatIds ?? []);
   }
 
   onMessage(handler: ChannelMessageHandler): void {
@@ -179,17 +178,20 @@ export class TelegramAdapter implements ChannelAdapter {
     this.running = true;
     const intervalMs = this.config.pollingIntervalMs ?? DEFAULT_POLLING_INTERVAL_MS;
     this.pollTimer = setInterval(() => {
-      if (!this.running || this.pollingInFlight) {
+      if (!this.running || this.inFlightPollPromise !== null) {
         return;
       }
-      this.pollingInFlight = true;
-      void this.pollOnce()
+      const pollPromise = this.pollOnce()
+        .then(() => undefined)
         .catch(() => {
           // Swallow transient polling errors so the background timer keeps running.
         })
         .finally(() => {
-          this.pollingInFlight = false;
+          if (this.inFlightPollPromise === pollPromise) {
+            this.inFlightPollPromise = null;
+          }
         });
+      this.inFlightPollPromise = pollPromise;
     }, intervalMs);
     this.pollTimer.unref();
   }
@@ -199,6 +201,9 @@ export class TelegramAdapter implements ChannelAdapter {
     if (this.pollTimer !== null) {
       clearInterval(this.pollTimer);
       this.pollTimer = null;
+    }
+    if (this.inFlightPollPromise !== null) {
+      await this.inFlightPollPromise;
     }
   }
 
@@ -300,9 +305,6 @@ export class TelegramAdapter implements ChannelAdapter {
   }
 
   private isChatAllowed(chatId: string): boolean {
-    if (this.allowedChatIds === null) {
-      return true;
-    }
     return this.allowedChatIds.has(chatId);
   }
 

@@ -108,6 +108,21 @@ const MAX_IN_MEMORY_HISTORY = 50;
 const MAX_INSPECT_ITEMS = 10;
 const MAX_INSPECT_OUTPUT_BYTES = 1536;
 const MAX_INSPECT_TOTAL_BYTES = 2048;
+const TERMINAL_TASK_STATUSES = new Set<TaskStatus>([
+  "completed",
+  "failed",
+  "cancelled",
+  "interrupted",
+]);
+
+function isApprovalDenied(payload: unknown): boolean {
+  return (
+    typeof payload === "object" &&
+    payload !== null &&
+    "approved" in payload &&
+    (payload as { approved?: unknown }).approved === false
+  );
+}
 
 function truncateUtf8Tail(input: string, maxBytes: number): { value: string; truncated: boolean } {
   if (maxBytes <= 0) {
@@ -318,6 +333,25 @@ export class TaskSupervisor {
               try {
                 if (this.onRecoveredResume) {
                   await this.onRecoveredResume({ ...state.record }, payload);
+                } else if (isApprovalDenied(payload)) {
+                  const message = "Approval denied";
+                  state.record.status = "cancelled";
+                  state.record.error = message;
+                  state.record.blockKind = undefined;
+                  state.record.blockReason = undefined;
+                  state.record.updatedAt = new Date().toISOString();
+                  this.persistTask(state.record);
+                  this.emitExitEvent({
+                    type: "exit",
+                    taskId: state.record.taskId,
+                    workerKind: state.record.workerKind,
+                    exitCode: 1,
+                    stderr: message,
+                    durationMs: Math.max(0, Date.now() - resumedAt),
+                    timestamp: state.record.updatedAt,
+                  });
+                  resolveCompletion({ ...state.record });
+                  return;
                 }
                 state.record.status = "completed";
                 state.record.updatedAt = new Date().toISOString();
@@ -507,6 +541,10 @@ export class TaskSupervisor {
     const resolve = state.resumeResolver;
     state.resumeResolver = undefined;
     state.resumeRejecter = undefined;
+    if (state.isRecoveredBlocked && !this.onRecoveredResume && isApprovalDenied(payload)) {
+      resolve(payload);
+      return;
+    }
     state.record.status = "running";
     state.record.blockKind = undefined;
     state.record.blockReason = undefined;
@@ -539,6 +577,11 @@ export class TaskSupervisor {
     const state = this.tasks.get(taskId);
     if (!state) {
       throw new Error(`Unknown taskId: ${taskId}`);
+    }
+    if (TERMINAL_TASK_STATUSES.has(state.record.status)) {
+      throw new Error(
+        `Cannot send message to terminal task ${taskId} (status: ${state.record.status})`,
+      );
     }
     if (text.length === 0) {
       throw new Error("Message text must not be empty");

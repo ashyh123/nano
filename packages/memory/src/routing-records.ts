@@ -13,6 +13,16 @@ import { truncateUtf8 } from "./system-prompt-budget.js";
 
 export const DEFAULT_ROUTING_MAX_RECORDS = 1000;
 export const ROUTING_PROMPT_SUMMARY_MAX_BYTES = 240;
+export const ROUTING_REASON_MAX_BYTES = 240;
+
+function normalizeReason(reason: string): string {
+  const trimmed = reason.trim();
+  if (trimmed.length === 0) {
+    return "unspecified";
+  }
+  const truncated = truncateUtf8(trimmed, ROUTING_REASON_MAX_BYTES).trim();
+  return truncated.length > 0 ? truncated : "unspecified";
+}
 
 export interface RoutingRecordStoreOptions {
   maxRecords?: number;
@@ -68,6 +78,7 @@ interface RoutingRecordRow {
   latency_ms: number | null;
   created_at: string;
   completed_at: string | null;
+  updated_at: string | null;
 }
 
 function mapRoutingRow(row: RoutingRecordRow): RoutingRecord {
@@ -123,13 +134,14 @@ export class RoutingRecordStore {
       routeType: input.routeType,
       workerKind: input.workerKind,
       taskId: input.taskId,
-      reason: input.reason,
+      reason: normalizeReason(input.reason),
       outcome: input.outcome ?? "pending",
       reworkCount: input.reworkCount ?? 0,
       latencyMs: input.latencyMs,
       createdAt: input.createdAt ?? new Date().toISOString(),
       completedAt: input.completedAt,
     });
+    const updatedAt = entry.completedAt ?? entry.createdAt;
 
     const run = this.db.transaction(() => {
       this.db
@@ -137,8 +149,8 @@ export class RoutingRecordStore {
           `INSERT INTO routing_records (
              id, session_id, channel, prompt_summary, route_type,
              worker_kind, task_id, reason, outcome, rework_count,
-             latency_ms, created_at, completed_at
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+             latency_ms, created_at, completed_at, updated_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .run(
           entry.id,
@@ -154,6 +166,7 @@ export class RoutingRecordStore {
           entry.latencyMs ?? null,
           entry.createdAt,
           entry.completedAt ?? null,
+          updatedAt,
         );
 
       this.db
@@ -186,11 +199,17 @@ export class RoutingRecordStore {
           ? existing.reworkCount + 1
           : existing.reworkCount;
 
+    const shouldUpdateCompletedAt =
+      isTerminalOutcome(validatedOutcome) &&
+      (!existing.completedAt ||
+        (existing.outcome === "blocked" &&
+          (validatedOutcome === "completed" || validatedOutcome === "failed")));
+
     const nextCompletedAt =
       update.completedAt ??
-      (isTerminalOutcome(validatedOutcome) && !existing.completedAt
-        ? new Date().toISOString()
-        : existing.completedAt);
+      (shouldUpdateCompletedAt ? new Date().toISOString() : existing.completedAt);
+
+    const updatedAt = update.completedAt ?? new Date().toISOString();
 
     const updated = RoutingRecordSchema.parse({
       ...existing,
@@ -198,7 +217,7 @@ export class RoutingRecordStore {
       reworkCount: nextReworkCount,
       latencyMs: update.latencyMs ?? existing.latencyMs,
       completedAt: nextCompletedAt,
-      reason: update.reason ?? existing.reason,
+      reason: update.reason !== undefined ? normalizeReason(update.reason) : existing.reason,
       workerKind: update.workerKind ?? existing.workerKind,
       taskId: update.taskId ?? existing.taskId,
     });
@@ -207,7 +226,7 @@ export class RoutingRecordStore {
       .prepare(
         `UPDATE routing_records
          SET outcome = ?, rework_count = ?, latency_ms = ?, completed_at = ?,
-             reason = ?, worker_kind = ?, task_id = ?
+             reason = ?, worker_kind = ?, task_id = ?, updated_at = ?
          WHERE id = ?`,
       )
       .run(
@@ -218,6 +237,7 @@ export class RoutingRecordStore {
         updated.reason,
         updated.workerKind ?? null,
         updated.taskId ?? null,
+        updatedAt,
         id,
       );
 
@@ -264,8 +284,8 @@ export class RoutingRecordStore {
     const rows = this.db
       .prepare(
         `SELECT * FROM routing_records
-         WHERE created_at > ?
-         ORDER BY created_at ASC, rowid ASC
+         WHERE COALESCE(updated_at, completed_at, created_at) > ?
+         ORDER BY COALESCE(updated_at, completed_at, created_at) DESC, rowid DESC
          LIMIT ?`,
       )
       .all(afterIso, safeLimit) as RoutingRecordRow[];

@@ -79,7 +79,14 @@ function isCliErrorPayload(raw: unknown): boolean {
 }
 
 function normalizeObeliskHits(raw: unknown): ObeliskSearchHit[] {
-  const items = Array.isArray(raw) ? raw : isRecord(raw) && Array.isArray(raw.hits) ? raw.hits : [];
+  const items = Array.isArray(raw)
+    ? raw
+    : isRecord(raw) && Array.isArray(raw.hits)
+      ? raw.hits
+      : null;
+  if (!items) {
+    throw new Error("Unexpected obelisk search payload: expected an array or object with hits[]");
+  }
 
   const hits: ObeliskSearchHit[] = [];
   for (const item of items) {
@@ -227,7 +234,7 @@ export class ObeliskAdapter {
   private readonly configuredBinPath?: string;
   private readonly timeoutMs: number;
   private readonly execFileFn: ExecFileRunner;
-  private resolvedBinPath: string | null | undefined = undefined;
+  private resolvedBinPath: string | null = null;
 
   constructor(
     private readonly l3: L3Ledger,
@@ -242,7 +249,7 @@ export class ObeliskAdapter {
     if (this.configuredBinPath) {
       return this.configuredBinPath;
     }
-    if (this.resolvedBinPath !== undefined) {
+    if (this.resolvedBinPath !== null) {
       return this.resolvedBinPath;
     }
     try {
@@ -250,11 +257,14 @@ export class ObeliskAdapter {
         timeout: this.timeoutMs,
       });
       const candidate = stdout.trim().split(/\r?\n/)[0]?.trim() ?? "";
-      this.resolvedBinPath = candidate.length > 0 ? candidate : null;
+      if (candidate.length > 0) {
+        this.resolvedBinPath = candidate;
+        return candidate;
+      }
     } catch {
-      this.resolvedBinPath = null;
+      // Do not cache lookup misses permanently so later installs are discovered
     }
-    return this.resolvedBinPath;
+    return null;
   }
 
   async status(): Promise<ObeliskStatus> {
