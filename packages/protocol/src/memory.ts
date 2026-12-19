@@ -3,9 +3,11 @@ import { z } from "zod";
 export const MemoryLayerSchema = z.enum([
   "L1_SLOT",
   "L1_NARRATIVE",
+  "L1_TOPIC",
   "L1_VECTOR",
   "L2_RECAP",
   "L3_LEDGER",
+  "OBELISK",
 ]);
 export type MemoryLayer = z.infer<typeof MemoryLayerSchema>;
 
@@ -29,3 +31,112 @@ export const L2RollingRecapSchema = z.object({
   createdAt: z.string().min(1),
 });
 export type L2RollingRecap = z.infer<typeof L2RollingRecapSchema>;
+
+export const TopicStatusSchema = z.enum(["active", "archived"]);
+export type TopicStatus = z.infer<typeof TopicStatusSchema>;
+
+export const TopicEntrySchema = z.object({
+  id: z.string().min(1),
+  slug: z.string().regex(/^[a-z0-9-]{1,48}$/),
+  title: z.string().min(1).max(64),
+  summary: z.string().min(1).max(200),
+  synonyms: z.array(z.string().min(1).max(32)).max(8).default([]),
+  ledgerRefs: z.array(z.string().min(1).max(64)).max(8).default([]),
+  weight: z.number().min(0.1).max(5).default(1),
+  status: TopicStatusSchema.default("active"),
+  updatedAt: z.string().min(1),
+  createdAt: z.string().min(1),
+});
+export type TopicEntry = z.infer<typeof TopicEntrySchema>;
+
+export const L0ProposalTargetSchema = z.enum(["identity.md", "profile.md", "rules.md"]);
+export type L0ProposalTarget = z.infer<typeof L0ProposalTargetSchema>;
+
+export const L0ProposalStatusSchema = z.enum(["pending", "approved", "rejected"]);
+export type L0ProposalStatus = z.infer<typeof L0ProposalStatusSchema>;
+
+export const L0ProposalSchema = z.object({
+  id: z.string().min(1),
+  targetFile: L0ProposalTargetSchema,
+  rationale: z.string().min(1).max(200),
+  proposedAddition: z.string().min(1).max(240),
+  status: L0ProposalStatusSchema.default("pending"),
+  dreamRunId: z.string().min(1),
+  createdAt: z.string().min(1),
+});
+export type L0Proposal = z.infer<typeof L0ProposalSchema>;
+
+export const DreamSlotKeyRegex = /^[a-z0-9._-]{1,48}$/;
+export const DreamTopicSlugRegex = /^[a-z0-9-]{1,48}$/;
+
+export const DreamPatchUpsertSlotSchema = z.object({
+  key: z.string().regex(DreamSlotKeyRegex),
+  value: z.string().min(1).max(160),
+  reason: z.string().max(120).optional(),
+});
+
+export const DreamPatchUpsertTopicSchema = z.object({
+  slug: z.string().regex(DreamTopicSlugRegex),
+  title: z.string().min(1).max(64),
+  summary: z.string().min(1).max(200),
+  synonyms: z.array(z.string().min(1).max(32)).max(8).default([]),
+  ledgerRefs: z.array(z.string().min(1).max(64)).max(8).default([]),
+  weight: z.number().min(0.1).max(5).default(1),
+});
+
+export const DreamPatchL0ProposalSchema = z.object({
+  targetFile: L0ProposalTargetSchema,
+  rationale: z.string().min(1).max(200),
+  proposedAddition: z.string().min(1).max(240),
+});
+
+export const DreamPatchSchema = z.object({
+  upsertSlots: z.array(DreamPatchUpsertSlotSchema).max(24).default([]),
+  deleteSlots: z.array(z.string().regex(DreamSlotKeyRegex)).max(24).default([]),
+  upsertTopics: z.array(DreamPatchUpsertTopicSchema).max(32).default([]),
+  archiveTopics: z.array(z.string().regex(DreamTopicSlugRegex)).max(32).default([]),
+  pruneNarrativeIds: z.array(z.string().min(1).max(64)).max(50).default([]),
+  l0Proposals: z.array(DreamPatchL0ProposalSchema).max(3).default([]),
+});
+export type DreamPatch = z.infer<typeof DreamPatchSchema>;
+
+export const DreamRunStatusSchema = z.enum([
+  "running",
+  "completed",
+  "skipped",
+  "rejected",
+  "failed",
+]);
+export type DreamRunStatus = z.infer<typeof DreamRunStatusSchema>;
+
+export const DreamTriggerModeSchema = z.enum(["scheduled", "manual"]);
+export type DreamTriggerMode = z.infer<typeof DreamTriggerModeSchema>;
+
+export const DreamRunRecordSchema = z.object({
+  id: z.string().min(1),
+  runDate: z.string().min(1),
+  triggerMode: DreamTriggerModeSchema,
+  status: DreamRunStatusSchema,
+  watermarkSessionId: z.string().optional(),
+  watermarkNarrativeAt: z.string().optional(),
+  diffSummary: z.string().optional(),
+  zoneBBytes: z.number().int().nonnegative().optional(),
+  error: z.string().optional(),
+  startedAt: z.string().min(1),
+  finishedAt: z.string().optional(),
+});
+export type DreamRunRecord = z.infer<typeof DreamRunRecordSchema>;
+
+export const SystemPromptBudgetReportSchema = z.object({
+  totalBytes: z.number().int().nonnegative(),
+  maxTotalBytes: z.number().int().positive(),
+  zoneABytes: z.number().int().nonnegative(),
+  maxZoneABytes: z.number().int().positive(),
+  zoneBBytes: z.number().int().nonnegative(),
+  maxZoneBBytes: z.number().int().positive(),
+  zoneCBytes: z.number().int().nonnegative(),
+  maxZoneCBytes: z.number().int().positive(),
+  l0Sha256: z.string().min(1),
+  evictedCount: z.number().int().nonnegative(),
+});
+export type SystemPromptBudgetReport = z.infer<typeof SystemPromptBudgetReportSchema>;

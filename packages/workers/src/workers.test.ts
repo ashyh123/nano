@@ -1,4 +1,9 @@
-import type { ExtensionAPI, ToolDefinition } from "@mariozechner/pi-coding-agent";
+import {
+  AuthStorage,
+  type ExtensionAPI,
+  ModelRegistry,
+  type ToolDefinition,
+} from "@mariozechner/pi-coding-agent";
 import { WorkerDoneReceiptSchema, type WorkerTaskSpec } from "@pa/protocol";
 import { HerdrAdapter, type WorkerContext } from "@pa/supervisor";
 import { describe, expect, it } from "vitest";
@@ -8,6 +13,9 @@ import {
   PA_LEDGER_GUIDANCE,
   type PiSessionRunInput,
   PiWorker,
+  registerSednaDeepSeekModels,
+  resolveSednaAgentModelConfig,
+  SEDNA_DEEPSEEK_V41_FLASH_MODEL,
   SednaRunner,
   SednaWorker,
   sednaExtension,
@@ -512,5 +520,61 @@ describe("PiWorker", () => {
     const deniedReceipt = await sednaPromise;
     expect(deniedReceipt.status).toBe("failed");
     expect(deniedReceipt.verification.evidence).toContain("denied");
+  });
+});
+
+describe("Sedna DeepSeek model registration and resolution", () => {
+  it("registers deepseek-flash (with image input), deepseek-v4-flash, and deepseek-v4-pro", () => {
+    const authStorage = AuthStorage.inMemory();
+    const modelRegistry = ModelRegistry.inMemory(authStorage);
+
+    registerSednaDeepSeekModels(modelRegistry);
+
+    const flash = modelRegistry.find("deepseek", "deepseek-flash");
+    expect(flash).toBeDefined();
+    expect(flash?.name).toBe(SEDNA_DEEPSEEK_V41_FLASH_MODEL.name);
+    expect(flash?.input).toEqual(["text", "image"]);
+    expect(flash?.reasoning).toBe(true);
+    expect(flash?.contextWindow).toBe(1_000_000);
+    expect(flash?.maxTokens).toBe(384_000);
+
+    expect(modelRegistry.find("deepseek", "deepseek-v4-flash")).toBeDefined();
+    expect(modelRegistry.find("deepseek", "deepseek-v4-pro")).toBeDefined();
+  });
+
+  it("defaults to deepseek-flash with thinkingLevel off when DEEPSEEK_API_KEY is set and supports env overrides", () => {
+    const authStorage = AuthStorage.inMemory();
+    const modelRegistry = ModelRegistry.inMemory(authStorage);
+    registerSednaDeepSeekModels(modelRegistry);
+
+    const unset = resolveSednaAgentModelConfig(modelRegistry, {});
+    expect(unset.model).toBeUndefined();
+    expect(unset.thinkingLevel).toBe("off");
+
+    const defaultDeepSeek = resolveSednaAgentModelConfig(modelRegistry, {
+      DEEPSEEK_API_KEY: "sk-test",
+    });
+    expect(defaultDeepSeek.model?.provider).toBe("deepseek");
+    expect(defaultDeepSeek.model?.id).toBe("deepseek-flash");
+    expect(defaultDeepSeek.model?.input).toContain("image");
+    expect(defaultDeepSeek.thinkingLevel).toBe("off");
+
+    const overridden = resolveSednaAgentModelConfig(modelRegistry, {
+      DEEPSEEK_API_KEY: "sk-test",
+      PA_PROVIDER: "deepseek",
+      PA_MODEL: "deepseek-v4-pro",
+      PA_THINKING_LEVEL: "high",
+    });
+    expect(overridden.model?.provider).toBe("deepseek");
+    expect(overridden.model?.id).toBe("deepseek-v4-pro");
+    expect(overridden.thinkingLevel).toBe("high");
+
+    const invalidThinking = resolveSednaAgentModelConfig(modelRegistry, {
+      PA_PROVIDER: "deepseek",
+      PA_MODEL: "deepseek-v4-flash",
+      PA_THINKING_LEVEL: "invalid-level",
+    });
+    expect(invalidThinking.model?.id).toBe("deepseek-v4-flash");
+    expect(invalidThinking.thinkingLevel).toBe("off");
   });
 });

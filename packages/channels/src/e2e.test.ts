@@ -8,6 +8,7 @@ import { ThinRouter } from "@pa/router";
 import { SocketBusClient, TaskSupervisor } from "@pa/supervisor";
 import { type ExecFn, SednaRunner, SednaWorker } from "@pa/workers";
 import { afterEach, describe, expect, it } from "vitest";
+import { createCliRuntime } from "./cli.js";
 import { formatLayeredCard } from "./formatter.js";
 
 describe("End-to-End Pipeline (CLI/Router -> T2 Socket -> SednaWorker -> handOff -> L1/L2/L3)", () => {
@@ -186,6 +187,150 @@ describe("End-to-End Pipeline (CLI/Router -> T2 Socket -> SednaWorker -> handOff
       await client.close();
       await supervisor.stop();
       memory.close();
+    }
+  });
+
+  it("handles /dream status, /dream now, /dream diff, /dream rollback, /prompt-budget, /obelisk, and stops DreamScheduler on close", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pa-cli-dream-e2e-"));
+    tempDirs.push(tmpDir);
+
+    const dataDir = path.join(tmpDir, "data");
+    const l0Dir = path.join(dataDir, "l0");
+    fs.mkdirSync(l0Dir, { recursive: true });
+    fs.writeFileSync(path.join(l0Dir, "identity.md"), "# Identity\nCLI Dream E2E", "utf8");
+    fs.writeFileSync(path.join(l0Dir, "profile.md"), "# Profile\nOwner: Test", "utf8");
+    fs.writeFileSync(path.join(l0Dir, "rules.md"), "# Rules\nKeep L0 safe.", "utf8");
+
+    const outputs: string[] = [];
+    const sockPath = path.join("/tmp", `pa-cli-e2e-${process.pid}-${Date.now()}.sock`);
+
+    const runtime = await createCliRuntime({
+      dataDir,
+      socketPath: sockPath,
+      color: false,
+      enableDreamScheduler: true,
+      output: (text) => outputs.push(text),
+      dreamGenerator: async () => ({
+        upsertSlots: [{ key: "preferred_editor", value: "neovim", reason: "user stated" }],
+        deleteSlots: [],
+        upsertTopics: [
+          {
+            slug: "dreaming-v2",
+            title: "Dreaming V2",
+            summary: "Automated nightly memory consolidation",
+            synonyms: ["dream"],
+            ledgerRefs: ["sess-cli-obelisk-1"],
+            weight: 1.8,
+          },
+        ],
+        archiveTopics: [],
+        pruneNarrativeIds: [],
+        l0Proposals: [],
+      }),
+    });
+
+    try {
+      // Seed L1 narrative & L3 session for delta + obelisk search
+      runtime.memory.l1.slots.setSlot("preferred_editor", "vscode", "seed");
+      runtime.memory.l1.narratives.append("Switched editor to neovim for speed", ["tools"], 1.5);
+      runtime.memory.l3.appendSession({
+        id: "sess-cli-obelisk-1",
+        channel: "cli",
+        transcriptJsonl: '{"role":"user","text":"neovim migration notes"}\n',
+        summary: "Neovim migration notes",
+      });
+
+      // 1. /dream status
+      expect(await runtime.handleLine("/dream status")).toBe(true);
+      expect(outputs.at(-1)).toContain("Dream Status");
+      expect(outputs.at(-1)).toContain("HasNewData: true");
+
+      // 2. /dream now
+      expect(await runtime.handleLine("/dream now")).toBe(true);
+      expect(outputs.at(-1)).toContain("Dream Run (completed)");
+      expect(runtime.memory.l1.slots.getSlot("preferred_editor")?.value).toBe("neovim");
+
+      // 3. /dream diff
+      expect(await runtime.handleLine("/dream diff")).toBe(true);
+      expect(outputs.at(-1)).toContain("Dream Diff");
+      expect(outputs.at(-1)).toContain("+slots:1");
+
+      // 4. /prompt-budget
+      expect(await runtime.handleLine("/prompt-budget")).toBe(true);
+      expect(outputs.at(-1)).toContain("System Prompt Budget");
+      expect(outputs.at(-1)).toContain("16384 B");
+
+      // 5. /obelisk <query>
+      expect(await runtime.handleLine("/obelisk neovim")).toBe(true);
+      expect(outputs.at(-1)).toContain("Obelisk Search");
+      expect(outputs.at(-1)).toContain("sess-cli-obelisk-1");
+
+      // 6. /dream rollback
+      expect(await runtime.handleLine("/dream rollback")).toBe(true);
+      expect(outputs.at(-1)).toContain("Dream Rollback");
+      expect(runtime.memory.l1.slots.getSlot("preferred_editor")?.value).toBe("vscode");
+    } finally {
+      await runtime.close();
+      // Verify DreamScheduler interval is cleared and no timer handle remains active
+      const schedulerInternal = runtime.dreamScheduler as unknown as { timer: unknown };
+      expect(schedulerInternal.timer).toBeNull();
+      if (fs.existsSync(sockPath)) {
+        fs.rmSync(sockPath, { force: true });
+      }
+    }
+  });
+
+  it("auto-runs missed-day startup catch-up when CLI starts with unconsolidated data", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pa-cli-catchup-e2e-"));
+    tempDirs.push(tmpDir);
+
+    const dataDir = path.join(tmpDir, "data");
+    const dbPath = path.join(dataDir, "memory.db");
+    const l0Dir = path.join(dataDir, "l0");
+    fs.mkdirSync(l0Dir, { recursive: true });
+    fs.writeFileSync(path.join(l0Dir, "identity.md"), "# Identity\nCLI CatchUp E2E", "utf8");
+    fs.writeFileSync(path.join(l0Dir, "profile.md"), "# Profile\nOwner: Test", "utf8");
+    fs.writeFileSync(path.join(l0Dir, "rules.md"), "# Rules\nKeep L0 safe.", "utf8");
+
+    // Seed unconsolidated narrative before starting runtime
+    const seedMem = new MemoryStore({ dbPath, l0Dir });
+    seedMem.l1.narratives.append("Unconsolidated yesterday task", ["ops"], 1.4);
+    seedMem.close();
+
+    const outputs: string[] = [];
+    const sockPath = path.join("/tmp", `pa-cli-catchup-${process.pid}-${Date.now()}.sock`);
+
+    const runtime = await createCliRuntime({
+      dataDir,
+      socketPath: sockPath,
+      color: false,
+      enableDreamScheduler: true,
+      output: (text) => outputs.push(text),
+      dreamGenerator: async () => ({
+        upsertSlots: [{ key: "catchup_slot", value: "consolidated", reason: "startup-catchup" }],
+        deleteSlots: [],
+        upsertTopics: [],
+        archiveTopics: [],
+        pruneNarrativeIds: [],
+        l0Proposals: [],
+      }),
+    });
+
+    try {
+      const catchUpRecord = await runtime.startupCatchUpPromise;
+      expect(catchUpRecord?.status).toBe("completed");
+      expect(runtime.memory.l1.slots.getSlot("catchup_slot")?.value).toBe("consolidated");
+      expect(outputs.some((o) => o.includes("Dream Catch-Up Completed"))).toBe(true);
+
+      expect(await runtime.handleLine("/dream status")).toBe(true);
+      expect(outputs.at(-1)).toContain("MissedRunDate: none");
+    } finally {
+      await runtime.close();
+      const schedulerInternal = runtime.dreamScheduler as unknown as { timer: unknown };
+      expect(schedulerInternal.timer).toBeNull();
+      if (fs.existsSync(sockPath)) {
+        fs.rmSync(sockPath, { force: true });
+      }
     }
   });
 });

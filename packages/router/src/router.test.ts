@@ -2,13 +2,15 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { AuthStorage, ModelRegistry } from "@mariozechner/pi-coding-agent";
-import { MemoryStore } from "@pa/memory";
+import { MemoryStore, SYSTEM_PROMPT_TOTAL_MAX_BYTES } from "@pa/memory";
 import type { LayeredCard, SocketEvent, WorkerDoneReceipt } from "@pa/protocol";
 import { SocketBusClient, TaskSupervisor } from "@pa/supervisor";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { extractJsonFromLlmOutput } from "./dream-llm.js";
 import {
   buildAutoCompactionRecap,
   hasConfiguredLlmKey,
+  PiRouterModelBackend,
   type RouterModelBackend,
   registerDeepSeekV41Flash,
   resolveRouterModelConfig,
@@ -94,7 +96,9 @@ describe("ThinRouter", () => {
     expect(turn2.systemPromptPrefix).toBe(l0Meta.text);
     expect(turn1.l0Sha256).toBe(turn2.l0Sha256);
     expect(turn2.systemPrompt.startsWith(turn2.systemPromptPrefix)).toBe(true);
-    expect(turn2.systemPrompt).toContain("L2 Rolling Recap");
+    expect(turn2.systemPrompt).toContain("Dreamed Memory (Zone B)");
+    expect(turn2.systemPrompt).toContain("Latest Recap");
+    expect(turn2.systemPrompt).toContain("Test L0 stability");
   });
 
   it("supports Fast Triage direct reply and emits Memory Provenance card", async () => {
@@ -271,5 +275,164 @@ describe("ThinRouter", () => {
       timestamp: "2026-12-17T10:00:00.000Z",
     });
     expect(cards[0]?.actions?.map((a) => a.command)).toEqual(["/approve t-app-1", "/deny t-app-1"]);
+  });
+
+  it("enforces 16KB hard cap and reports Zone A/B/C budget", () => {
+    for (let i = 0; i < 30; i++) {
+      memory.l1.slots.setSlot(`slot_${i}`, `value_${"x".repeat(80)}_${i}`, "test");
+    }
+    const router = new ThinRouter({ memory, supervisor });
+    const hugeRuntime = "RUNTIME_INFO ".repeat(1_000);
+    const prompt = router.buildSystemPrompt(hugeRuntime);
+    const report = router.getSystemPromptBudgetReport(hugeRuntime);
+
+    expect(Buffer.byteLength(prompt, "utf8")).toBeLessThanOrEqual(SYSTEM_PROMPT_TOTAL_MAX_BYTES);
+    expect(report.totalBytes).toBeLessThanOrEqual(SYSTEM_PROMPT_TOTAL_MAX_BYTES);
+    expect(report.zoneABytes).toBeLessThanOrEqual(8_192);
+    expect(report.zoneBBytes).toBeLessThanOrEqual(4_096);
+    expect(report.zoneCBytes).toBeLessThanOrEqual(4_096);
+    expect(prompt.startsWith(router.buildSystemPromptPrefix())).toBe(true);
+    expect(report.l0Sha256).toBe(router.getL0Metadata().sha256);
+  });
+
+  it("pins Zone A + Zone B snapshot per session across background Dreaming runs until /new", async () => {
+    memory.l1.slots.setSlot("city", "Beijing", "test");
+
+    const backend = new PiRouterModelBackend({
+      memory,
+      authStorage: AuthStorage.inMemory(),
+    });
+    const router = new ThinRouter({ memory, supervisor, backend });
+
+    await backend.ensureSession({
+      userMessage: "init",
+      systemPrompt: router.buildSystemPrompt(),
+      systemPromptPrefix: router.buildSystemPromptPrefix(),
+      l0: router.getL0Metadata(),
+      zoneB: memory.renderZoneB(),
+      tools: router.createRouterTools(),
+      memory,
+      supervisor,
+    });
+
+    const beforeDream = backend.buildPinnedSystemPrompt("Runtime A");
+    expect(beforeDream).not.toBeNull();
+    expect(beforeDream!.text).toContain("city: Beijing");
+    expect(beforeDream!.report.totalBytes).toBeLessThanOrEqual(SYSTEM_PROMPT_TOTAL_MAX_BYTES);
+
+    // Background Dreaming updates city -> Tokyo
+    const dreamRun = await memory.dream.run({
+      triggerMode: "manual",
+      force: true,
+      generator: async () => ({
+        upsertSlots: [{ key: "city", value: "Tokyo", reason: "relocated" }],
+        deleteSlots: [],
+        upsertTopics: [],
+        archiveTopics: [],
+        pruneNarrativeIds: [],
+        l0Proposals: [],
+      }),
+    });
+    expect(dreamRun.status).toBe("completed");
+
+    // Mid-session prompt MUST remain pinned to Beijing and <= 16KB even with huge runtime prompt
+    const duringSession = backend.buildPinnedSystemPrompt("Y".repeat(10_000));
+    expect(duringSession).not.toBeNull();
+    expect(duringSession!.text).toContain("city: Beijing");
+    expect(duringSession!.text).not.toContain("city: Tokyo");
+    expect(duringSession!.report.totalBytes).toBeLessThanOrEqual(SYSTEM_PROMPT_TOTAL_MAX_BYTES);
+
+    // /new resets session and picks up the new Dreamed Zone B snapshot
+    await router.newSession();
+    await backend.ensureSession({
+      userMessage: "after-new",
+      systemPrompt: router.buildSystemPrompt(),
+      systemPromptPrefix: router.buildSystemPromptPrefix(),
+      l0: router.getL0Metadata(),
+      zoneB: memory.renderZoneB(),
+      tools: router.createRouterTools(),
+      memory,
+      supervisor,
+    });
+
+    const afterNew = backend.buildPinnedSystemPrompt("Runtime B");
+    expect(afterNew).not.toBeNull();
+    expect(afterNew!.text).toContain("city: Tokyo");
+    expect(afterNew!.text).not.toContain("city: Beijing");
+
+    await router.dispose();
+  });
+
+  it("supports obelisk_search tool L3 fallback, topics in memory_recall, and onActivity hook", async () => {
+    memory.l3.appendSession({
+      id: "sess-obelisk-fallback",
+      channel: "cli",
+      transcriptJsonl: '{"role":"user","text":"obelisk fallback query target"}\n',
+      summary: "Obelisk fallback session",
+    });
+    memory.l1.topics.upsertTopic({
+      slug: "dreaming-arch",
+      title: "Dreaming Architecture",
+      summary: "Nightly consolidation into Zone B",
+      synonyms: ["consolidation"],
+      ledgerRefs: ["sess-obelisk-fallback"],
+      weight: 2,
+    });
+
+    let activityCalls = 0;
+    const backend: RouterModelBackend = {
+      async runTurn(ctx) {
+        const recallTool = ctx.tools.find((t) => t.name === "memory_recall");
+        const recallRes = await recallTool!.execute(
+          "recall-topics",
+          { query: "consolidation" },
+          undefined,
+          undefined,
+          {} as never,
+        );
+        const recallDetails = recallRes.details as { topics: Array<{ slug: string }> };
+        expect(recallDetails.topics.some((t) => t.slug === "dreaming-arch")).toBe(true);
+
+        const obeliskTool = ctx.tools.find((t) => t.name === "obelisk_search");
+        expect(obeliskTool).toBeDefined();
+        const obeliskRes = await obeliskTool!.execute(
+          "obelisk-1",
+          { query: "fallback" },
+          undefined,
+          undefined,
+          {} as never,
+        );
+        const obeliskDetails = obeliskRes.details as {
+          source: string;
+          hits: Array<{ id: string }>;
+        };
+        expect(obeliskDetails.source).toBe("l3_fallback");
+        expect(obeliskDetails.hits.some((h) => h.id === "sess-obelisk-fallback")).toBe(true);
+
+        return { text: "Checked topics and obelisk." };
+      },
+    };
+
+    const router = new ThinRouter({
+      memory,
+      supervisor,
+      backend,
+      onActivity: () => {
+        activityCalls += 1;
+      },
+    });
+
+    const turn = await router.handleMessage("Search memory and obelisk");
+    expect(activityCalls).toBe(1);
+    const memoryCard = turn.cards.find((c) => c.kind === "memory");
+    expect(memoryCard).toBeDefined();
+    expect(memoryCard!.provenance.some((p) => p.layer === "L1_TOPIC")).toBe(true);
+    expect(memoryCard!.provenance.some((p) => p.layer === "L3_LEDGER")).toBe(true);
+  });
+
+  it("extracts JSON from raw or fenced LLM outputs", () => {
+    const fenced = '```json\n{"upsertSlots":[],"deleteSlots":[]}\n```';
+    expect(extractJsonFromLlmOutput(fenced)).toEqual({ upsertSlots: [], deleteSlots: [] });
+    expect(extractJsonFromLlmOutput('{"upsertSlots":[]}')).toEqual({ upsertSlots: [] });
   });
 });

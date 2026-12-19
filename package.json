@@ -5,6 +5,7 @@
   "type": "module",
   "scripts": {
     "dev": "pnpm --filter @pa/channels dev",
+    "dream": "pnpm --filter @pa/channels dream",
     "ledger": "pnpm --filter @pa/memory ledger",
     "build": "tsc -b",
     "typecheck": "tsc -b --noEmit",

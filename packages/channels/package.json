@@ -5,6 +5,9 @@
   "type": "module",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
+  "bin": {
+    "pa-dream": "./dist/dream-cli.js"
+  },
   "exports": {
     ".": {
       "types": "./dist/index.d.ts",
@@ -14,6 +17,7 @@
   "scripts": {
     "build": "tsc -b",
     "dev": "tsx src/cli.ts",
+    "dream": "tsx src/dream-cli.ts",
     "test": "vitest run"
   },
   "dependencies": {

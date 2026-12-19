@@ -129,6 +129,81 @@ CREATE TRIGGER IF NOT EXISTS l3_failure_au AFTER UPDATE ON l3_failure_ledger BEG
   INSERT INTO l3_failure_fts(rowid, command_or_action, stderr, resolution)
   VALUES (new.rowid, new.command_or_action, new.stderr, COALESCE(new.resolution, ''));
 END;
+
+CREATE TABLE IF NOT EXISTS l1_topic_index (
+  id TEXT PRIMARY KEY,
+  slug TEXT NOT NULL UNIQUE,
+  title TEXT NOT NULL,
+  summary TEXT NOT NULL,
+  synonyms_json TEXT NOT NULL DEFAULT '[]',
+  ledger_refs_json TEXT NOT NULL DEFAULT '[]',
+  weight REAL NOT NULL DEFAULT 1.0,
+  status TEXT NOT NULL DEFAULT 'active',
+  updated_at TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS l1_topic_fts USING fts5(
+  title,
+  summary,
+  synonyms_json,
+  content='l1_topic_index',
+  content_rowid='rowid',
+  tokenize='unicode61'
+);
+
+CREATE TRIGGER IF NOT EXISTS l1_topic_ai AFTER INSERT ON l1_topic_index BEGIN
+  INSERT INTO l1_topic_fts(rowid, title, summary, synonyms_json)
+  VALUES (new.rowid, new.title, new.summary, new.synonyms_json);
+END;
+
+CREATE TRIGGER IF NOT EXISTS l1_topic_ad AFTER DELETE ON l1_topic_index BEGIN
+  INSERT INTO l1_topic_fts(l1_topic_fts, rowid, title, summary, synonyms_json)
+  VALUES ('delete', old.rowid, old.title, old.summary, old.synonyms_json);
+END;
+
+CREATE TRIGGER IF NOT EXISTS l1_topic_au AFTER UPDATE ON l1_topic_index BEGIN
+  INSERT INTO l1_topic_fts(l1_topic_fts, rowid, title, summary, synonyms_json)
+  VALUES ('delete', old.rowid, old.title, old.summary, old.synonyms_json);
+  INSERT INTO l1_topic_fts(rowid, title, summary, synonyms_json)
+  VALUES (new.rowid, new.title, new.summary, new.synonyms_json);
+END;
+
+CREATE TABLE IF NOT EXISTS dream_runs (
+  id TEXT PRIMARY KEY,
+  run_date TEXT NOT NULL,
+  trigger_mode TEXT NOT NULL,
+  status TEXT NOT NULL,
+  watermark_session_id TEXT,
+  watermark_narrative_at TEXT,
+  patch_json TEXT,
+  diff_summary TEXT,
+  snapshot_json TEXT,
+  zone_b_bytes INTEGER,
+  error TEXT,
+  started_at TEXT NOT NULL,
+  finished_at TEXT
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_dream_runs_daily_scheduled
+  ON dream_runs(run_date)
+  WHERE trigger_mode = 'scheduled' AND status = 'completed';
+
+CREATE TABLE IF NOT EXISTS l0_proposals (
+  id TEXT PRIMARY KEY,
+  target_file TEXT NOT NULL,
+  rationale TEXT NOT NULL,
+  proposed_addition TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'pending',
+  dream_run_id TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS dream_meta (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
 `;
 
 /**

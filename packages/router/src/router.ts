@@ -14,11 +14,15 @@ import {
   SessionManager,
   type ToolDefinition,
 } from "@mariozechner/pi-coding-agent";
-import type {
-  CompactionRecapInput,
-  L0CoreResult,
-  MemoryStore,
-  RecordCompactionResult,
+import {
+  type AssembleSystemPromptResult,
+  assembleSystemPrompt,
+  boundRuntimeSkeleton,
+  type CompactionRecapInput,
+  type L0CoreResult,
+  type MemoryStore,
+  type RecordCompactionResult,
+  type RenderDreamedZoneBResult,
 } from "@pa/memory";
 import {
   type HerdrAgentKind,
@@ -27,6 +31,7 @@ import {
   type MemoryProvenance,
   MemoryProvenanceSchema,
   type SocketEvent,
+  type SystemPromptBudgetReport,
   type WorkerDoneReceipt,
   WorkerDoneReceiptSchema,
   type WorkerKind,
@@ -165,6 +170,8 @@ export interface RouterTurnContext {
   userMessage: string;
   systemPrompt: string;
   systemPromptPrefix: string;
+  l0?: L0CoreResult;
+  zoneB?: RenderDreamedZoneBResult;
   tools: ToolDefinition[];
   memory: MemoryStore;
   supervisor?: TaskSupervisor;
@@ -204,6 +211,7 @@ export interface ThinRouterOptions {
   sessionDir?: string;
   persistSession?: boolean;
   onCard?: (card: LayeredCard) => void;
+  onActivity?: () => void;
 }
 
 export function serializeSessionEntries(entries: readonly SessionEntry[]): string {
@@ -271,6 +279,8 @@ export class PiRouterModelBackend implements RouterModelBackend {
   private readonly memory?: MemoryStore;
   private readonly onCompactionComplete?: (result: RecordCompactionResult) => void;
   private activeSession?: AgentSession;
+  private pinnedL0?: L0CoreResult;
+  private pinnedZoneB?: RenderDreamedZoneBResult;
   private forceNewSession = false;
   private pendingLedgerSessionId?: string;
   private pendingBranchEntries: readonly SessionEntry[] = [];
@@ -295,7 +305,41 @@ export class PiRouterModelBackend implements RouterModelBackend {
     return SessionManager.inMemory(this.cwd);
   }
 
-  private async ensureSession(ctx: RouterTurnContext): Promise<AgentSession> {
+  getPinnedSnapshot(): { l0: L0CoreResult; zoneB: RenderDreamedZoneBResult } | null {
+    if (!this.pinnedL0 || !this.pinnedZoneB) {
+      return null;
+    }
+    return { l0: this.pinnedL0, zoneB: this.pinnedZoneB };
+  }
+
+  /**
+   * Assembles the model system prompt using the session-pinned Zone A + Zone B
+   * snapshot and bounds the runtime skeleton to <= 4KB (total <= 16,384B).
+   */
+  buildPinnedSystemPrompt(rawRuntimePrompt: string): AssembleSystemPromptResult | null {
+    if (!this.pinnedL0 || !this.pinnedZoneB) {
+      return null;
+    }
+    const pinnedPrefix = [this.pinnedL0.text, this.pinnedZoneB.text]
+      .filter((section) => section.length > 0)
+      .join("\n\n");
+
+    let dynamicRuntime = rawRuntimePrompt;
+    if (dynamicRuntime.startsWith(pinnedPrefix)) {
+      dynamicRuntime = dynamicRuntime.slice(pinnedPrefix.length).trimStart();
+    } else if (dynamicRuntime.startsWith(this.pinnedL0.text)) {
+      dynamicRuntime = dynamicRuntime.slice(this.pinnedL0.text.length).trimStart();
+    }
+
+    const boundedRuntime = boundRuntimeSkeleton(dynamicRuntime);
+    return assembleSystemPrompt({
+      l0: this.pinnedL0,
+      zoneB: this.pinnedZoneB,
+      runtimeSkeleton: boundedRuntime.text,
+    });
+  }
+
+  async ensureSession(ctx: RouterTurnContext): Promise<AgentSession> {
     if (this.activeSession) {
       return this.activeSession;
     }
@@ -305,16 +349,14 @@ export class PiRouterModelBackend implements RouterModelBackend {
     const { model, thinkingLevel } = resolveRouterModelConfig(modelRegistry);
 
     const memoryStore = this.memory ?? ctx.memory;
+    // Capture Zone A + Zone B ONCE per session for KV-cache stability
+    this.pinnedL0 = ctx.l0 ?? memoryStore.l0;
+    this.pinnedZoneB = ctx.zoneB ?? memoryStore.renderZoneB();
+
     const routerExtension: ExtensionFactory = (pi) => {
       pi.on("before_agent_start", (event) => {
-        const dynamicPart = event.systemPrompt.startsWith(ctx.systemPromptPrefix)
-          ? event.systemPrompt.slice(ctx.systemPromptPrefix.length).trimStart()
-          : event.systemPrompt;
-        const pinned =
-          dynamicPart.length > 0
-            ? `${ctx.systemPromptPrefix}\n\n${dynamicPart}`
-            : ctx.systemPromptPrefix;
-        return { systemPrompt: pinned };
+        const assembled = this.buildPinnedSystemPrompt(event.systemPrompt);
+        return assembled ? { systemPrompt: assembled.text } : undefined;
       });
 
       pi.on("session_before_compact", (event) => {
@@ -385,6 +427,8 @@ export class PiRouterModelBackend implements RouterModelBackend {
       this.activeSession.dispose();
       this.activeSession = undefined;
     }
+    this.pinnedL0 = undefined;
+    this.pinnedZoneB = undefined;
     this.forceNewSession = true;
   }
 
@@ -413,6 +457,8 @@ export class PiRouterModelBackend implements RouterModelBackend {
       this.activeSession.dispose();
       this.activeSession = undefined;
     }
+    this.pinnedL0 = undefined;
+    this.pinnedZoneB = undefined;
   }
 }
 
@@ -437,6 +483,7 @@ export class ThinRouter {
   private readonly backend: RouterModelBackend;
   private readonly l0Snapshot: L0CoreResult;
   private readonly onCard?: (card: LayeredCard) => void;
+  private readonly onActivity?: () => void;
   private readonly turnProvenance: MemoryProvenance[] = [];
   private readonly turnDispatchedTaskIds: string[] = [];
 
@@ -445,6 +492,7 @@ export class ThinRouter {
     this.supervisor = options.supervisor;
     this.l0Snapshot = options.memory.l0;
     this.onCard = options.onCard;
+    this.onActivity = options.onActivity;
     this.backend =
       options.backend ??
       new PiRouterModelBackend({
@@ -520,34 +568,36 @@ export class ThinRouter {
   }
 
   /**
+   * Assembles the budgeted system prompt (Zone A L0 <= 8KB + Zone B Dreamed <= 4KB
+   * + Zone C Runtime Skeleton <= 4KB, total <= 16,384B).
+   */
+  assembleBudgetedSystemPrompt(extraContext?: string): {
+    assembled: AssembleSystemPromptResult;
+    zoneB: RenderDreamedZoneBResult;
+  } {
+    const zoneB = this.memory.renderZoneB();
+    const boundedRuntime = boundRuntimeSkeleton(extraContext?.trim() ?? "");
+    const assembled = assembleSystemPrompt({
+      l0: this.l0Snapshot,
+      zoneB,
+      runtimeSkeleton: boundedRuntime.text,
+    });
+    return { assembled, zoneB };
+  }
+
+  /**
    * Builds the full system prompt with L0 pinned at the exact start,
-   * followed by optional L2 rolling recap and L1 recall context.
+   * followed by dreamed Zone B and bounded runtime skeleton within 16,384B.
    */
   buildSystemPrompt(extraContext?: string): string {
-    const prefix = this.buildSystemPromptPrefix();
-    const sections: string[] = [prefix];
+    return this.assembleBudgetedSystemPrompt(extraContext).assembled.text;
+  }
 
-    const latestRecap = this.memory.l2.getLatestRecap();
-    if (latestRecap) {
-      sections.push(
-        [
-          "## L2 Rolling Recap",
-          `Goal: ${latestRecap.goal}`,
-          `State: ${latestRecap.state}`,
-          `Decisions: ${latestRecap.decisions.join("; ") || "none"}`,
-          `Artifacts: ${latestRecap.artifacts.join("; ") || "none"}`,
-          `Risks: ${latestRecap.risks.join("; ") || "none"}`,
-          `Next: ${latestRecap.next.join("; ") || "none"}`,
-          `LedgerSessionId: ${latestRecap.ledgerSessionId}`,
-        ].join("\n"),
-      );
-    }
-
-    if (extraContext && extraContext.trim().length > 0) {
-      sections.push(extraContext.trim());
-    }
-
-    return sections.join("\n\n");
+  /**
+   * Returns a byte-level budget report across Zone A, Zone B, Zone C, and Total.
+   */
+  getSystemPromptBudgetReport(extraContext?: string): SystemPromptBudgetReport {
+    return this.assembleBudgetedSystemPrompt(extraContext).assembled.report;
   }
 
   /**
@@ -557,7 +607,8 @@ export class ThinRouter {
     const memoryRecallTool = defineTool({
       name: "memory_recall",
       label: "Memory Recall",
-      description: "Recall L1 state slots and decayed narrative entries matching a query.",
+      description:
+        "Recall L1 state slots, topic index entries, and decayed narrative entries matching a query.",
       parameters: Type.Object({
         query: Type.String({ description: "Search query or '*' for recent" }),
         limit: Type.Optional(Type.Number({ description: "Max narrative items" })),
@@ -569,7 +620,12 @@ export class ThinRouter {
           slotPrefix: params.slotPrefix,
         });
         this.turnProvenance.push(...result.provenance);
-        return makeToolTextResult(result);
+        return makeToolTextResult({
+          slots: result.slots,
+          topics: result.topics,
+          narratives: result.narratives,
+          provenance: result.provenance,
+        });
       },
     });
 
@@ -624,6 +680,22 @@ export class ThinRouter {
           }),
         );
         return makeToolTextResult(entry);
+      },
+    });
+
+    const obeliskSearchTool = defineTool({
+      name: "obelisk_search",
+      label: "Obelisk Search",
+      description:
+        "Search the external Obelisk archive with transparent L3 ledger fallback and provenance.",
+      parameters: Type.Object({
+        query: Type.String({ description: "Search query" }),
+        limit: Type.Optional(Type.Number({ description: "Max hits to return" })),
+      }),
+      execute: async (_toolCallId, params) => {
+        const result = await this.memory.obelisk.search(params.query, params.limit);
+        this.turnProvenance.push(...result.provenance);
+        return makeToolTextResult(result);
       },
     });
 
@@ -745,6 +817,7 @@ export class ThinRouter {
       memoryRecallTool,
       memorySetSlotTool,
       memoryLogNarrativeTool,
+      obeliskSearchTool,
       ledgerSearchTool,
       ledgerDrilldownTool,
       dispatchWorkerTool,
@@ -756,17 +829,21 @@ export class ThinRouter {
    * Handles a user message via Fast Triage or worker dispatch.
    */
   async handleMessage(userMessage: string): Promise<RouterTurnResult> {
+    this.onActivity?.();
     this.turnProvenance.length = 0;
     this.turnDispatchedTaskIds.length = 0;
 
     const systemPromptPrefix = this.buildSystemPromptPrefix();
-    const systemPrompt = this.buildSystemPrompt();
+    const { assembled, zoneB } = this.assembleBudgetedSystemPrompt();
+    const systemPrompt = assembled.text;
     const tools = this.createRouterTools();
 
     const response = await this.backend.runTurn({
       userMessage,
       systemPrompt,
       systemPromptPrefix,
+      l0: this.l0Snapshot,
+      zoneB,
       tools,
       memory: this.memory,
       supervisor: this.supervisor,

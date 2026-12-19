@@ -3,8 +3,16 @@ import fs from "node:fs";
 import path from "node:path";
 import readline from "node:readline";
 import { pathToFileURL } from "node:url";
-import { MemoryStore } from "@pa/memory";
 import {
+  DEFAULT_DREAM_IDLE_MINUTES,
+  DEFAULT_DREAM_SCHEDULE_HOUR,
+  DEFAULT_DREAM_SCHEDULE_MINUTE,
+  type DreamPatchGenerator,
+  DreamScheduler,
+  MemoryStore,
+} from "@pa/memory";
+import {
+  type DreamRunRecord,
   type HerdrAgentKind,
   type LayeredCard,
   LayeredCardSchema,
@@ -12,7 +20,7 @@ import {
   MemoryProvenanceSchema,
   type WorkerKind,
 } from "@pa/protocol";
-import { hasConfiguredLlmKey, ThinRouter } from "@pa/router";
+import { createDeepSeekDreamPatchGenerator, hasConfiguredLlmKey, ThinRouter } from "@pa/router";
 import { defaultSocketPath, HerdrAdapter, SocketBusClient, TaskSupervisor } from "@pa/supervisor";
 import { HerdrAgentWorker, PiWorker, SednaRunner, SednaWorker } from "@pa/workers";
 import type { ChannelAdapter, ChannelInboundMessage, ChannelMessageHandler } from "./adapter.js";
@@ -25,6 +33,8 @@ export interface CliChannelOptions {
   socketPath?: string;
   color?: boolean;
   output?: (text: string) => void;
+  enableDreamScheduler?: boolean;
+  dreamGenerator?: DreamPatchGenerator;
 }
 
 export class CliChannel implements ChannelAdapter {
@@ -83,6 +93,8 @@ export interface CliRuntime {
   memory: MemoryStore;
   supervisor: TaskSupervisor;
   router: ThinRouter;
+  dreamScheduler: DreamScheduler;
+  startupCatchUpPromise?: Promise<DreamRunRecord | null>;
   socketClient: SocketBusClient;
   channel: CliChannel;
   handleLine: (line: string) => Promise<boolean>;
@@ -140,16 +152,58 @@ export async function createCliRuntime(options: CliChannelOptions = {}): Promise
     output: options.output,
   });
 
+  const dreamGenerator = options.dreamGenerator ?? createDeepSeekDreamPatchGenerator();
+  let dreamScheduler!: DreamScheduler;
+
   const sessionDir = path.join(dataDir, "sessions");
   const router = new ThinRouter({
     memory,
     supervisor,
     sessionDir,
     persistSession: true,
+    onActivity: () => {
+      dreamScheduler?.recordUserActivity();
+    },
     onCard: (card) => {
       void channel.sendCard(card);
     },
   });
+
+  dreamScheduler = new DreamScheduler({
+    consolidator: memory.dream,
+    generator: dreamGenerator,
+    hasActiveTasks: () =>
+      supervisor
+        .listTasks()
+        .some((t) => t.status === "running" || t.status === "blocked" || t.status === "queued"),
+    config: {
+      scheduleHour: DEFAULT_DREAM_SCHEDULE_HOUR,
+      scheduleMinute: DEFAULT_DREAM_SCHEDULE_MINUTE,
+      idleMinutes: DEFAULT_DREAM_IDLE_MINUTES,
+    },
+    onRunComplete: (record, ctx) => {
+      if (record.status === "completed") {
+        void channel.sendCard(
+          makeSystemCard(
+            ctx.isCatchUp ? "Dream Catch-Up Completed" : "Scheduled Dream Completed",
+            [
+              `RunDate: ${record.runDate}`,
+              `Diff: ${record.diffSummary ?? "none"}`,
+              `ZoneBBytes: ${record.zoneBBytes ?? "n/a"}`,
+            ].join("\n"),
+          ),
+        );
+      }
+    },
+  });
+
+  let startupCatchUpPromise: Promise<DreamRunRecord | null> | undefined;
+  if (options.enableDreamScheduler) {
+    dreamScheduler.start();
+    if (options.dreamGenerator || hasConfiguredLlmKey()) {
+      startupCatchUpPromise = dreamScheduler.runStartupCatchUp().catch(() => null);
+    }
+  }
 
   const socketClient = new SocketBusClient(supervisor.socketPath);
   socketClient.onEvent((event) => {
@@ -160,6 +214,7 @@ export async function createCliRuntime(options: CliChannelOptions = {}): Promise
   const sednaRunner = new SednaRunner();
 
   async function handleLine(rawLine: string): Promise<boolean> {
+    dreamScheduler.recordUserActivity();
     const line = rawLine.trim();
     if (!line) return true;
 
@@ -389,6 +444,158 @@ export async function createCliRuntime(options: CliChannelOptions = {}): Promise
       return true;
     }
 
+    if (line === "/dream" || line.startsWith("/dream ")) {
+      const arg = line.slice("/dream".length).trim();
+
+      if (arg === "" || arg === "status") {
+        const status = memory.dream.getStatus();
+        const latest = status.latestRun
+          ? `${status.latestRun.id} (${status.latestRun.status}, mode=${status.latestRun.triggerMode}, diff=${status.latestRun.diffSummary ?? "none"}, zoneB=${status.latestRun.zoneBBytes ?? "n/a"}B)`
+          : "none";
+        await channel.sendCard(
+          makeSystemCard(
+            "Dream Status",
+            [
+              `RunDate: ${status.runDate}`,
+              `CompletedToday: ${status.hasCompletedToday}`,
+              `MissedRunDate: ${status.missedRunDate ?? "none"}`,
+              `HasNewData: ${status.hasNewData}`,
+              `PendingL0Proposals: ${status.pendingL0ProposalCount}`,
+              `LatestRun: ${latest}`,
+              `Watermarks: session=${status.watermarks.sessionId ?? "none"}, narrativeAt=${status.watermarks.narrativeAt ?? "none"}`,
+            ].join("\n"),
+          ),
+        );
+        return true;
+      }
+
+      if (arg === "diff") {
+        const diff = memory.dream.getLatestDiff();
+        if (!diff) {
+          await channel.sendCard(makeSystemCard("Dream Diff", "No completed dream runs yet."));
+          return true;
+        }
+        await channel.sendCard(
+          makeSystemCard(
+            "Dream Diff",
+            [
+              `RunId: ${diff.runId} (${diff.runDate})`,
+              `Summary: ${diff.diffSummary}`,
+              `ZoneBBytes: ${diff.zoneBBytes ?? "n/a"}`,
+              `FinishedAt: ${diff.finishedAt ?? "n/a"}`,
+              diff.patch ? `Patch:\n${JSON.stringify(diff.patch, null, 2)}` : "Patch: (none)",
+            ].join("\n"),
+          ),
+        );
+        return true;
+      }
+
+      if (arg === "rollback") {
+        try {
+          const result = memory.dream.rollback();
+          await channel.sendCard(
+            makeSystemCard(
+              "Dream Rollback",
+              [
+                `RolledBackRunId: ${result.rolledBackRunId}`,
+                `RestoredSlots: ${result.restoredSlots}`,
+                `RestoredTopics: ${result.restoredTopics}`,
+                `RestoredNarratives: ${result.restoredNarratives}`,
+              ].join("\n"),
+            ),
+          );
+        } catch (err) {
+          await channel.sendCard(
+            makeSystemCard(
+              "Dream Rollback Failed",
+              err instanceof Error ? err.message : String(err),
+            ),
+          );
+        }
+        return true;
+      }
+
+      if (arg === "now" || arg === "now --force") {
+        if (!options.dreamGenerator && !hasConfiguredLlmKey()) {
+          await channel.sendCard(
+            makeSystemCard(
+              "No LLM API Key Configured",
+              "Set DEEPSEEK_API_KEY (or another configured LLM key) to run Dream consolidation.",
+            ),
+          );
+          return true;
+        }
+        const force = arg.includes("--force");
+        const record = await memory.dream.run({
+          triggerMode: "manual",
+          force,
+          generator: dreamGenerator,
+        });
+        await channel.sendCard(
+          makeSystemCard(
+            `Dream Run (${record.status})`,
+            [
+              `RunId: ${record.id}`,
+              `RunDate: ${record.runDate}`,
+              `Status: ${record.status}`,
+              `Diff: ${record.diffSummary ?? "none"}`,
+              `ZoneBBytes: ${record.zoneBBytes ?? "n/a"}`,
+              ...(record.error ? [`Error: ${record.error}`] : []),
+            ].join("\n"),
+          ),
+        );
+        return true;
+      }
+
+      await channel.sendCard(
+        makeSystemCard("Usage", "Usage: /dream [status | diff | rollback | now [--force]]"),
+      );
+      return true;
+    }
+
+    if (line === "/prompt-budget") {
+      const report = router.getSystemPromptBudgetReport();
+      await channel.sendCard(
+        makeSystemCard(
+          "System Prompt Budget",
+          [
+            `Total: ${report.totalBytes} / ${report.maxTotalBytes} B`,
+            `Zone A (L0): ${report.zoneABytes} / ${report.maxZoneABytes} B (sha256=${report.l0Sha256.slice(0, 12)}...)`,
+            `Zone B (Dreamed): ${report.zoneBBytes} / ${report.maxZoneBBytes} B (evicted=${report.evictedCount})`,
+            `Zone C (Runtime): ${report.zoneCBytes} / ${report.maxZoneCBytes} B`,
+          ].join("\n"),
+        ),
+      );
+      return true;
+    }
+
+    if (line === "/obelisk" || line.startsWith("/obelisk ")) {
+      const query = line.slice("/obelisk".length).trim();
+      if (!query) {
+        await channel.sendCard(makeSystemCard("Usage", "/obelisk <query>"));
+        return true;
+      }
+      const result = await memory.obelisk.search(query, 10);
+      const body =
+        result.hits.length === 0
+          ? `No Obelisk/L3 hits matched "${query}" (source=${result.source}).`
+          : [
+              `Source: ${result.source}`,
+              ...result.hits.map((h) => `- ${h.id} (${h.createdAt}): ${h.title} — ${h.snippet}`),
+            ].join("\n");
+      await channel.sendCard(
+        LayeredCardSchema.parse({
+          id: randomUUID(),
+          kind: "memory",
+          title: "Obelisk Search",
+          body,
+          provenance: result.provenance,
+          createdAt: new Date().toISOString(),
+        }),
+      );
+      return true;
+    }
+
     if (line === "/herdr") {
       try {
         const [st, agents, intStatus] = await Promise.all([
@@ -488,7 +695,7 @@ export async function createCliRuntime(options: CliChannelOptions = {}): Promise
       await channel.sendCard(
         makeSystemCard(
           "No LLM API Key Configured",
-          "Set DEEPSEEK_API_KEY, ANTHROPIC_API_KEY, OPENAI_API_KEY, GEMINI_API_KEY, or OPENROUTER_API_KEY for natural-language Router triage.\nYou can still use /slots, /recap, /tasks, /resume <taskId>, /sedna, /ledger <query>, /dispatch <pi|sedna> <goal>, and /quit.",
+          "Set DEEPSEEK_API_KEY, ANTHROPIC_API_KEY, OPENAI_API_KEY, GEMINI_API_KEY, or OPENROUTER_API_KEY for natural-language Router triage.\nYou can still use /slots, /recap, /tasks, /dream, /prompt-budget, /obelisk <query>, /resume <taskId>, /sedna, /ledger <query>, /dispatch <pi|sedna> <goal>, and /quit.",
         ),
       );
       return true;
@@ -505,6 +712,7 @@ export async function createCliRuntime(options: CliChannelOptions = {}): Promise
   }
 
   async function close(): Promise<void> {
+    dreamScheduler.stop();
     await router.dispose();
     await socketClient.close();
     await supervisor.stop();
@@ -515,6 +723,8 @@ export async function createCliRuntime(options: CliChannelOptions = {}): Promise
     memory,
     supervisor,
     router,
+    dreamScheduler,
+    startupCatchUpPromise,
     socketClient,
     channel,
     handleLine,
@@ -523,20 +733,23 @@ export async function createCliRuntime(options: CliChannelOptions = {}): Promise
 }
 
 export async function runCli(options: CliChannelOptions = {}): Promise<void> {
-  const runtime = await createCliRuntime(options);
+  const runtime = await createCliRuntime({
+    enableDreamScheduler: true,
+    ...options,
+  });
 
   if (!hasConfiguredLlmKey()) {
     await runtime.channel.sendCard(
       makeSystemCard(
         "Personal Agent CLI (Offline Triage Mode)",
-        "No LLM API key detected (DEEPSEEK_API_KEY / ANTHROPIC_API_KEY / OPENAI_API_KEY / GEMINI_API_KEY / OPENROUTER_API_KEY).\nCommands available: /slots, /recap, /tasks, /new, /compact, /approve <id>, /deny <id>, /resume <id>, /herdr, /sedna, /ledger <query>, /dispatch <pi|sedna|herdr> [agent] <goal>, /quit.",
+        "No LLM API key detected (DEEPSEEK_API_KEY / ANTHROPIC_API_KEY / OPENAI_API_KEY / GEMINI_API_KEY / OPENROUTER_API_KEY).\nCommands available: /slots, /recap, /tasks, /new, /compact, /dream [status|diff|rollback|now], /prompt-budget, /obelisk <query>, /approve <id>, /deny <id>, /resume <id>, /herdr, /sedna, /ledger <query>, /dispatch <pi|sedna|herdr> [agent] <goal>, /quit.",
       ),
     );
   } else {
     await runtime.channel.sendCard(
       makeSystemCard(
         "Personal Agent CLI Ready",
-        "Commands: /slots, /recap, /tasks, /new, /compact, /approve <id>, /deny <id>, /resume <id>, /herdr, /sedna, /ledger <query>, /dispatch <pi|sedna|herdr> [agent] <goal>, /quit.",
+        "Commands: /slots, /recap, /tasks, /new, /compact, /dream [status|diff|rollback|now], /prompt-budget, /obelisk <query>, /approve <id>, /deny <id>, /resume <id>, /herdr, /sedna, /ledger <query>, /dispatch <pi|sedna|herdr> [agent] <goal>, /quit.",
       ),
     );
   }

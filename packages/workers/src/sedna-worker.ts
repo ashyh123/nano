@@ -1,5 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
+import type { ThinkingLevel } from "@mariozechner/pi-agent-core";
+import type { Api, Model } from "@mariozechner/pi-ai";
 import {
   AuthStorage,
   createAgentSession,
@@ -79,18 +81,116 @@ export function looksLikeRawJsScript(instructions: string): boolean {
   );
 }
 
+export const SEDNA_DEEPSEEK_V41_FLASH_MODEL = {
+  id: "deepseek-flash",
+  name: "DeepSeek V4.1 Flash",
+  api: "openai-completions" as const,
+  baseUrl: "https://api.deepseek.com",
+  reasoning: true,
+  thinkingLevelMap: {
+    minimal: null,
+    low: null,
+    medium: null,
+    high: "high",
+    xhigh: "max",
+  } as const,
+  input: ["text", "image"] as ("text" | "image")[],
+  cost: {
+    input: 0.15,
+    output: 0.6,
+    cacheRead: 0.003,
+    cacheWrite: 0,
+  },
+  contextWindow: 1_000_000,
+  maxTokens: 384_000,
+  compat: {
+    requiresReasoningContentOnAssistantMessages: true,
+    thinkingFormat: "deepseek" as const,
+  },
+};
+
+export function registerSednaDeepSeekModels(modelRegistry: ModelRegistry): void {
+  modelRegistry.registerProvider("deepseek", {
+    baseUrl: "https://api.deepseek.com",
+    apiKey: "DEEPSEEK_API_KEY",
+    api: "openai-completions",
+    models: [
+      SEDNA_DEEPSEEK_V41_FLASH_MODEL,
+      {
+        id: "deepseek-v4-flash",
+        name: "DeepSeek V4 Flash",
+        api: "openai-completions",
+        baseUrl: "https://api.deepseek.com",
+        reasoning: true,
+        thinkingLevelMap: SEDNA_DEEPSEEK_V41_FLASH_MODEL.thinkingLevelMap,
+        input: ["text"],
+        cost: { input: 0.14, output: 0.28, cacheRead: 0.0028, cacheWrite: 0 },
+        contextWindow: 1_000_000,
+        maxTokens: 384_000,
+        compat: SEDNA_DEEPSEEK_V41_FLASH_MODEL.compat,
+      },
+      {
+        id: "deepseek-v4-pro",
+        name: "DeepSeek V4 Pro",
+        api: "openai-completions",
+        baseUrl: "https://api.deepseek.com",
+        reasoning: true,
+        thinkingLevelMap: SEDNA_DEEPSEEK_V41_FLASH_MODEL.thinkingLevelMap,
+        input: ["text"],
+        cost: { input: 0.435, output: 0.87, cacheRead: 0.003625, cacheWrite: 0 },
+        contextWindow: 1_000_000,
+        maxTokens: 384_000,
+        compat: SEDNA_DEEPSEEK_V41_FLASH_MODEL.compat,
+      },
+    ],
+  });
+}
+
+const VALID_THINKING_LEVELS: ReadonlySet<string> = new Set([
+  "off",
+  "minimal",
+  "low",
+  "medium",
+  "high",
+  "xhigh",
+]);
+
+export function resolveSednaAgentModelConfig(
+  modelRegistry: ModelRegistry,
+  env: Record<string, string | undefined> = process.env,
+): { model?: Model<Api>; thinkingLevel: ThinkingLevel } {
+  const provider =
+    env.PA_PROVIDER?.trim() || (env.DEEPSEEK_API_KEY?.trim() ? "deepseek" : undefined);
+  const modelId = env.PA_MODEL?.trim() || (provider === "deepseek" ? "deepseek-flash" : undefined);
+
+  const rawThinking = env.PA_THINKING_LEVEL?.trim();
+  const thinkingLevel: ThinkingLevel =
+    rawThinking && VALID_THINKING_LEVELS.has(rawThinking) ? (rawThinking as ThinkingLevel) : "off";
+
+  let model: Model<Api> | undefined;
+  if (provider && modelId) {
+    model = modelRegistry.find(provider, modelId);
+  }
+  if (!model && modelId) {
+    model = modelRegistry.getAll().find((m) => m.id === modelId);
+  }
+  return { model, thinkingLevel };
+}
+
 export async function defaultSednaAgentRunner(
   input: SednaAgentRunInput,
 ): Promise<SednaAgentRunOutput> {
   const authStorage = AuthStorage.create();
   const modelRegistry = ModelRegistry.create(authStorage);
-  const deepseekFlash = modelRegistry.find("deepseek", "deepseek-v4-flash");
+  registerSednaDeepSeekModels(modelRegistry);
+  const { model, thinkingLevel } = resolveSednaAgentModelConfig(modelRegistry);
 
   const { session } = await createAgentSession({
     cwd: process.cwd(),
     authStorage,
     modelRegistry,
-    ...(deepseekFlash ? { model: deepseekFlash, thinkingLevel: "off" as const } : {}),
+    ...(model ? { model } : {}),
+    thinkingLevel,
     noTools: "builtin",
     customTools: input.tools,
     sessionManager: SessionManager.inMemory(),
