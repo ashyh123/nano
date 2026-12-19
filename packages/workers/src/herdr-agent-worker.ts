@@ -11,6 +11,7 @@ import { defaultExec, type ExecFn } from "./sedna-runner.js";
 const DEFAULT_PROGRESS_POLL_MS = 2_000;
 
 export const DEFAULT_HERDR_AGENT_ARGS: Partial<Record<HerdrAgentKind, string[]>> = {
+  agy: ["--dangerously-skip-permissions"],
   devin: ["--permission-mode", "autonomous"],
   codex: ["--ask-for-approval", "never", "--sandbox", "workspace-write"],
   gemini: ["--skip-trust", "--approval-mode", "yolo"],

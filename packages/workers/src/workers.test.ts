@@ -507,7 +507,7 @@ describe("PiWorker", () => {
     ).toBe(true);
   });
 
-  it("HerdrAgentWorker passes autonomous non-interactive flags for devin and codex", async () => {
+  it("HerdrAgentWorker passes autonomous non-interactive flags for agy, devin, and codex", async () => {
     const startCalls: string[][] = [];
     const herdr = new HerdrAdapter({
       env: {},
@@ -533,6 +533,18 @@ describe("PiWorker", () => {
     });
     const exec: ExecFn = async () => ({ exitCode: 0, stdout: "false\n", stderr: "" });
     const worker = new HerdrAgentWorker({ herdr, exec, progressPollMs: 0 });
+
+    const agyCtx = makeCtx({ taskId: "agy-auto-1", worktreePath: "/tmp/wt-a" }).ctx;
+    await worker.execute(
+      {
+        taskId: "agy-auto-1",
+        workerKind: "herdr",
+        herdrAgent: "agy",
+        goal: "Run check",
+        instructions: "Do work",
+      },
+      agyCtx,
+    );
 
     const devinCtx = makeCtx({ taskId: "devin-auto-1", worktreePath: "/tmp/wt-d" }).ctx;
     await worker.execute(
@@ -561,6 +573,19 @@ describe("PiWorker", () => {
     expect(startCalls[0]).toEqual([
       "agent",
       "start",
+      "pa-agy-agy-auto-1",
+      "--kind",
+      "agy",
+      "--pane",
+      "w4:p1",
+      "--timeout",
+      "30000",
+      "--",
+      "--dangerously-skip-permissions",
+    ]);
+    expect(startCalls[1]).toEqual([
+      "agent",
+      "start",
       "pa-devin-devin-auto-1",
       "--kind",
       "devin",
@@ -572,7 +597,7 @@ describe("PiWorker", () => {
       "--permission-mode",
       "autonomous",
     ]);
-    expect(startCalls[1]).toEqual([
+    expect(startCalls[2]).toEqual([
       "agent",
       "start",
       "pa-codex-codex-auto-1",
