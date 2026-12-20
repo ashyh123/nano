@@ -792,6 +792,143 @@ function formatNeedInputBody(event: BlockEvent): string {
   return `${event.reason}${choicesText}\nReply: ${replyHint}`;
 }
 
+const TASK_BODY_MAX_CHARS = 240;
+
+const INTERNAL_SUMMARY_PREFIXES: readonly RegExp[] = [
+  // headless
+  /^Headless command completed \(exit \d+\):\s*/i,
+  /^Headless command timed out after \d+ms:\s*/i,
+  /^Headless command aborted:\s*/i,
+  /^Headless command failed \(exit \d+\):\s*/i,
+  /^Headless task missing command:\s*/i,
+  /^Headless task denied by approval policy:\s*/i,
+  // pi
+  /^Pi session aborted:\s*/i,
+  /^Pi session failed:\s*/i,
+  /^Pi task denied by approval policy:\s*/i,
+  // sedna
+  /^Agentic Sedna task aborted:\s*/i,
+  /^Agentic Sedna task failed:\s*/i,
+  /^Sedna task denied by approval policy:\s*/i,
+  /^Sedna task failed in session [^:]+:\s*/i,
+  /^Sedna follow-up verification failed in session [^:]+:\s*/i,
+  // herdr
+  /^Herdr\s+(?:gemini|codex|devin|pi|agy)\s+completed:\s*/i,
+  /^(?:gemini|codex|devin|pi|agy)\s+\([^)]+\)\s+completed:\s*/i,
+  /^(?:gemini|codex|devin|pi|agy)\s+execution failed:\s*/i,
+];
+
+const INTERNAL_BOILERPLATE_PATTERNS: readonly RegExp[] = [
+  /^Command exited with code \d+\s*$/i,
+  /^Pi session completed for \S+\s*$/i,
+  /^Agentic Sedna task completed in \S+\s*$/i,
+  /^Sedna task completed(?: after handoff)? in session \S+\s*$/i,
+  /^Completed in session \S+\s*$/i,
+  /^Herdr server is not running for \S+\s*$/i,
+  /^Herdr (?:gemini|codex|devin|pi|agy) completed in pane \S+\s*$/i,
+  /^HerdrAdapter\.isAvailable\(\) returned false\b.*$/i,
+];
+
+const INTERNAL_REASON_TRANSLATIONS: readonly (readonly [RegExp, string])[] = [
+  [/^Action denied by user approval policy\s*$/i, "未获批准，已停止执行"],
+  [/^No command found in spec\.metadata\.command or spec\.instructions\s*$/i, "缺少可执行命令"],
+];
+
+function stripInternalPrefix(text: string): string {
+  let out = text.trim();
+  let changed = true;
+  while (changed && out.length > 0) {
+    changed = false;
+    for (const pattern of INTERNAL_SUMMARY_PREFIXES) {
+      const next = out.replace(pattern, "").trim();
+      if (next !== out) {
+        out = next;
+        changed = true;
+      }
+    }
+  }
+  for (const [pattern, replacement] of INTERNAL_REASON_TRANSLATIONS) {
+    if (pattern.test(out)) {
+      return replacement;
+    }
+  }
+  for (const pattern of INTERNAL_BOILERPLATE_PATTERNS) {
+    if (pattern.test(out)) {
+      return "";
+    }
+  }
+  return out;
+}
+
+function firstMeaningful(...parts: Array<string | undefined>): string {
+  for (const part of parts) {
+    const cleaned = stripInternalPrefix(part ?? "");
+    if (cleaned.length > 0) {
+      return cleaned;
+    }
+  }
+  return "";
+}
+
+function truncateTaskBody(text: string): string {
+  if (text.length <= TASK_BODY_MAX_CHARS) {
+    return text;
+  }
+  return `${text.slice(0, TASK_BODY_MAX_CHARS - 1)}…`;
+}
+
+/**
+ * Formats an elapsed duration for the user: `X 秒` (max 2 decimals), `X 分 Y 秒`
+ * past the one-minute mark, and `X 分钟` for whole minutes.
+ */
+function formatDuration(durationMs: number): string {
+  const safeMs = Number.isFinite(durationMs) && durationMs > 0 ? durationMs : 0;
+  const totalSeconds = safeMs / 1000;
+  if (totalSeconds >= 60) {
+    const roundedSeconds = Math.round(totalSeconds);
+    const minutes = Math.floor(roundedSeconds / 60);
+    const seconds = roundedSeconds % 60;
+    return seconds === 0 ? `${minutes} 分钟` : `${minutes} 分 ${seconds} 秒`;
+  }
+  const seconds = Math.round(totalSeconds * 100) / 100;
+  return `${seconds} 秒`;
+}
+
+/**
+ * Renders a worker-done receipt as a user-facing, Chinese progress sentence.
+ * Internal terms (`worker`, `headless`, `pi`, `sedna`, `herdr`, `verified`,
+ * `receipt`, `exit code`, …) are never surfaced to the user.
+ */
+export function presentTaskProgress(receipt: {
+  status: string;
+  verification: { passed: boolean; evidence?: string };
+  fileTrails: Array<{ path: string; changeType: string }>;
+  summary?: string;
+}): { title: string; body: string } {
+  const fileCount = receipt.fileTrails.length;
+  const fileNote = fileCount > 0 ? `，改动 ${fileCount} 个文件` : "";
+
+  if (receipt.status === "completed" && receipt.verification.passed) {
+    const result = firstMeaningful(receipt.summary) || "已完成";
+    return { title: "任务完成", body: truncateTaskBody(`${result}${fileNote}`) };
+  }
+
+  if (receipt.status === "blocked") {
+    const reason =
+      firstMeaningful(receipt.summary, receipt.verification.evidence) || "需要你确认后再继续";
+    return { title: "等你确认", body: truncateTaskBody(`${reason}${fileNote}`) };
+  }
+
+  if (receipt.status === "failed" || !receipt.verification.passed) {
+    const reason =
+      firstMeaningful(receipt.verification.evidence, receipt.summary) || "遇到点问题，可以再试一次";
+    return { title: "任务失败", body: truncateTaskBody(`${reason}${fileNote}`) };
+  }
+
+  const reason = firstMeaningful(receipt.summary, receipt.verification.evidence) || "正在处理中";
+  return { title: "进行中", body: truncateTaskBody(`${reason}${fileNote}`) };
+}
+
 export class ThinRouter {
   readonly memory: MemoryStore;
   readonly supervisor?: TaskSupervisor;
@@ -1767,16 +1904,13 @@ export class ThinRouter {
     const now = new Date().toISOString();
     const verified = receipt.status === "completed" && receipt.verification.passed;
 
-    const trailSummary =
-      receipt.fileTrails.length > 0
-        ? `\nFiles: ${receipt.fileTrails.map((f) => `${f.changeType}:${f.path}`).join(", ")}`
-        : "";
+    const progress = presentTaskProgress(receipt);
 
     const taskCard = LayeredCardSchema.parse({
       id: randomUUID(),
       kind: "task",
-      title: `Worker ${receipt.workerKind} ${verified ? "Verified" : "Unverified"}`,
-      body: `${receipt.summary}\nVerification: ${receipt.verification.evidence}${trailSummary}`,
+      title: progress.title,
+      body: progress.body,
       taskId: receipt.taskId,
       status: verified ? "verified" : receipt.status,
       provenance: [],
@@ -1800,8 +1934,8 @@ export class ThinRouter {
     const memoryCard = LayeredCardSchema.parse({
       id: randomUUID(),
       kind: "memory",
-      title: "Worker Receipt Provenance",
-      body: `Receipt for task ${receipt.taskId} (${receipt.status}, passed=${receipt.verification.passed}).`,
+      title: "已记录",
+      body: "保存了任务记录",
       taskId: receipt.taskId,
       provenance,
       createdAt: now,
@@ -2098,8 +2232,11 @@ export class ThinRouter {
     const exitCard = LayeredCardSchema.parse({
       id: randomUUID(),
       kind: "task",
-      title: `Task Exited (code=${event.exitCode})`,
-      body: event.stderr?.trim() || `Completed in ${event.durationMs}ms`,
+      title: event.exitCode === 0 ? "任务完成" : "任务失败",
+      body:
+        event.exitCode === 0
+          ? `已完成，用时 ${formatDuration(event.durationMs)}`
+          : "遇到点问题，可以再试一次",
       taskId: event.taskId,
       status: event.exitCode === 0 ? "completed" : "failed",
       provenance: [],

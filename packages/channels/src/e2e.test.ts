@@ -154,8 +154,8 @@ describe("End-to-End Pipeline (CLI/Router -> T2 Socket -> SednaWorker -> handOff
         const taskCard = taskCards[0];
         expect(taskCard?.kind).toBe("task");
         if (taskCard) {
-          expect(formatLayeredCard(taskCard)).toContain("[Task]");
-          expect(formatLayeredCard(taskCard)).toContain("Collected portal dashboard summary");
+          expect(formatLayeredCard(taskCard)).toContain("[Task] 任务完成");
+          expect(formatLayeredCard(taskCard)).toContain("已完成");
         }
       }
 
@@ -1896,7 +1896,7 @@ describe("End-to-End Pipeline (CLI/Router -> T2 Socket -> SednaWorker -> handOff
     });
 
     try {
-      daemonRuntime.supervisor.registerRunner("headless", {
+      daemonRuntime.supervisor.registerRunner("pi", {
         async execute(spec, ctx) {
           ctx.emitProgress("thinking", "Analyzing repo");
           ctx.emitProgress("tool", "vitest run");
@@ -1917,7 +1917,7 @@ describe("End-to-End Pipeline (CLI/Router -> T2 Socket -> SednaWorker -> handOff
 
       await daemonRuntime.supervisor.dispatch({
         taskId: "daemon-stream-1",
-        workerKind: "headless",
+        workerKind: "pi",
         goal: "Run daemon stream check",
         instructions: "Emit progress and finish.",
       });
@@ -1930,7 +1930,7 @@ describe("End-to-End Pipeline (CLI/Router -> T2 Socket -> SednaWorker -> handOff
       }
 
       const progressPosts = feishuPosts.filter((p) =>
-        String(p.content ?? "").includes("正在执行 · headless"),
+        String(p.content ?? "").includes("正在处理 · 代码助手"),
       );
       expect(progressPosts).toHaveLength(1);
       expect(feishuPatches.length).toBeGreaterThanOrEqual(1);
@@ -1941,20 +1941,22 @@ describe("End-to-End Pipeline (CLI/Router -> T2 Socket -> SednaWorker -> handOff
         header?: { title?: { content?: string } };
         elements?: Array<{ content?: string }>;
       };
-      expect(finalCard.header?.title?.content).toContain("已完成 · headless");
-      expect(finalCard.elements?.[0]?.content).toContain("Run daemon stream check");
-      expect(finalCard.elements?.[0]?.content).toContain("Analyzing repo");
-      expect(finalCard.elements?.[0]?.content).toContain("vitest run");
-      expect(finalCard.elements?.[0]?.content).toContain("10 passed");
+      expect(finalCard.header?.title?.content).toContain("已完成 · 代码助手");
+      expect(finalCard.elements?.[0]?.content).toContain("**任务**\nRun daemon stream check");
+      expect(finalCard.elements?.[0]?.content).toContain("**💭 思路**\nAnalyzing repo");
+      expect(finalCard.elements?.[0]?.content).toContain("**⚙️ 正在做**\n- vitest run");
+      expect(finalCard.elements?.[0]?.content).toContain("**📤 现场进展**\n10 passed");
+      expect(finalCard.elements?.[0]?.content).toContain("用时 ");
 
-      // No raw progress deltas should have been sent as separate POST messages via broadcastToIm
+      // No raw progress deltas, duplicate exit cards, or 已记录 provenance cards sent as separate POSTs
       expect(
         feishuPosts.every(
           (p) =>
             !String(p.content ?? "").includes("Analyzing repo") ||
-            String(p.content ?? "").includes("正在执行 · headless"),
+            String(p.content ?? "").includes("正在处理 · 代码助手"),
         ),
       ).toBe(true);
+      expect(feishuPosts.some((p) => String(p.content ?? "").includes("已记录"))).toBe(false);
     } finally {
       await daemonRuntime.stop();
       if (fs.existsSync(daemonSock)) {

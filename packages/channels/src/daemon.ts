@@ -140,6 +140,16 @@ export interface DaemonRuntime {
   stop: () => Promise<void>;
 }
 
+const SUPPRESSED_IM_MEMORY_TITLES: ReadonlySet<string> = new Set([
+  "Memory Provenance",
+  "Worker Receipt Provenance",
+  "已记录",
+]);
+
+function isSuppressedImMemoryCard(card: LayeredCard): boolean {
+  return card.kind === "memory" && SUPPRESSED_IM_MEMORY_TITLES.has(card.title);
+}
+
 function isNeedInputDecisionCard(card: LayeredCard): boolean {
   return (
     Boolean(card.taskId) &&
@@ -347,6 +357,7 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
   const progressTracker =
     feishu && process.env.PA_STREAM_PROGRESS !== "0"
       ? new TaskProgressTracker({
+          headlessInitialDelayMs: 1200,
           sendCard: async (card) => {
             const target = feishu.getLastReceiveId() ?? feishuOpts?.defaultReceiveId;
             if (!target) {
@@ -366,6 +377,9 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
       : null;
 
   async function broadcastToIm(card: LayeredCard): Promise<void> {
+    if (isSuppressedImMemoryCard(card)) {
+      return;
+    }
     const sends: Promise<void>[] = [];
     if (telegram && telegramHasDefaultTarget) {
       sends.push(
@@ -385,6 +399,27 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
     if (sends.length > 0) {
       await Promise.all(sends);
     }
+  }
+
+  function shouldSuppressExitCardOnIm(
+    card: LayeredCard,
+    opts: { hadLiveCard: boolean; isFastHeadlessSuccess: boolean },
+  ): boolean {
+    if (isSuppressedImMemoryCard(card)) {
+      return true;
+    }
+    if (!progressTracker || card.kind !== "task") {
+      return false;
+    }
+    const hasTrackedLiveCard =
+      opts.hadLiveCard || (card.taskId ? progressTracker.hasMessage(card.taskId) : false);
+    if (hasTrackedLiveCard) {
+      return true;
+    }
+    if (opts.isFastHeadlessSuccess && card.status !== "failed" && card.status !== "blocked") {
+      return true;
+    }
+    return false;
   }
 
   async function broadcastCard(card: LayeredCard): Promise<void> {
@@ -1035,7 +1070,7 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
     try {
       const result = await router.handleMessage(line);
       for (const card of result.cards) {
-        if (card.kind === "memory" && card.title === "Memory Provenance") {
+        if (isSuppressedImMemoryCard(card)) {
           continue;
         }
         await reply(card);
@@ -1193,6 +1228,14 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
         summaryPart && evidencePart && summaryPart !== evidencePart
           ? `${summaryPart} | ${evidencePart}`
           : summaryPart || evidencePart || event.stderr?.trim() || `exitCode=${event.exitCode}`;
+      const hadLiveCard =
+        event.workerKind !== "dreaming" && Boolean(progressTracker?.hasMessage(event.taskId));
+      const isFastHeadlessSuccess =
+        Boolean(progressTracker) &&
+        event.workerKind === "headless" &&
+        outcome === "completed" &&
+        event.durationMs < 1500 &&
+        !hadLiveCard;
       if (event.workerKind !== "dreaming") {
         progressTracker?.onExit(event, exitReason);
       }
@@ -1251,6 +1294,9 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
               });
             }
             for (const card of res.cards) {
+              if (shouldSuppressExitCardOnIm(card, { hadLiveCard, isFastHeadlessSuccess })) {
+                continue;
+              }
               void broadcastToIm(card);
             }
           })
@@ -1261,9 +1307,20 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
           });
         return;
       }
+      const exitCards = router.socketEventToCards(event);
+      for (const card of exitCards) {
+        if (shouldSuppressExitCardOnIm(card, { hadLiveCard, isFastHeadlessSuccess })) {
+          continue;
+        }
+        void broadcastToIm(card);
+      }
+      return;
     }
     // Note: router.socketEventToCards already applies router.calm.shouldNotifyState on "state" events.
     const cards = router.socketEventToCards(event);
+    if (progressTracker && event.type === "state" && event.workerKind !== "dreaming") {
+      return;
+    }
     for (const card of cards) {
       void broadcastToIm(card);
     }

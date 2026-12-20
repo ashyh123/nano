@@ -20,6 +20,7 @@ import {
   DEFAULT_ROUTER_RUNTIME_SKELETON,
   hasConfiguredLlmKey,
   PiRouterModelBackend,
+  presentTaskProgress,
   type RouterModelBackend,
   registerDeepSeekV41Flash,
   resolveRouterModelConfig,
@@ -218,10 +219,203 @@ describe("ThinRouter", () => {
     const cards = router.socketEventToCards(exitEvent);
     expect(cards.map((c) => c.kind)).toEqual(["task", "memory"]);
     expect(cards[0]?.status).toBe("verified");
-    expect(cards[0]?.body).toContain("vitest passed (3/3)");
+    expect(cards[0]?.title).toBe("任务完成");
+    expect(cards[0]?.body).toContain("Implemented feature X");
+    expect(cards[0]?.body).toContain("改动 1 个文件");
+    expect(cards[1]?.title).toBe("已记录");
     expect(cards[1]?.provenance[0]?.layer).toBe("L3_LEDGER");
 
     expect(() => router.verifyReceipt({ taskId: "bad" })).toThrow();
+  });
+
+  it("renders user-facing Chinese progress copy without internal terms", () => {
+    const base = {
+      status: "completed",
+      verification: { passed: true },
+      fileTrails: [],
+      summary: "Headless command completed (exit 0): 整理周报",
+    };
+
+    // completed + passed: strips the internal prefix and keeps the goal
+    expect(presentTaskProgress(base)).toEqual({
+      title: "任务完成",
+      body: "整理周报",
+    });
+
+    // failed: prefers evidence, never leaks "exit code"/"Verification"
+    expect(
+      presentTaskProgress({
+        status: "failed",
+        verification: { passed: false, evidence: "Command exited with code 1" },
+        fileTrails: [],
+        summary: "Headless command failed (exit 1): 部署脚本",
+      }),
+    ).toEqual({ title: "任务失败", body: "部署脚本" });
+
+    // completed but unverified: treated as failure
+    expect(
+      presentTaskProgress({
+        status: "completed",
+        verification: { passed: false, evidence: "2 个用例未通过" },
+        fileTrails: [],
+        summary: "Partial implementation",
+      }),
+    ).toEqual({ title: "任务失败", body: "2 个用例未通过" });
+
+    // blocked: tells the user what is waiting on them
+    expect(
+      presentTaskProgress({
+        status: "blocked",
+        verification: { passed: false, evidence: "" },
+        fileTrails: [],
+        summary: "需要登录后继续",
+      }),
+    ).toEqual({ title: "等你确认", body: "需要登录后继续" });
+
+    // other statuses: in-progress
+    expect(
+      presentTaskProgress({
+        status: "partial",
+        verification: { passed: true },
+        fileTrails: [],
+        summary: "部分完成",
+      }),
+    ).toEqual({ title: "进行中", body: "部分完成" });
+
+    // file trails append a count, never the path list
+    const withFiles = presentTaskProgress({
+      status: "completed",
+      verification: { passed: true },
+      fileTrails: [
+        { path: "src/a.ts", changeType: "create" },
+        { path: "src/b.ts", changeType: "modify" },
+      ],
+      summary: "实现功能",
+    });
+    expect(withFiles.title).toBe("任务完成");
+    expect(withFiles.body).toBe("实现功能，改动 2 个文件");
+
+    // long bodies are capped at 240 chars
+    const longBody = presentTaskProgress({
+      status: "completed",
+      verification: { passed: true },
+      fileTrails: [],
+      summary: "x".repeat(500),
+    });
+    expect(longBody.body.length).toBeLessThanOrEqual(240);
+
+    // pi / sedna / herdr internal prefixes and boilerplate are stripped
+    expect(
+      presentTaskProgress({
+        status: "completed",
+        verification: { passed: true },
+        fileTrails: [],
+        summary: "Pi session completed for task-42",
+      }),
+    ).toEqual({ title: "任务完成", body: "已完成" });
+    expect(
+      presentTaskProgress({
+        status: "failed",
+        verification: { passed: false },
+        fileTrails: [],
+        summary: "Pi session failed: 依赖安装超时",
+      }),
+    ).toEqual({ title: "任务失败", body: "依赖安装超时" });
+    expect(
+      presentTaskProgress({
+        status: "failed",
+        verification: { passed: false, evidence: "Action denied by user approval policy" },
+        fileTrails: [],
+        summary: "Pi task denied by approval policy: 删除生产表",
+      }),
+    ).toEqual({ title: "任务失败", body: "未获批准，已停止执行" });
+
+    expect(
+      presentTaskProgress({
+        status: "completed",
+        verification: { passed: true },
+        fileTrails: [],
+        summary: "Sedna task completed after handoff in session s-9",
+      }),
+    ).toEqual({ title: "任务完成", body: "已完成" });
+    expect(
+      presentTaskProgress({
+        status: "failed",
+        verification: { passed: false },
+        fileTrails: [],
+        summary: "Sedna task failed in session s-9: Agentic Sedna task failed: 页面加载超时",
+      }),
+    ).toEqual({ title: "任务失败", body: "页面加载超时" });
+
+    expect(
+      presentTaskProgress({
+        status: "completed",
+        verification: { passed: true },
+        fileTrails: [],
+        summary: "codex (task-7-codex) completed: 修复登录校验",
+      }),
+    ).toEqual({ title: "任务完成", body: "修复登录校验" });
+    expect(
+      presentTaskProgress({
+        status: "failed",
+        verification: {
+          passed: false,
+          evidence:
+            "HerdrAdapter.isAvailable() returned false. Start the headless server via `herdr server` (or launch `herdr`).",
+        },
+        fileTrails: [],
+        summary: "Herdr server is not running for codex",
+      }),
+    ).toEqual({ title: "任务失败", body: "遇到点问题，可以再试一次" });
+    expect(
+      presentTaskProgress({
+        status: "failed",
+        verification: { passed: false },
+        fileTrails: [],
+        summary: "agy execution failed: 连接中断",
+      }),
+    ).toEqual({ title: "任务失败", body: "连接中断" });
+    expect(
+      presentTaskProgress({
+        status: "failed",
+        verification: {
+          passed: false,
+          evidence: "No command found in spec.metadata.command or spec.instructions",
+        },
+        fileTrails: [],
+        summary: "Headless task missing command: 清理缓存",
+      }),
+    ).toEqual({ title: "任务失败", body: "缺少可执行命令" });
+
+    // socketEventToCards(exit) without receipt uses friendly Chinese copy and formatted duration
+    const router = new ThinRouter({ memory, supervisor });
+    const baseExit = {
+      type: "exit" as const,
+      taskId: "t-exit-copy",
+      workerKind: "headless" as const,
+      timestamp: "2026-12-20T01:00:00.000Z",
+    };
+
+    const okShort = router.socketEventToCards({ ...baseExit, exitCode: 0, durationMs: 1234 });
+    expect(okShort).toHaveLength(1);
+    expect(okShort[0]?.title).toBe("任务完成");
+    expect(okShort[0]?.body).toBe("已完成，用时 1.23 秒");
+
+    const okMin = router.socketEventToCards({ ...baseExit, exitCode: 0, durationMs: 119_900 });
+    expect(okMin[0]?.body).toBe("已完成，用时 2 分钟");
+
+    const okMinSec = router.socketEventToCards({ ...baseExit, exitCode: 0, durationMs: 65_000 });
+    expect(okMinSec[0]?.body).toBe("已完成，用时 1 分 5 秒");
+
+    const failExit = router.socketEventToCards({
+      ...baseExit,
+      exitCode: 1,
+      durationMs: 500,
+      stderr: "exitCode=1 boom",
+    });
+    expect(failExit).toHaveLength(1);
+    expect(failExit[0]?.title).toBe("任务失败");
+    expect(failExit[0]?.body).toBe("遇到点问题，可以再试一次");
   });
 
   it("archives pre-compaction transcript to L3 and stores validated 6-part L2RollingRecap", () => {

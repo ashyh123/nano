@@ -381,6 +381,13 @@ export function formatFeishuInteractiveCard(card: LayeredCard): Record<string, u
     });
   }
 
+  if (elements.length === 0) {
+    elements.push({
+      tag: "markdown",
+      content: card.title.trim() || "…",
+    });
+  }
+
   return {
     config: {
       wide_screen_mode: true,
@@ -542,7 +549,10 @@ export class FeishuAdapter implements ChannelAdapter {
       card.kind === "dialogue" && (!card.actions || card.actions.length === 0);
     const msgType = sendAsPlainText ? "text" : "interactive";
     const payloadContent = sendAsPlainText
-      ? { text: formatFeishuPlainText(card.body) }
+      ? {
+          text:
+            formatFeishuPlainText(card.body) || formatFeishuPlainText(card.title) || "（空回复）",
+        }
       : formatFeishuInteractiveCard(card);
     const resolvedReceiveIdType: FeishuReceiveIdType = targetReceiveId.startsWith("ou_")
       ? "open_id"
@@ -571,7 +581,7 @@ export class FeishuAdapter implements ChannelAdapter {
     }
 
     if (!response.ok) {
-      throw new Error(`Feishu sendCard HTTP ${response.status}`);
+      throw await this.formatHttpError("Feishu sendCard", response);
     }
 
     let rawJson: unknown;
@@ -619,7 +629,7 @@ export class FeishuAdapter implements ChannelAdapter {
     }
 
     if (!response.ok) {
-      throw new Error(`Feishu updateCard HTTP ${response.status}`);
+      throw await this.formatHttpError("Feishu updateCard", response);
     }
 
     let rawJson: unknown;
@@ -959,6 +969,17 @@ export class FeishuAdapter implements ChannelAdapter {
     }
     const raw = err instanceof Error ? err.message : String(err);
     this.onError(context, new Error(this.redactSecret(raw)));
+  }
+
+  private async formatHttpError(prefix: string, response: Response): Promise<Error> {
+    const raw = await response.text().catch(() => "");
+    const redacted = this.redactSecret(raw).replace(/\s+/g, " ").trim();
+    const detail = redacted.length > 240 ? `${redacted.slice(0, 239)}…` : redacted;
+    return new Error(
+      detail.length > 0
+        ? `${prefix} HTTP ${response.status}: ${detail}`
+        : `${prefix} HTTP ${response.status}`,
+    );
   }
 
   private redactSecret(text: string): string {

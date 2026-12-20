@@ -20,6 +20,23 @@ const MAX_CLOSED_TASKS = 200;
 const ELLIPSIS = "…";
 const ELLIPSIS_BYTES = Buffer.byteLength(ELLIPSIS, "utf8");
 
+const WORKER_ROLE_LABELS: Record<WorkerKind, string> = {
+  pi: "代码助手",
+  headless: "终端任务",
+  sedna: "浏览器助手",
+  herdr: "深度助手",
+  dreaming: "记忆整理",
+};
+
+const ROBOTIC_STATUS_PREFIXES: readonly RegExp[] = [
+  /^Headless command completed \(exit \d+\):\s*/i,
+  /^Headless command failed \(exit \d+\):\s*/i,
+  /^Headless command timed out after \d+ms:\s*/i,
+  /^Headless command aborted:\s*/i,
+  /^Headless task missing command:\s*/i,
+  /^Headless task denied by approval policy:\s*/i,
+];
+
 type TrackerPhase = "running" | "blocked" | "completed" | "failed";
 
 interface TrackedTaskState {
@@ -31,6 +48,8 @@ interface TrackedTaskState {
   toolSteps: string[];
   outputTail: string;
   statusNote?: string;
+  startedAt: number;
+  finishedAt?: number;
   messageId?: string;
   createPromise?: Promise<string | undefined>;
   opChain: Promise<void>;
@@ -38,12 +57,14 @@ interface TrackedTaskState {
   closed: boolean;
   lastSentAt: number;
   timer: ReturnType<typeof setTimeout> | null;
+  delayTimer: ReturnType<typeof setTimeout> | null;
 }
 
 export interface TaskProgressTrackerOptions {
   sendCard: (card: LayeredCard) => Promise<string | undefined>;
   updateCard: (messageId: string, card: LayeredCard) => Promise<void>;
   throttleMs?: number;
+  headlessInitialDelayMs?: number;
   onError?: (err: unknown) => void;
 }
 
@@ -107,31 +128,64 @@ function appendBoundedTail(existing: string, incoming: string, maxBytes: number)
   return truncateTailUtf8(combined, maxBytes);
 }
 
+/**
+ * Maps a `WorkerKind` to its natural Chinese role name for live-presence card headers.
+ */
+export function workerRoleLabel(workerKind: WorkerKind): string {
+  return WORKER_ROLE_LABELS[workerKind];
+}
+
+/**
+ * Formats an elapsed duration in natural Chinese: `X 秒`, `X 分 Y 秒`, or `X 分钟`.
+ */
+export function formatElapsed(ms: number): string {
+  const totalSeconds = Math.max(0, Math.round(Number.isFinite(ms) ? ms / 1000 : 0));
+  if (totalSeconds >= 60) {
+    const minutes = Math.floor(totalSeconds / 60);
+    const seconds = totalSeconds % 60;
+    return seconds === 0 ? `${minutes} 分钟` : `${minutes} 分 ${seconds} 秒`;
+  }
+  return `${totalSeconds} 秒`;
+}
+
+function cleanStatusNote(raw: string): string {
+  let out = raw.trim();
+  for (const pattern of ROBOTIC_STATUS_PREFIXES) {
+    out = out.replace(pattern, "").trim();
+  }
+  return out;
+}
+
 function phaseTitlePrefix(phase: TrackerPhase): string {
   switch (phase) {
     case "running":
-      return "正在执行";
+      return "正在处理";
     case "blocked":
-      return "等待处理";
+      return "等你确认";
     case "completed":
       return "已完成";
     case "failed":
-      return "执行失败";
+      return "遇到问题";
   }
 }
 
 function formatCardBody(entry: TrackedTaskState): string {
   const headerSections: string[] = [];
   if (entry.goal && entry.goal.trim().length > 0) {
-    headerSections.push(`**目标**\n${truncateHeadUtf8(entry.goal.trim(), MAX_GOAL_BYTES)}`);
+    headerSections.push(`**任务**\n${truncateHeadUtf8(entry.goal.trim(), MAX_GOAL_BYTES)}`);
   }
-  if (entry.statusNote && entry.statusNote.trim().length > 0) {
-    const label =
-      entry.phase === "blocked" ? "等待原因" : entry.phase === "running" ? "状态" : "结果";
-    headerSections.push(
-      `**${label}**\n${truncateHeadUtf8(entry.statusNote.trim(), MAX_NOTE_BYTES)}`,
-    );
+  if (entry.statusNote) {
+    const cleanedNote = cleanStatusNote(entry.statusNote);
+    if (cleanedNote.length > 0) {
+      const label =
+        entry.phase === "blocked" ? "等待原因" : entry.phase === "running" ? "状态" : "结果";
+      headerSections.push(`**${label}**\n${truncateHeadUtf8(cleanedNote, MAX_NOTE_BYTES)}`);
+    }
   }
+
+  const elapsedMs = (entry.finishedAt ?? Date.now()) - entry.startedAt;
+  const elapsedPrefix = entry.phase === "running" || entry.phase === "blocked" ? "已用时" : "用时";
+  const footer = `${elapsedPrefix} ${formatElapsed(elapsedMs)}`;
 
   let toolSteps = [...entry.toolSteps];
   let thinking = entry.thinkingTail;
@@ -140,14 +194,15 @@ function formatCardBody(entry: TrackedTaskState): string {
   const assemble = (): string => {
     const sections = [...headerSections];
     if (thinking.length > 0) {
-      sections.push(`**💭 思考过程**\n${thinking}`);
+      sections.push(`**💭 思路**\n${thinking}`);
     }
     if (toolSteps.length > 0) {
-      sections.push(`**⚙️ 执行步骤**\n${toolSteps.map((s) => `- ${s}`).join("\n")}`);
+      sections.push(`**⚙️ 正在做**\n${toolSteps.map((s) => `- ${s}`).join("\n")}`);
     }
     if (output.length > 0) {
-      sections.push(`**📤 实时输出**\n${output}`);
+      sections.push(`**📤 现场进展**\n${output}`);
     }
+    sections.push(footer);
     return sections.join("\n\n");
   };
 
@@ -186,8 +241,9 @@ function formatCardBody(entry: TrackedTaskState): string {
 }
 
 function buildProgressCard(entry: TrackedTaskState): LayeredCard {
-  const title = `${phaseTitlePrefix(entry.phase)} · ${entry.workerKind}`;
-  const body = formatCardBody(entry) || `${phaseTitlePrefix(entry.phase)} · ${entry.taskId}`;
+  const role = workerRoleLabel(entry.workerKind);
+  const title = `${phaseTitlePrefix(entry.phase)} · ${role}`;
+  const body = formatCardBody(entry) || title;
   return LayeredCardSchema.parse({
     id: randomUUID(),
     kind: "task",
@@ -208,14 +264,17 @@ export class TaskProgressTracker {
   private readonly sendCardFn: (card: LayeredCard) => Promise<string | undefined>;
   private readonly updateCardFn: (messageId: string, card: LayeredCard) => Promise<void>;
   private readonly throttleMs: number;
+  private readonly headlessInitialDelayMs: number;
   private readonly onError?: (err: unknown) => void;
   private readonly tasks = new Map<string, TrackedTaskState>();
+  private readonly hadLiveCardTaskIds = new Set<string>();
   private disposed = false;
 
   constructor(options: TaskProgressTrackerOptions) {
     this.sendCardFn = options.sendCard;
     this.updateCardFn = options.updateCard;
     this.throttleMs = options.throttleMs ?? DEFAULT_THROTTLE_MS;
+    this.headlessInitialDelayMs = Math.max(0, options.headlessInitialDelayMs ?? 0);
     this.onError = options.onError;
   }
 
@@ -292,9 +351,13 @@ export class TaskProgressTracker {
     entry.phase = "blocked";
     entry.statusNote = event.reason;
     entry.dirty = true;
+    const hadDeferredCreate = entry.delayTimer !== null;
     this.clearTimer(entry);
     if (entry.createPromise || entry.messageId) {
       this.enqueueFlush(entry);
+    } else if (hadDeferredCreate) {
+      entry.lastSentAt = Date.now();
+      this.startCreate(entry);
     }
   }
 
@@ -308,6 +371,7 @@ export class TaskProgressTracker {
     }
     entry.workerKind = event.workerKind;
     entry.closed = true;
+    entry.finishedAt = entry.finishedAt ?? Date.now();
     this.clearTimer(entry);
 
     if (event.receipt?.status === "blocked") {
@@ -335,7 +399,11 @@ export class TaskProgressTracker {
   }
 
   hasMessage(taskId: string): boolean {
-    return Boolean(this.tasks.get(taskId)?.messageId);
+    if (this.hadLiveCardTaskIds.has(taskId)) {
+      return true;
+    }
+    const entry = this.tasks.get(taskId);
+    return Boolean(entry?.messageId || entry?.createPromise);
   }
 
   close(): void {
@@ -357,11 +425,13 @@ export class TaskProgressTracker {
       thinkingTail: "",
       toolSteps: [],
       outputTail: "",
+      startedAt: Date.now(),
       opChain: Promise.resolve(),
       dirty: false,
       closed: false,
       lastSentAt: 0,
       timer: null,
+      delayTimer: null,
     };
     this.tasks.set(taskId, created);
     return created;
@@ -372,6 +442,24 @@ export class TaskProgressTracker {
       clearTimeout(entry.timer);
       entry.timer = null;
     }
+    if (entry.delayTimer !== null) {
+      clearTimeout(entry.delayTimer);
+      entry.delayTimer = null;
+    }
+  }
+
+  private recordLiveCard(taskId: string): void {
+    if (this.hadLiveCardTaskIds.has(taskId)) {
+      this.hadLiveCardTaskIds.delete(taskId);
+    }
+    this.hadLiveCardTaskIds.add(taskId);
+    while (this.hadLiveCardTaskIds.size > MAX_CLOSED_TASKS) {
+      const oldest = this.hadLiveCardTaskIds.values().next().value;
+      if (oldest === undefined) {
+        break;
+      }
+      this.hadLiveCardTaskIds.delete(oldest);
+    }
   }
 
   private scheduleFlush(entry: TrackedTaskState): void {
@@ -379,8 +467,25 @@ export class TaskProgressTracker {
       return;
     }
 
-    // First progress event sends immediately (at most one sendCard per taskId).
+    // First progress event sends immediately (unless deferred for fast headless tasks).
     if (!entry.createPromise) {
+      if (entry.workerKind === "headless" && this.headlessInitialDelayMs > 0) {
+        if (entry.delayTimer !== null) {
+          return;
+        }
+        entry.delayTimer = setTimeout(() => {
+          entry.delayTimer = null;
+          if (this.disposed || entry.closed || !entry.dirty || entry.createPromise) {
+            return;
+          }
+          entry.lastSentAt = Date.now();
+          this.startCreate(entry);
+        }, this.headlessInitialDelayMs);
+        if (typeof entry.delayTimer.unref === "function") {
+          entry.delayTimer.unref();
+        }
+        return;
+      }
       entry.lastSentAt = Date.now();
       this.startCreate(entry);
       return;
@@ -414,9 +519,13 @@ export class TaskProgressTracker {
         const messageId = await this.sendCardFn(card);
         if (messageId) {
           entry.messageId = messageId;
+          this.recordLiveCard(entry.taskId);
+        } else {
+          entry.createPromise = undefined;
         }
         return messageId;
       } catch (err) {
+        entry.createPromise = undefined;
         this.onError?.(err);
         return undefined;
       }

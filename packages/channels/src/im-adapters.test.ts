@@ -14,7 +14,7 @@ import {
   formatFeishuPlainText,
   sanitizeFeishuCardMarkdown,
 } from "./feishu-adapter.js";
-import { TaskProgressTracker } from "./progress-tracker.js";
+import { formatElapsed, TaskProgressTracker, workerRoleLabel } from "./progress-tracker.js";
 import { formatTelegramCard, TelegramAdapter } from "./telegram-adapter.js";
 
 function jsonResponse(body: unknown, status = 200): Response {
@@ -1559,8 +1559,8 @@ describe("FeishuAdapter", () => {
     const msgId = await adapter.sendCardWithId(
       makeCard({
         kind: "task",
-        title: "正在执行 · pi",
-        body: "**目标**\n运行测试",
+        title: "正在处理 · 代码助手",
+        body: "**任务**\n运行测试",
         status: "running",
       }),
     );
@@ -1570,8 +1570,8 @@ describe("FeishuAdapter", () => {
       "om_progress_123",
       makeCard({
         kind: "task",
-        title: "已完成 · pi",
-        body: "**目标**\n运行测试\n\n**结果**\n全部通过",
+        title: "已完成 · 代码助手",
+        body: "**任务**\n运行测试\n\n**结果**\n全部通过",
         status: "completed",
       }),
     );
@@ -1586,7 +1586,7 @@ describe("FeishuAdapter", () => {
     const patchContent = JSON.parse(String(calls[1]?.body.content)) as Record<string, unknown>;
     expect(patchContent.header).toMatchObject({
       template: "purple",
-      title: { tag: "plain_text", content: "已完成 · pi (completed)" },
+      title: { tag: "plain_text", content: "已完成 · 代码助手 (completed)" },
     });
 
     // Missing data.message_id returns undefined cleanly
@@ -1644,6 +1644,352 @@ describe("FeishuAdapter", () => {
         !err.message.includes("api-secret-xyz") &&
         !err.message.includes("api-tok-xyz"),
     );
+  });
+
+  it("guards against empty plain-text/card payloads and includes redacted truncated HTTP 400 body details", async () => {
+    const emptyInteractive = formatFeishuInteractiveCard(
+      makeCard({ kind: "task", title: "空任务标题", body: "   \n  " }),
+    );
+    expect(emptyInteractive.elements).toEqual([{ tag: "markdown", content: "空任务标题" }]);
+
+    const totallyEmptyInteractive = formatFeishuInteractiveCard(
+      makeCard({ kind: "task", title: "   ", body: "" }),
+    );
+    expect(totallyEmptyInteractive.elements).toEqual([{ tag: "markdown", content: "…" }]);
+
+    const sentPayloads: Array<{ msgType: string; content: string }> = [];
+    let nextHttpError: { status: number; body: string } | null = null;
+    const fetchMock: typeof fetch = async (input, init) => {
+      if (String(input).endsWith("/open-apis/auth/v3/tenant_access_token/internal")) {
+        return jsonResponse({
+          code: 0,
+          tenant_access_token: "http400-cached-tok",
+          expire: 3600,
+        });
+      }
+      if (nextHttpError) {
+        return new Response(nextHttpError.body, {
+          status: nextHttpError.status,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      const parsed = JSON.parse(String(init?.body ?? "{}")) as {
+        msg_type: string;
+        content: string;
+      };
+      sentPayloads.push({ msgType: parsed.msg_type, content: parsed.content });
+      return jsonResponse({ code: 0, data: { message_id: "om_guard_1" } });
+    };
+
+    const adapter = new FeishuAdapter({
+      config: {
+        appId: "cli_guard",
+        appSecret: "guard-app-secret",
+        verificationToken: "guard-vtok",
+        encryptKey: "guard-enc-key",
+      },
+      defaultReceiveId: "oc_guard",
+      apiBaseUrl: "https://feishu.test.local",
+      fetchImpl: fetchMock,
+    });
+
+    await adapter.sendCardWithId(
+      makeCard({ kind: "dialogue", title: "标题兜底", body: "```  \n```" }),
+    );
+    await adapter.sendCardWithId(makeCard({ kind: "dialogue", title: "  ", body: "" }));
+    expect(sentPayloads).toEqual([
+      { msgType: "text", content: JSON.stringify({ text: "标题兜底" }) },
+      { msgType: "text", content: JSON.stringify({ text: "（空回复）" }) },
+    ]);
+
+    const longBody = `{"code":230001,\n  "msg":"bad field guard-app-secret http400-cached-tok ${"x".repeat(320)}"}`;
+    nextHttpError = { status: 400, body: longBody };
+    await expect(adapter.sendCardWithId(makeCard({ kind: "task", body: "hi" }))).rejects.toSatisfy(
+      (err: unknown) => {
+        if (!(err instanceof Error)) return false;
+        const prefix = "Feishu sendCard HTTP 400: ";
+        if (!err.message.startsWith(prefix)) return false;
+        const detail = err.message.slice(prefix.length);
+        return (
+          detail.length <= 240 &&
+          !detail.includes("\n") &&
+          !detail.includes("guard-app-secret") &&
+          !detail.includes("http400-cached-tok") &&
+          detail.includes("[REDACTED]")
+        );
+      },
+    );
+
+    await expect(
+      adapter.updateCard("om_guard_1", makeCard({ kind: "task", body: "hi" })),
+    ).rejects.toSatisfy((err: unknown) => {
+      if (!(err instanceof Error)) return false;
+      const prefix = "Feishu updateCard HTTP 400: ";
+      if (!err.message.startsWith(prefix)) return false;
+      const detail = err.message.slice(prefix.length);
+      return (
+        detail.length <= 240 &&
+        !detail.includes("guard-app-secret") &&
+        !detail.includes("http400-cached-tok") &&
+        detail.includes("[REDACTED]")
+      );
+    });
+
+    nextHttpError = { status: 400, body: "   " };
+    await expect(adapter.sendCardWithId(makeCard({ kind: "task", body: "hi" }))).rejects.toThrow(
+      /^Feishu sendCard HTTP 400$/,
+    );
+  });
+
+  it("suppresses provenance, intermediate state, duplicate exit, and fast headless success cards on IM while preserving onCard and failed/blocked delivery", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pa-daemon-presence-filter-"));
+    const sockPath = path.join("/tmp", `pa-pf-${process.pid}-${Date.now()}.sock`);
+    const l0Dir = path.join(tmpDir, "data", "l0");
+    fs.mkdirSync(l0Dir, { recursive: true });
+    fs.writeFileSync(path.join(l0Dir, "identity.md"), "# Identity\nNano", "utf8");
+    fs.writeFileSync(path.join(l0Dir, "profile.md"), "# Profile\nTest", "utf8");
+    fs.writeFileSync(path.join(l0Dir, "rules.md"), "# Rules\nTest", "utf8");
+
+    const prevKey = process.env.DEEPSEEK_API_KEY;
+    process.env.DEEPSEEK_API_KEY = "test-key-presence";
+    const feishuPosts: Array<{ msgType: string; content: string }> = [];
+    const feishuPatches: Array<{ url: string; content: string }> = [];
+    const emittedCards: LayeredCard[] = [];
+    let msgSeq = 0;
+
+    const fetchMock: typeof fetch = async (input, init) => {
+      const url = String(input);
+      if (url.endsWith("/open-apis/auth/v3/tenant_access_token/internal")) {
+        return jsonResponse({ code: 0, tenant_access_token: "pf-tok", expire: 3600 });
+      }
+      const body = JSON.parse(String(init?.body ?? "{}")) as {
+        msg_type?: string;
+        content: string;
+      };
+      if (init?.method === "PATCH") {
+        feishuPatches.push({ url, content: body.content });
+        return jsonResponse({ code: 0, data: { message_id: "om_pf" } });
+      }
+      msgSeq += 1;
+      feishuPosts.push({ msgType: body.msg_type ?? "interactive", content: body.content });
+      return jsonResponse({ code: 0, data: { message_id: `om_pf_${msgSeq}` } });
+    };
+
+    const runtime = await createDaemonRuntime({
+      dataDir: path.join(tmpDir, "data"),
+      socketPath: sockPath,
+      startImAdapters: false,
+      onCard: (card) => emittedCards.push(card),
+      feishu: {
+        appId: "cli_presence_filter",
+        appSecret: "sec_presence_filter",
+        defaultReceiveId: "oc_presence_filter",
+        apiBaseUrl: "https://feishu.test.local",
+        fetchImpl: fetchMock,
+      },
+    });
+
+    const waitForCondition = async (predicate: () => boolean, label: string) => {
+      const deadline = Date.now() + 3000;
+      while (Date.now() < deadline) {
+        if (predicate()) return;
+        await new Promise((resolve) => setTimeout(resolve, 15));
+      }
+      throw new Error(`Timed out waiting for: ${label}`);
+    };
+
+    try {
+      // 1. Suppresses Memory Provenance, Worker Receipt Provenance, and 已记录 on inbound reply
+      const dialogueCard = makeCard({ kind: "dialogue", title: "Reply", body: "处理好了" });
+      const memProv = makeCard({
+        id: "m-1",
+        kind: "memory",
+        title: "Memory Provenance",
+        body: "m1",
+      });
+      const workerProv = makeCard({
+        id: "m-2",
+        kind: "memory",
+        title: "Worker Receipt Provenance",
+        body: "m2",
+      });
+      const recordedCard = makeCard({
+        id: "m-3",
+        kind: "memory",
+        title: "已记录",
+        body: "保存了任务记录",
+      });
+      vi.spyOn(runtime.router, "handleMessage").mockImplementationOnce(async () => ({
+        reply: dialogueCard.body,
+        cards: [dialogueCard, memProv, workerProv, recordedCard],
+        provenance: [],
+        dispatchedTaskIds: [],
+        systemPromptPrefix: "",
+        systemPrompt: "",
+        l0Sha256: "sha",
+      }));
+
+      await runtime.feishu?.handleWebhookEvent({
+        header: { event_id: "e-pf-1", event_type: "im.message.receive_v1" },
+        event: {
+          sender: { sender_id: { open_id: "ou_pf" } },
+          message: {
+            message_id: "om_pf_in_1",
+            chat_id: "oc_presence_filter",
+            message_type: "text",
+            content: JSON.stringify({ text: "test filter" }),
+          },
+        },
+      });
+      expect(feishuPosts).toHaveLength(1);
+      expect(feishuPosts[0]).toEqual({
+        msgType: "text",
+        content: JSON.stringify({ text: "处理好了" }),
+      });
+
+      // 2. Fast successful headless task -> 0 progress cards, 0 IM state/exit/provenance cards, but onCard still gets them
+      feishuPosts.length = 0;
+      feishuPatches.length = 0;
+      emittedCards.length = 0;
+      runtime.supervisor.registerRunner("headless", {
+        async execute(spec, ctx) {
+          ctx.emitProgress("output", "quick output");
+          if (spec.taskId === "hd-fast-ok") {
+            return {
+              taskId: spec.taskId,
+              workerKind: spec.workerKind,
+              status: "completed",
+              summary: "Headless command completed (exit 0): fast ok",
+              artifacts: [],
+              verification: { passed: true, evidence: "fast ok" },
+              fileTrails: [],
+              nextActions: [],
+            };
+          }
+          if (spec.taskId === "hd-fast-fail") {
+            return {
+              taskId: spec.taskId,
+              workerKind: spec.workerKind,
+              status: "failed",
+              summary: "Headless command failed (exit 1): boom",
+              artifacts: [],
+              verification: { passed: false, evidence: "boom" },
+              fileTrails: [],
+              nextActions: [],
+            };
+          }
+          ctx.emitBlock({
+            blockKind: "approval_required",
+            reason: "需要批准危险操作",
+            resumeHint: `/approve ${spec.taskId}`,
+          });
+          await ctx.waitForResume();
+          return {
+            taskId: spec.taskId,
+            workerKind: spec.workerKind,
+            status: "completed",
+            summary: "approved ok",
+            artifacts: [],
+            verification: { passed: true, evidence: "ok" },
+            fileTrails: [],
+            nextActions: [],
+          };
+        },
+      });
+
+      await runtime.supervisor.dispatch({
+        taskId: "hd-fast-ok",
+        workerKind: "headless",
+        goal: "Quick check",
+        instructions: "echo ok",
+      });
+      await runtime.supervisor.waitForTask("hd-fast-ok");
+      await waitForCondition(
+        () => emittedCards.some((c) => c.taskId === "hd-fast-ok" && c.kind === "memory"),
+        "onCard receives receipt provenance card",
+      );
+      await new Promise((resolve) => setTimeout(resolve, 60));
+      expect(emittedCards.some((c) => c.taskId === "hd-fast-ok" && c.kind === "task")).toBe(true);
+      expect(feishuPosts).toHaveLength(0);
+      expect(feishuPatches).toHaveLength(0);
+
+      // 3. Fast failed headless task (no live card) DOES surface on IM (without 已记录 provenance)
+      await runtime.supervisor.dispatch({
+        taskId: "hd-fast-fail",
+        workerKind: "headless",
+        goal: "Failing check",
+        instructions: "exit 1",
+      });
+      await runtime.supervisor.waitForTask("hd-fast-fail");
+      await waitForCondition(
+        () => feishuPosts.some((p) => p.content.includes("boom")),
+        "failed headless task surfaces on IM",
+      );
+      expect(feishuPosts.some((p) => p.content.includes("已记录"))).toBe(false);
+
+      // 4. Blocked headless task surfaces on IM immediately
+      feishuPosts.length = 0;
+      await runtime.supervisor.dispatch({
+        taskId: "hd-block-ok",
+        workerKind: "headless",
+        goal: "Dangerous check",
+        instructions: "block",
+      });
+      await waitForCondition(
+        () => feishuPosts.some((p) => p.content.includes("需要批准危险操作")),
+        "blocked headless task surfaces on IM",
+      );
+      runtime.supervisor.resumeTask("hd-block-ok", { approved: true });
+      await runtime.supervisor.waitForTask("hd-block-ok");
+
+      // 5. Pi task with progress -> single POST + PATCH, duplicate verifyReceipt exit card suppressed on IM
+      feishuPosts.length = 0;
+      feishuPatches.length = 0;
+      runtime.supervisor.registerRunner("pi", {
+        async execute(spec, ctx) {
+          ctx.emitProgress("thinking", "规划代码修改");
+          ctx.emitProgress("tool", "编辑文件");
+          ctx.emitProgress("output", "构建通过");
+          await new Promise((resolve) => setTimeout(resolve, 40));
+          return {
+            taskId: spec.taskId,
+            workerKind: spec.workerKind,
+            status: "completed",
+            summary: "代码修改已完成",
+            artifacts: [],
+            verification: { passed: true, evidence: "tests green" },
+            fileTrails: [],
+            nextActions: [],
+          };
+        },
+      });
+      await runtime.supervisor.dispatch({
+        taskId: "pi-live-1",
+        workerKind: "pi",
+        goal: "重构登录模块",
+        instructions: "refactor",
+      });
+      await runtime.supervisor.waitForTask("pi-live-1");
+      await waitForCondition(
+        () => feishuPatches.some((p) => p.content.includes("已完成 · 代码助手")),
+        "pi live card updated in place to 已完成 · 代码助手",
+      );
+      await new Promise((resolve) => setTimeout(resolve, 60));
+      expect(feishuPosts).toHaveLength(1);
+      expect(feishuPosts[0]?.content).toContain("正在处理 · 代码助手");
+      expect(feishuPosts.some((p) => p.content.includes("已记录"))).toBe(false);
+    } finally {
+      if (prevKey === undefined) {
+        delete process.env.DEEPSEEK_API_KEY;
+      } else {
+        process.env.DEEPSEEK_API_KEY = prevKey;
+      }
+      await runtime.stop();
+      if (fs.existsSync(sockPath)) {
+        fs.rmSync(sockPath, { force: true });
+      }
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 });
 
@@ -1730,12 +2076,13 @@ describe("TaskProgressTracker", () => {
 
     // Even with 10 rapid deltas while sendCard is in-flight, only ONE sendCard is called.
     expect(sent).toHaveLength(1);
-    expect(tracker.hasMessage("task-1")).toBe(false);
-    expect(sent[0]?.title).toBe("正在执行 · pi");
-    expect(sent[0]?.body).toContain("**目标**\n实现流式进度卡片");
-    expect(sent[0]?.body).toContain("💭 思考过程");
-    expect(sent[0]?.body).not.toContain("⚙️ 执行步骤");
-    expect(sent[0]?.body).not.toContain("📤 实时输出");
+    expect(tracker.hasMessage("task-1")).toBe(true);
+    expect(sent[0]?.title).toBe("正在处理 · 代码助手");
+    expect(sent[0]?.body).toContain("**任务**\n实现流式进度卡片");
+    expect(sent[0]?.body).toContain("💭 思路");
+    expect(sent[0]?.body).toContain("已用时 0 秒");
+    expect(sent[0]?.body).not.toContain("⚙️ 正在做");
+    expect(sent[0]?.body).not.toContain("📤 现场进展");
 
     resolveCreate("om_stream_1");
     await Promise.resolve();
@@ -1750,13 +2097,14 @@ describe("TaskProgressTracker", () => {
     expect(updated).toHaveLength(1);
     expect(updated[0]?.messageId).toBe("om_stream_1");
     const body = updated[0]?.card.body ?? "";
-    expect(body).toContain("⚙️ 执行步骤");
+    expect(body).toContain("⚙️ 正在做");
     expect(body).not.toContain("步骤-1");
     expect(body).not.toContain("步骤-2");
     for (let i = 3; i <= 8; i += 1) {
       expect(body).toContain(`步骤-${i}`);
     }
     expect(body).toContain("输出-初始");
+    expect(body).toContain("已用时 2 秒");
 
     // Push massive multi-byte Chinese + emoji payloads and assert strict <= 2400B valid UTF-8
     for (let i = 0; i < 15; i += 1) {
@@ -1830,14 +2178,14 @@ describe("TaskProgressTracker", () => {
     await Promise.resolve();
     expect(updated).toHaveLength(1);
     expect(updated[0]?.messageId).toBe("om_block_1");
-    expect(updated[0]?.card.title).toBe("等待处理 · pi");
+    expect(updated[0]?.card.title).toBe("等你确认 · 代码助手");
     expect(updated[0]?.card.body).toContain("需要确认部署");
 
     // Resume clears block reason and updates back to running on next throttle tick
     tracker.onProgress(makeProgress({ taskId: "t-block", kind: "output", text: "deploying" }));
     await vi.advanceTimersByTimeAsync(1500);
     expect(updated).toHaveLength(2);
-    expect(updated[1]?.card.title).toBe("正在执行 · pi");
+    expect(updated[1]?.card.title).toBe("正在处理 · 代码助手");
     expect(updated[1]?.card.body).not.toContain("需要确认部署");
 
     // onExit clears any pending timer and immediately flushes terminal state
@@ -1850,12 +2198,114 @@ describe("TaskProgressTracker", () => {
     await Promise.resolve();
     expect(updated).toHaveLength(3);
     expect(updated[2]?.messageId).toBe("om_block_1");
-    expect(updated[2]?.card.title).toBe("执行失败 · pi");
+    expect(updated[2]?.card.title).toBe("遇到问题 · 代码助手");
     expect(updated[2]?.card.body).toContain("部署超时");
+    expect(updated[2]?.card.body).toContain("用时 ");
+    expect(updated[2]?.card.body).not.toContain("已用时 ");
+    expect(tracker.hasMessage("t-block")).toBe(true);
 
     // Advancing timer does not send a duplicate update after onExit
     await vi.advanceTimersByTimeAsync(5000);
     expect(updated).toHaveLength(3);
     tracker.close();
+  });
+
+  it("maps Chinese role names, formats elapsed durations, strips robotic headless prefixes, and defers headless card creation", async () => {
+    vi.useFakeTimers();
+    expect(workerRoleLabel("pi")).toBe("代码助手");
+    expect(workerRoleLabel("headless")).toBe("终端任务");
+    expect(workerRoleLabel("sedna")).toBe("浏览器助手");
+    expect(workerRoleLabel("herdr")).toBe("深度助手");
+    expect(workerRoleLabel("dreaming")).toBe("记忆整理");
+
+    expect(formatElapsed(-500)).toBe("0 秒");
+    expect(formatElapsed(12_400)).toBe("12 秒");
+    expect(formatElapsed(59_500)).toBe("1 分钟");
+    expect(formatElapsed(60_000)).toBe("1 分钟");
+    expect(formatElapsed(125_000)).toBe("2 分 5 秒");
+
+    const sent: LayeredCard[] = [];
+    const updated: Array<{ messageId: string; card: LayeredCard }> = [];
+    let sendSeq = 0;
+
+    const tracker = new TaskProgressTracker({
+      throttleMs: 1500,
+      headlessInitialDelayMs: 1200,
+      sendCard: async (card) => {
+        sent.push(card);
+        sendSeq += 1;
+        return `om_hd_${sendSeq}`;
+      },
+      updateCard: async (messageId, card) => {
+        updated.push({ messageId, card });
+      },
+    });
+
+    // 1. Fast headless task cancels deferred create -> 0 cards sent
+    tracker.onState(makeState({ taskId: "hd-fast", workerKind: "headless" }), "检查 Git 状态");
+    tracker.onProgress(makeProgress({ taskId: "hd-fast", workerKind: "headless", text: "clean" }));
+    await vi.advanceTimersByTimeAsync(800);
+    expect(sent).toHaveLength(0);
+    expect(tracker.hasMessage("hd-fast")).toBe(false);
+    tracker.onExit(makeExit({ taskId: "hd-fast", workerKind: "headless" }), "ok");
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(sent).toHaveLength(0);
+    expect(updated).toHaveLength(0);
+    expect(tracker.hasMessage("hd-fast")).toBe(false);
+
+    // 2. Slow headless task creates 1 card after delay, strips robotic prefix, updates in place
+    tracker.onState(makeState({ taskId: "hd-slow", workerKind: "headless" }), "运行全量测试");
+    tracker.onProgress(
+      makeProgress({ taskId: "hd-slow", workerKind: "headless", text: "running" }),
+    );
+    await vi.advanceTimersByTimeAsync(1199);
+    expect(sent).toHaveLength(0);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(sent).toHaveLength(1);
+    expect(sent[0]?.title).toBe("正在处理 · 终端任务");
+    expect(sent[0]?.body).toContain("已用时 1 秒");
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(tracker.hasMessage("hd-slow")).toBe(true);
+
+    await vi.advanceTimersByTimeAsync(64_000);
+    tracker.onExit(
+      makeExit({ taskId: "hd-slow", workerKind: "headless" }),
+      "Headless command completed (exit 0): 42 passed",
+    );
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(updated).toHaveLength(1);
+    expect(updated[0]?.card.title).toBe("已完成 · 终端任务");
+    expect(updated[0]?.card.body).toContain("**结果**\n42 passed");
+    expect(updated[0]?.card.body).not.toContain("Headless command completed");
+    expect(updated[0]?.card.body).toContain("用时 1 分 5 秒");
+    expect(tracker.hasMessage("hd-slow")).toBe(true);
+
+    // 3. onBlock during headless delay creates card immediately
+    tracker.onState(makeState({ taskId: "hd-block", workerKind: "headless" }), "清理目录");
+    tracker.onProgress(
+      makeProgress({ taskId: "hd-block", workerKind: "headless", text: "scanning" }),
+    );
+    tracker.onBlock(makeBlock({ taskId: "hd-block", workerKind: "headless", reason: "确认删除" }));
+    expect(sent).toHaveLength(2);
+    expect(sent[1]?.title).toBe("等你确认 · 终端任务");
+    expect(sent[1]?.body).toContain("**等待原因**\n确认删除");
+
+    // 4. Failed sendCard clears createPromise so hasMessage() returns false
+    const failingTracker = new TaskProgressTracker({
+      sendCard: async () => undefined,
+      updateCard: async () => {},
+    });
+    failingTracker.onState(makeState({ taskId: "no-id", workerKind: "sedna" }), "打开页面");
+    failingTracker.onProgress(
+      makeProgress({ taskId: "no-id", workerKind: "sedna", text: "loading" }),
+    );
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(failingTracker.hasMessage("no-id")).toBe(false);
+
+    tracker.close();
+    failingTracker.close();
   });
 });
