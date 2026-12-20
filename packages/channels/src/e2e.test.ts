@@ -5,10 +5,10 @@ import os from "node:os";
 import path from "node:path";
 import { MemoryStore, MemoryWriteBoundError, WriteBudgetTracker } from "@pa/memory";
 import type { LayeredCard, ProgressEvent, SocketEvent } from "@pa/protocol";
-import { CalmGuard, ThinRouter } from "@pa/router";
+import { CalmGuard, type RouterModelBackend, ThinRouter } from "@pa/router";
 import { SocketBusClient, TaskSupervisor } from "@pa/supervisor";
 import { type ExecFn, SednaRunner, SednaWorker } from "@pa/workers";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   createCliRuntime,
   findDreamRunFromExit,
@@ -1962,6 +1962,100 @@ describe("End-to-End Pipeline (CLI/Router -> T2 Socket -> SednaWorker -> handOff
       if (fs.existsSync(daemonSock)) {
         fs.rmSync(daemonSock, { force: true });
       }
+    }
+  });
+
+  it("pushes a synthesized dialogue message via handleWorkerCompletion after a worker completes", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pa-daemon-dialogue-e2e-"));
+    tempDirs.push(tmpDir);
+
+    const dataDir = path.join(tmpDir, "data");
+    const l0Dir = path.join(dataDir, "l0");
+    fs.mkdirSync(l0Dir, { recursive: true });
+    fs.writeFileSync(path.join(l0Dir, "identity.md"), "# Identity\nDialogue E2E", "utf8");
+    fs.writeFileSync(path.join(l0Dir, "profile.md"), "# Profile\nOwner: Test", "utf8");
+    fs.writeFileSync(path.join(l0Dir, "rules.md"), "# Rules\nKeep L0 safe.", "utf8");
+
+    const sockPath = path.join("/tmp", `pa-dialogue-${process.pid}-${Date.now()}.sock`);
+    const seenPrompts: string[] = [];
+    const backend: RouterModelBackend = {
+      async runTurn(ctx) {
+        seenPrompts.push(ctx.userMessage);
+        return {
+          text: ctx.userMessage.includes("run worker-completion-e2e")
+            ? "已完成并汇报：worker-completion-e2e"
+            : "?",
+        };
+      },
+    };
+
+    const runtime = await createDaemonRuntime({
+      dataDir,
+      socketPath: sockPath,
+      startImAdapters: false,
+      enableDreamScheduler: false,
+      enableCronScheduler: false,
+      workerCompletionCoalesceMs: 40,
+      routerBackend: backend,
+    });
+
+    const spy = vi.spyOn(runtime.router, "handleWorkerCompletion");
+    const replies: LayeredCard[] = [];
+
+    const waitForCondition = async (predicate: () => boolean, label: string) => {
+      const deadline = Date.now() + 4000;
+      while (Date.now() < deadline) {
+        if (predicate()) {
+          return;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 15));
+      }
+      throw new Error(`Timed out waiting for: ${label}`);
+    };
+
+    try {
+      runtime.supervisor.registerRunner("headless", {
+        async execute(spec) {
+          return {
+            taskId: spec.taskId,
+            workerKind: spec.workerKind,
+            status: "completed",
+            summary: "run worker-completion-e2e finished",
+            artifacts: [],
+            verification: { passed: true, evidence: "ok" },
+            fileTrails: [],
+            nextActions: [],
+          };
+        },
+      });
+
+      await runtime.handleInboundMessage(
+        {
+          id: crypto.randomUUID(),
+          channel: "telegram",
+          senderId: "u1",
+          text: "/dispatch headless run worker-completion-e2e",
+          receivedAt: new Date().toISOString(),
+        },
+        async (card) => {
+          replies.push(card);
+        },
+      );
+
+      await waitForCondition(
+        () =>
+          replies.some((c) => c.kind === "dialogue" && c.body.includes("worker-completion-e2e")),
+        "dialogue message pushed after worker completion",
+      );
+
+      expect(spy).toHaveBeenCalled();
+      const dialogueCards = replies.filter((c) => c.kind === "dialogue");
+      expect(dialogueCards).toHaveLength(1);
+      expect(dialogueCards[0]?.body).toContain("worker-completion-e2e");
+      expect(seenPrompts.some((p) => p.includes("后台任务完成通知"))).toBe(true);
+    } finally {
+      await runtime.stop();
+      expect(fs.existsSync(sockPath)).toBe(false);
     }
   });
 });

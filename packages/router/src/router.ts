@@ -829,6 +829,13 @@ function formatNeedInputBody(event: BlockEvent): string {
 
 const TASK_BODY_MAX_CHARS = 240;
 
+/**
+ * Minimum interval between two `inspect_worker` calls for the same taskId before
+ * a fresh snapshot is fetched again. Shorter intervals short-circuit to prevent
+ * outputTail spam while a worker is still running.
+ */
+const INSPECT_COOLDOWN_MS = 30_000;
+
 const INTERNAL_SUMMARY_PREFIXES: readonly RegExp[] = [
   // headless
   /^Headless command completed \(exit \d+\):\s*/i,
@@ -986,6 +993,17 @@ function capCallbackText(text: string, maxChars: number): string {
   return `${trimmed.slice(0, maxChars)}…`;
 }
 
+/**
+ * Content fingerprint for `inspect_worker` change detection: the number of recent
+ * events plus the output tail. When unchanged, repeated output tails are omitted.
+ */
+function inspectFingerprint(snapshot: {
+  recentEvents: readonly unknown[];
+  outputTail?: string;
+}): string {
+  return `${snapshot.recentEvents.length}:${snapshot.outputTail ?? ""}`;
+}
+
 function formatWorkerCompletionPrompt(updates: readonly WorkerCompletionUpdate[]): string {
   const header =
     updates.length === 1
@@ -1070,6 +1088,11 @@ export class ThinRouter {
     timestamp: string;
   }> = [];
   private readonly dispatchRecordIdByTaskId = new Map<string, string>();
+  private turnCounter = 0;
+  private readonly inspectState = new Map<
+    string,
+    { lastTurn: number; lastAt: number; lastFingerprint: string }
+  >();
 
   constructor(options: ThinRouterOptions) {
     this.memory = options.memory;
@@ -1689,7 +1712,11 @@ export class ThinRouter {
           });
         }
         this.turnDispatchedTaskIds.push(record.taskId);
-        return makeToolTextResult(record);
+        return makeToolTextResult({
+          ...record,
+          nextStep:
+            "Task dispatched asynchronously. End this turn now and reply to the user. Do NOT call inspect_worker to wait — completion is pushed automatically.",
+        });
       },
     });
 
@@ -1776,7 +1803,60 @@ export class ThinRouter {
         if (!this.supervisor) {
           throw new Error("TaskSupervisor is not configured on ThinRouter");
         }
-        const snapshot = await this.supervisor.inspectTask(params.taskId, params.tailLines ?? 30);
+        const taskId = params.taskId;
+        const now = Date.now();
+        const prior = this.inspectState.get(taskId);
+
+        // Layer 1: second inspect_worker call for the same taskId within one turn.
+        if (prior && prior.lastTurn === this.turnCounter) {
+          return makeToolTextResult({
+            taskId,
+            throttled: true,
+            reason: "already_inspected_this_turn",
+            message:
+              "Already inspected this task in this turn. Reply concisely and wait for the automatic completion push.",
+          });
+        }
+
+        // Layer 2: cooldown window (< 30s since last inspection for this taskId).
+        if (prior && now - prior.lastAt < INSPECT_COOLDOWN_MS) {
+          return makeToolTextResult({
+            taskId,
+            throttled: true,
+            reason: "cooldown",
+            retryAfterMs: INSPECT_COOLDOWN_MS - (now - prior.lastAt),
+            message:
+              "Inspect cooldown active for this task. Wait for the automatic completion push instead of polling.",
+          });
+        }
+
+        const snapshot = await this.supervisor.inspectTask(taskId, params.tailLines ?? 30);
+
+        // Layer 3: content fingerprint change detection — omit duplicate outputTail.
+        const fingerprint = inspectFingerprint(snapshot);
+        if (prior && prior.lastFingerprint === fingerprint) {
+          this.inspectState.set(taskId, {
+            lastTurn: this.turnCounter,
+            lastAt: now,
+            lastFingerprint: fingerprint,
+          });
+          return makeToolTextResult({
+            taskId: snapshot.taskId,
+            status: snapshot.status,
+            unchanged: true,
+            recentEventCount: snapshot.recentEvents.length,
+            recentMessageCount: snapshot.recentMessages.length,
+            truncated: snapshot.truncated,
+            message:
+              "No new output since the last inspection. Reply concisely and wait for the automatic completion push.",
+          });
+        }
+
+        this.inspectState.set(taskId, {
+          lastTurn: this.turnCounter,
+          lastAt: now,
+          lastFingerprint: fingerprint,
+        });
         return makeToolTextResult(snapshot);
       },
     });
@@ -1871,6 +1951,7 @@ export class ThinRouter {
     this.turnDispatchedTaskIds.length = 0;
     this.turnDispatchedRecordIds.length = 0;
     this.activeTurnCount += 1;
+    this.turnCounter += 1;
 
     const startedAt = Date.now();
     const systemPromptPrefix = this.buildSystemPromptPrefix();

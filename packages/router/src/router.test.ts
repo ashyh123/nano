@@ -853,6 +853,112 @@ describe("ThinRouter", () => {
     await supervisor.waitForTask("task-comms-1");
   });
 
+  it("throttles inspect_worker: same-turn repeat, cooldown window, and unchanged fingerprint", async () => {
+    let inspectorOutput = "line-1\nline-2";
+    let releaseInspect!: () => void;
+    const inspectHold = new Promise<void>((resolve) => {
+      releaseInspect = resolve;
+    });
+
+    supervisor.registerRunner("pi", {
+      async execute(spec, ctx) {
+        ctx.registerInspector(() => inspectorOutput);
+        await inspectHold;
+        return {
+          taskId: spec.taskId,
+          workerKind: "pi",
+          status: "completed",
+          summary: "Inspect throttle done",
+          artifacts: [],
+          verification: { passed: true, evidence: "ok" },
+          fileTrails: [],
+          nextActions: [],
+        };
+      },
+    });
+
+    await supervisor.dispatch({
+      taskId: "task-inspect-throttle",
+      workerKind: "pi",
+      goal: "Inspect throttle task",
+      instructions: "Stay running while inspected",
+    });
+
+    const router = new ThinRouter({
+      memory,
+      supervisor,
+      backend: { runTurn: async () => ({ text: "ok" }) },
+    });
+    const inspectTool = router.createRouterTools().find((t) => t.name === "inspect_worker");
+    if (!inspectTool) {
+      throw new Error("Expected inspect_worker tool to be registered");
+    }
+
+    const exec = (callId: string, tailLines?: number) =>
+      inspectTool.execute(
+        callId,
+        { taskId: "task-inspect-throttle", ...(tailLines ? { tailLines } : {}) },
+        undefined,
+        undefined,
+        {} as never,
+      );
+
+    type InspectDetails = {
+      taskId?: string;
+      status?: string;
+      outputTail?: string;
+      throttled?: boolean;
+      reason?: string;
+      unchanged?: boolean;
+    };
+    const detailsOf = (res: { details: unknown }): InspectDetails => res.details as InspectDetails;
+
+    const nowSpy = vi.spyOn(Date, "now");
+    let nowMs = 1_700_000_000_000;
+    nowSpy.mockImplementation(() => nowMs);
+
+    try {
+      // 1. First call returns the full snapshot (no throttling, no unchanged flag).
+      const firstDetails = detailsOf(await exec("insp-1", 20));
+      expect(firstDetails.unchanged).toBeUndefined();
+      expect(firstDetails.throttled).toBeUndefined();
+      expect(firstDetails.outputTail).toContain("line-2");
+
+      // 2. Second call within the same turn is short-circuited and leaks no outputTail.
+      const sameTurnDetails = detailsOf(await exec("insp-2", 20));
+      expect(sameTurnDetails.throttled).toBe(true);
+      expect(sameTurnDetails.reason).toBe("already_inspected_this_turn");
+      expect(sameTurnDetails.outputTail).toBeUndefined();
+
+      // 3. A new turn clears the same-turn marker, but the cooldown still applies.
+      await router.handleMessage("ping");
+      nowMs += 10_000;
+      const cooldownDetails = detailsOf(await exec("insp-3", 20));
+      expect(cooldownDetails.throttled).toBe(true);
+      expect(cooldownDetails.reason).toBe("cooldown");
+      expect(cooldownDetails.outputTail).toBeUndefined();
+
+      // 4. Cooldown expired but content unchanged -> unchanged: true, outputTail omitted.
+      nowMs += 30_000;
+      const unchangedDetails = detailsOf(await exec("insp-4", 20));
+      expect(unchangedDetails.unchanged).toBe(true);
+      expect(unchangedDetails.outputTail).toBeUndefined();
+      expect(unchangedDetails.throttled).toBeUndefined();
+
+      // 5. New turn + changed outputTail -> full snapshot again.
+      await router.handleMessage("ping-2");
+      inspectorOutput = "line-1\nline-2\nline-3";
+      nowMs += 31_000;
+      const changedDetails = detailsOf(await exec("insp-5", 20));
+      expect(changedDetails.unchanged).toBeUndefined();
+      expect(changedDetails.outputTail).toContain("line-3");
+    } finally {
+      nowSpy.mockRestore();
+      releaseInspect();
+      await supervisor.waitForTask("task-inspect-throttle");
+    }
+  });
+
   it("auto-answers need_input from L1 slots (key or choice match) and escalates on miss with numbered choices", async () => {
     memory.l1.slots.setSlot("timezone", "Asia/Tokyo", "profile");
     memory.l1.slots.setSlot("pkg_tooling", "pnpm", "repo");
