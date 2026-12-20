@@ -14,6 +14,7 @@ const DEFAULT_MAX_OUTPUT_CHARS = 32_768;
 const DEFAULT_TIMEOUT_MS = 120_000;
 const EXEC_FILE_MAX_BUFFER_BYTES = 10 * 1024 * 1024;
 const EVIDENCE_TAIL_LINES = 40;
+const EVIDENCE_MAX_CHARS = 1200;
 
 export interface HeadlessWorkerOptions {
   exec?: ExecFn;
@@ -52,6 +53,13 @@ function formatApprovalDetail(spec: ParsedCommandSpec): string {
     return `${spec.command} ${spec.args.join(" ")}`;
   }
   return spec.command;
+}
+
+function clampEvidence(text: string, maxChars: number): string {
+  if (text.length <= maxChars) {
+    return text;
+  }
+  return `${text.slice(0, maxChars)}\n…(${text.length - maxChars} chars truncated)`;
 }
 
 function runWithExecFile(
@@ -309,8 +317,9 @@ export class HeadlessWorker implements WorkerRunner {
           : `Headless command failed (exit ${runResult.exitCode}): ${spec.goal}`;
 
     const tailEvidence = sliceTailLines(combinedOutput, EVIDENCE_TAIL_LINES);
+    const clampedEvidence = clampEvidence(tailEvidence, EVIDENCE_MAX_CHARS);
     const evidence =
-      tailEvidence ||
+      clampedEvidence ||
       (passed ? "Command exited with code 0" : `Command exited with code ${runResult.exitCode}`);
 
     const artifacts = fileTrails.map((trail) => ({
