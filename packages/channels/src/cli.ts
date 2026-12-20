@@ -31,7 +31,11 @@ import {
   CalmGuard,
   createDeepSeekDreamPatchGenerator,
   hasConfiguredLlmKey,
+  presentTaskProgress,
+  type RouterModelBackend,
+  type SupervisorExitOutcome,
   ThinRouter,
+  type WorkerCompletionUpdate,
 } from "@pa/router";
 import {
   defaultSocketPath,
@@ -129,6 +133,154 @@ const PROGRESS_ICONS: Record<ProgressKind, string> = {
   status: "ℹ️",
 };
 
+export const DEFAULT_WORKER_COMPLETION_COALESCE_MS = 350;
+
+const RAW_EXIT_TASK_TITLES: ReadonlySet<string> = new Set([
+  "任务完成",
+  "任务失败",
+  "等你确认",
+  "进行中",
+]);
+
+const SUPPRESSED_PROVENANCE_TITLES: ReadonlySet<string> = new Set([
+  "Memory Provenance",
+  "Worker Receipt Provenance",
+  "已记录",
+]);
+
+function isRawExitOrReceiptCard(card: LayeredCard): boolean {
+  if (card.kind === "memory" && SUPPRESSED_PROVENANCE_TITLES.has(card.title)) {
+    return true;
+  }
+  return card.kind === "task" && Boolean(card.taskId) && RAW_EXIT_TASK_TITLES.has(card.title);
+}
+
+export function computeExitReason(event: ExitEvent): string {
+  const summaryPart = event.receipt?.summary?.trim();
+  const evidencePart = event.receipt?.verification.evidence?.trim();
+  return summaryPart && evidencePart && summaryPart !== evidencePart
+    ? `${summaryPart} | ${evidencePart}`
+    : summaryPart || evidencePart || event.stderr?.trim() || `exitCode=${event.exitCode}`;
+}
+
+export function buildWorkerCompletionUpdate(
+  event: ExitEvent,
+  outcome: SupervisorExitOutcome,
+  exitReason: string,
+  goal?: string,
+): WorkerCompletionUpdate {
+  const artifacts = event.receipt?.artifacts.map((artifact) =>
+    artifact.description.trim()
+      ? `${artifact.location} — ${artifact.description.trim()}`
+      : artifact.location,
+  );
+  return {
+    taskId: event.taskId,
+    workerKind: event.workerKind,
+    ...(goal && goal.trim().length > 0 ? { goal: goal.trim() } : {}),
+    outcome,
+    durationMs: event.durationMs,
+    summary: event.receipt?.summary ?? exitReason,
+    ...(event.receipt?.verification.evidence
+      ? { evidence: event.receipt.verification.evidence }
+      : {}),
+    ...(event.stderr?.trim() ? { stderr: event.stderr } : {}),
+    ...(event.receipt?.fileTrails ? { fileTrails: event.receipt.fileTrails } : {}),
+    ...(artifacts && artifacts.length > 0 ? { artifacts } : {}),
+    ...(event.receipt?.nextActions && event.receipt.nextActions.length > 0
+      ? { nextActions: event.receipt.nextActions }
+      : {}),
+  };
+}
+
+export function buildWorkerCompletionFallbackCard(update: WorkerCompletionUpdate): LayeredCard {
+  const statusForReceipt =
+    update.outcome === "completed"
+      ? "completed"
+      : update.outcome === "blocked"
+        ? "blocked"
+        : "failed";
+  const progress = presentTaskProgress({
+    status: statusForReceipt,
+    verification: {
+      passed: update.outcome === "completed",
+      evidence: update.evidence ?? update.stderr,
+    },
+    fileTrails: update.fileTrails ?? [],
+    summary: update.summary,
+  });
+  return LayeredCardSchema.parse({
+    id: randomUUID(),
+    kind: "task",
+    title: progress.title,
+    body: progress.body,
+    taskId: update.taskId,
+    status: statusForReceipt,
+    provenance: [],
+    createdAt: new Date().toISOString(),
+  });
+}
+
+export interface WorkerCompletionCoalescer<TTarget> {
+  enqueue: (target: TTarget, update: WorkerCompletionUpdate) => void;
+  close: () => void;
+}
+
+export function createWorkerCompletionCoalescer<TTarget>(options: {
+  coalesceMs?: number;
+  onFlush: (target: TTarget, batch: WorkerCompletionUpdate[]) => Promise<void>;
+}): WorkerCompletionCoalescer<TTarget> {
+  const coalesceMs = Math.max(0, options.coalesceMs ?? DEFAULT_WORKER_COMPLETION_COALESCE_MS);
+  const buffers = new Map<
+    TTarget,
+    { updates: WorkerCompletionUpdate[]; timer: ReturnType<typeof setTimeout> }
+  >();
+  let closed = false;
+
+  const flush = (target: TTarget): void => {
+    if (closed) {
+      return;
+    }
+    const entry = buffers.get(target);
+    if (!entry) {
+      return;
+    }
+    clearTimeout(entry.timer);
+    buffers.delete(target);
+    if (entry.updates.length === 0) {
+      return;
+    }
+    void options.onFlush(target, entry.updates);
+  };
+
+  return {
+    enqueue(target, update) {
+      if (closed) {
+        return;
+      }
+      const existing = buffers.get(target);
+      if (existing) {
+        existing.updates.push(update);
+        return;
+      }
+      const timer = setTimeout(() => {
+        flush(target);
+      }, coalesceMs);
+      if (typeof timer.unref === "function") {
+        timer.unref();
+      }
+      buffers.set(target, { updates: [update], timer });
+    },
+    close() {
+      closed = true;
+      for (const entry of buffers.values()) {
+        clearTimeout(entry.timer);
+      }
+      buffers.clear();
+    },
+  };
+}
+
 export interface CliChannelOptions {
   dataDir?: string;
   dbPath?: string;
@@ -139,6 +291,9 @@ export interface CliChannelOptions {
   onProgress?: (event: ProgressEvent) => void;
   enableDreamScheduler?: boolean;
   enableCronScheduler?: boolean;
+  enableWorkerCompletionCallback?: boolean;
+  workerCompletionCoalesceMs?: number;
+  routerBackend?: RouterModelBackend;
   dreamGenerator?: DreamPatchGenerator;
   calmGuard?: CalmGuard;
 }
@@ -629,11 +784,18 @@ export async function createCliRuntime(options: CliChannelOptions = {}): Promise
 
   const calmGuard = options.calmGuard ?? new CalmGuard();
   let dreamScheduler!: DreamScheduler;
+  let suppressRawExitDepth = 0;
+  const forwardedRouterCardIds = new Set<string>();
+
+  const canRunWorkerCompletionCallback = (): boolean =>
+    Boolean(options.enableWorkerCompletionCallback ?? true) &&
+    (Boolean(options.routerBackend) || hasConfiguredLlmKey());
 
   const sessionDir = path.join(dataDir, "sessions");
   const router = new ThinRouter({
     memory,
     supervisor,
+    ...(options.routerBackend ? { backend: options.routerBackend } : {}),
     sessionDir,
     persistSession: true,
     calmGuard,
@@ -642,7 +804,59 @@ export async function createCliRuntime(options: CliChannelOptions = {}): Promise
       dreamScheduler?.recordUserActivity();
     },
     onCard: (card) => {
+      if (suppressRawExitDepth > 0 && isRawExitOrReceiptCard(card)) {
+        return;
+      }
+      if (card.kind === "dialogue" && !card.body.trim()) {
+        return;
+      }
+      forwardedRouterCardIds.add(card.id);
+      if (forwardedRouterCardIds.size > 200) {
+        const oldest = forwardedRouterCardIds.values().next().value;
+        if (oldest !== undefined) {
+          forwardedRouterCardIds.delete(oldest);
+        }
+      }
       void channel.sendCard(card);
+    },
+  });
+
+  const completionCoalescer = createWorkerCompletionCoalescer<"cli">({
+    coalesceMs: options.workerCompletionCoalesceMs,
+    onFlush: async (_target, batch) => {
+      const sendFallback = async (): Promise<void> => {
+        for (const update of batch) {
+          try {
+            await channel.sendCard(buildWorkerCompletionFallbackCard(update));
+          } catch {
+            // Best-effort fallback delivery.
+          }
+        }
+      };
+
+      try {
+        const result = await router.handleWorkerCompletion(batch);
+        if (!result?.reply.trim()) {
+          await sendFallback();
+          return;
+        }
+        for (const card of result.cards) {
+          if (card.kind === "memory" && SUPPRESSED_PROVENANCE_TITLES.has(card.title)) {
+            continue;
+          }
+          if (forwardedRouterCardIds.has(card.id)) {
+            forwardedRouterCardIds.delete(card.id);
+            continue;
+          }
+          try {
+            await channel.sendCard(card);
+          } catch {
+            // Best-effort card delivery.
+          }
+        }
+      } catch {
+        await sendFallback();
+      }
     },
   });
 
@@ -713,7 +927,7 @@ export async function createCliRuntime(options: CliChannelOptions = {}): Promise
 
     if (job.actionKind === "router_prompt") {
       const payload = CliCronRouterPromptPayloadSchema.parse(rawPayload);
-      if (!hasConfiguredLlmKey()) {
+      if (!options.routerBackend && !hasConfiguredLlmKey()) {
         await channel.sendCard(
           makeSystemCard(
             `Cron Skipped (${job.name})`,
@@ -790,16 +1004,15 @@ export async function createCliRuntime(options: CliChannelOptions = {}): Promise
       return;
     }
     if (event.type === "exit") {
-      const taskStatus = supervisor.getTask(event.taskId)?.status;
+      const taskRecord = supervisor.getTask(event.taskId);
+      const taskStatus = taskRecord?.status;
+      const taskGoal = taskRecord?.goal;
       const outcome = mapExitEventToRouteOutcome(event, taskStatus);
       const originalSpec = dispatchedSpecs.get(event.taskId);
       dispatchedSpecs.delete(event.taskId);
-      const summaryPart = event.receipt?.summary?.trim();
-      const evidencePart = event.receipt?.verification.evidence?.trim();
-      const exitReason =
-        summaryPart && evidencePart && summaryPart !== evidencePart
-          ? `${summaryPart} | ${evidencePart}`
-          : summaryPart || evidencePart || event.stderr?.trim() || `exitCode=${event.exitCode}`;
+      const exitReason = computeExitReason(event);
+      const callbackEnabled =
+        canRunWorkerCompletionCallback() && outcome !== "cancelled" && outcome !== "interrupted";
       router.recordSupervisorExit(event.taskId, outcome, {
         workerKind: event.workerKind,
         latencyMs: event.durationMs,
@@ -839,11 +1052,21 @@ export async function createCliRuntime(options: CliChannelOptions = {}): Promise
         (event.receipt.verification.passed || originalSpec !== undefined)
       ) {
         const receipt = event.receipt;
-        void router
-          .verifyReceiptWithRework(
+        if (callbackEnabled) {
+          suppressRawExitDepth += 1;
+        }
+        let verifyPromise: ReturnType<typeof router.verifyReceiptWithRework>;
+        try {
+          verifyPromise = router.verifyReceiptWithRework(
             receipt,
             originalSpec && !receipt.verification.passed ? { originalSpec } : undefined,
-          )
+          );
+        } finally {
+          if (callbackEnabled) {
+            suppressRawExitDepth -= 1;
+          }
+        }
+        void verifyPromise
           .then((res) => {
             if (res.reworkTaskId && originalSpec) {
               dispatchedSpecs.set(res.reworkTaskId, {
@@ -851,8 +1074,26 @@ export async function createCliRuntime(options: CliChannelOptions = {}): Promise
                 taskId: res.reworkTaskId,
               });
             }
+            const isReworking =
+              res.needsRework && Boolean(res.reworkTaskId || res.reworkMessageSent);
+            if (isReworking) {
+              return;
+            }
+            if (callbackEnabled) {
+              completionCoalescer.enqueue(
+                "cli",
+                buildWorkerCompletionUpdate(event, outcome, exitReason, taskGoal),
+              );
+            }
           })
           .catch((err) => {
+            if (callbackEnabled) {
+              completionCoalescer.enqueue(
+                "cli",
+                buildWorkerCompletionUpdate(event, outcome, exitReason, taskGoal),
+              );
+              return;
+            }
             void channel.sendCard(
               makeSystemCard(
                 "Receipt Verification Error",
@@ -860,6 +1101,13 @@ export async function createCliRuntime(options: CliChannelOptions = {}): Promise
               ),
             );
           });
+        return;
+      }
+      if (callbackEnabled) {
+        completionCoalescer.enqueue(
+          "cli",
+          buildWorkerCompletionUpdate(event, outcome, exitReason, taskGoal),
+        );
         return;
       }
     }
@@ -1423,7 +1671,7 @@ export async function createCliRuntime(options: CliChannelOptions = {}): Promise
       return true;
     }
 
-    if (!hasConfiguredLlmKey()) {
+    if (!options.routerBackend && !hasConfiguredLlmKey()) {
       await channel.sendCard(
         makeSystemCard(
           "No LLM API Key Configured",
@@ -1444,6 +1692,7 @@ export async function createCliRuntime(options: CliChannelOptions = {}): Promise
   }
 
   async function close(): Promise<void> {
+    completionCoalescer.close();
     cronScheduler.stop();
     dreamScheduler.stop();
     await router.dispose();

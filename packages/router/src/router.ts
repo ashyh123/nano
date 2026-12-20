@@ -229,6 +229,12 @@ export interface RouterTurnContext {
   l0?: L0CoreResult;
   zoneB?: RenderDreamedZoneBResult;
   tools: ToolDefinition[];
+  /**
+   * Optional full toolset registered on initial `AgentSession` creation so
+   * per-turn tool restriction (e.g. `worker_callback`) can switch active tools
+   * via `setActiveToolsByName` and restore the full set afterward.
+   */
+  registeredTools?: ToolDefinition[];
   memory: MemoryStore;
   supervisor?: TaskSupervisor;
 }
@@ -282,6 +288,20 @@ export interface DreamCompletionResult {
 }
 
 export type SupervisorExitOutcome = RouteOutcome | "cancelled" | "interrupted";
+
+export interface WorkerCompletionUpdate {
+  taskId: string;
+  workerKind: WorkerKind;
+  goal?: string;
+  outcome: SupervisorExitOutcome;
+  durationMs?: number;
+  summary: string;
+  evidence?: string;
+  stderr?: string;
+  fileTrails?: Array<{ path: string; changeType: string }>;
+  artifacts?: string[];
+  nextActions?: string[];
+}
 
 export interface RecordSupervisorExitOptions {
   workerKind?: WorkerKind;
@@ -510,7 +530,7 @@ export class PiRouterModelBackend implements RouterModelBackend {
       ...(model ? { model } : {}),
       thinkingLevel,
       noTools: "builtin",
-      customTools: ctx.tools,
+      customTools: ctx.registeredTools ?? ctx.tools,
       resourceLoader,
       sessionManager: this.createSessionManager(),
     });
@@ -521,9 +541,24 @@ export class PiRouterModelBackend implements RouterModelBackend {
 
   async runTurn(ctx: RouterTurnContext): Promise<RouterModelResponse> {
     const session = await this.ensureSession(ctx);
-    await session.prompt(ctx.userMessage);
-    const text = session.getLastAssistantText() ?? "";
-    return { text };
+    const previousActiveTools = session.getActiveToolNames();
+    const desiredToolNames = ctx.tools.map((t) => t.name);
+    const needsToolSwitch =
+      desiredToolNames.length !== previousActiveTools.length ||
+      desiredToolNames.some((name, idx) => name !== previousActiveTools[idx]);
+
+    if (needsToolSwitch) {
+      session.setActiveToolsByName(desiredToolNames);
+    }
+    try {
+      await session.prompt(ctx.userMessage);
+      const text = session.getLastAssistantText() ?? "";
+      return { text };
+    } finally {
+      if (needsToolSwitch) {
+        session.setActiveToolsByName(previousActiveTools);
+      }
+    }
   }
 
   async resetSession(): Promise<void> {
@@ -927,6 +962,83 @@ export function presentTaskProgress(receipt: {
 
   const reason = firstMeaningful(receipt.summary, receipt.verification.evidence) || "正在处理中";
   return { title: "进行中", body: truncateTaskBody(`${reason}${fileNote}`) };
+}
+
+const WORKER_CALLBACK_TOOL_NAMES: ReadonlySet<string> = new Set([
+  "memory_recall",
+  "obelisk_search",
+  "ledger_search",
+  "ledger_drilldown",
+  "inspect_worker",
+  "dream_status",
+]);
+
+const WORKER_CALLBACK_EVIDENCE_MAX_CHARS = 1600;
+const WORKER_CALLBACK_STDERR_MAX_CHARS = 600;
+const WORKER_CALLBACK_MAX_FILE_TRAILS = 10;
+const WORKER_CALLBACK_MAX_ARTIFACTS = 5;
+
+function capCallbackText(text: string, maxChars: number): string {
+  const trimmed = text.trim();
+  if (trimmed.length <= maxChars) {
+    return trimmed;
+  }
+  return `${trimmed.slice(0, maxChars)}…`;
+}
+
+function formatWorkerCompletionPrompt(updates: readonly WorkerCompletionUpdate[]): string {
+  const header =
+    updates.length === 1
+      ? "[后台任务完成通知 / Worker Completion Callback]"
+      : `[后台任务批量完成通知 (${updates.length} 项) / Worker Completion Callback]`;
+
+  const instructions = [
+    "请直接向用户自然地汇报以下后台任务结果，使用简洁、口语化的中文（如果用户上下文是英文则匹配其语言）。",
+    "要求：",
+    "- 直接说清结果、关键发现或改动；不要输出原始 JSON、内部术语（worker、receipt 等）或工具名，除非排查问题需要否则不要堆砌原始 taskId。",
+    "- 如果任务失败、超时、被取消或被中断，请清楚说明原因，并询问用户是否需要重试或调整方案。",
+    "- 如果有多项任务完成，请合并为一条条理清晰的回复覆盖全部任务。",
+    "- 如需补充上下文，仅可使用只读工具查询记忆或任务状态，不要再次派发任务或向 worker 发消息。",
+  ].join("\n");
+
+  const blocks = updates.map((u, idx) => {
+    const lines: string[] = [`### Task ${idx + 1}`];
+    if (u.goal?.trim()) {
+      lines.push(`- Goal: ${u.goal.trim()}`);
+    }
+    lines.push(`- Worker: ${u.workerKind}`);
+    lines.push(`- Outcome: ${u.outcome}`);
+    if (u.durationMs !== undefined && Number.isFinite(u.durationMs) && u.durationMs >= 0) {
+      lines.push(`- Duration: ${formatDuration(u.durationMs)}`);
+    }
+    lines.push(`- Summary: ${u.summary.trim() || u.outcome}`);
+    if (u.evidence?.trim()) {
+      lines.push(`- Evidence:\n${capCallbackText(u.evidence, WORKER_CALLBACK_EVIDENCE_MAX_CHARS)}`);
+    }
+    if (u.outcome === "failed" && u.stderr?.trim()) {
+      lines.push(`- Stderr:\n${capCallbackText(u.stderr, WORKER_CALLBACK_STDERR_MAX_CHARS)}`);
+    }
+    if (u.fileTrails && u.fileTrails.length > 0) {
+      const trails = u.fileTrails
+        .slice(0, WORKER_CALLBACK_MAX_FILE_TRAILS)
+        .map((t) => `${t.path} (${t.changeType})`);
+      const extraCount = u.fileTrails.length - trails.length;
+      lines.push(`- Files: ${trails.join(", ")}${extraCount > 0 ? ` (+${extraCount} more)` : ""}`);
+    }
+    if (u.artifacts && u.artifacts.length > 0) {
+      const arts = u.artifacts.slice(0, WORKER_CALLBACK_MAX_ARTIFACTS);
+      const extraCount = u.artifacts.length - arts.length;
+      lines.push(
+        `- Artifacts: ${arts.join(", ")}${extraCount > 0 ? ` (+${extraCount} more)` : ""}`,
+      );
+    }
+    if (u.nextActions && u.nextActions.length > 0) {
+      lines.push(`- NextActions: ${u.nextActions.join("; ")}`);
+    }
+    return lines.join("\n");
+  });
+
+  return [header, "", instructions, "", ...blocks].join("\n");
 }
 
 export class ThinRouter {
@@ -1684,6 +1796,19 @@ export class ThinRouter {
     ];
   }
 
+  private consumePendingWorkerUpdates(taskIds: readonly string[]): void {
+    if (taskIds.length === 0 || this.pendingWorkerUpdates.length === 0) {
+      return;
+    }
+    const consumed = new Set(taskIds);
+    for (let i = this.pendingWorkerUpdates.length - 1; i >= 0; i -= 1) {
+      const entry = this.pendingWorkerUpdates[i];
+      if (entry && consumed.has(entry.taskId)) {
+        this.pendingWorkerUpdates.splice(i, 1);
+      }
+    }
+  }
+
   /**
    * Handles a user message via Fast Triage or worker dispatch.
    * Serializes overlapping turns so per-turn state is never clobbered.
@@ -1694,7 +1819,50 @@ export class ThinRouter {
     return next;
   }
 
-  private async runSerializedTurn(userMessage: string): Promise<RouterTurnResult> {
+  /**
+   * Synthesizes one or more completed background worker receipts into a natural
+   * dialogue reply using a restricted read-only toolset (no dispatch/message/write
+   * tools) serialized on the same `turnQueue` as `handleMessage`.
+   */
+  handleWorkerCompletion(updates: WorkerCompletionUpdate[]): Promise<RouterTurnResult | null> {
+    if (updates.length === 0) {
+      return Promise.resolve(null);
+    }
+    const prompt = formatWorkerCompletionPrompt(updates);
+    const consumedTaskIds = updates.map((u) => u.taskId);
+    const primaryTaskId = updates[0]?.taskId;
+    const promptSummary = (
+      updates.length === 1
+        ? updates[0]?.goal?.trim() ||
+          updates[0]?.summary.trim() ||
+          `worker_callback:${primaryTaskId}`
+        : `worker_callback:${updates.length} tasks`
+    ).slice(0, 200);
+
+    const next = this.turnQueue.then(() =>
+      this.runSerializedTurn(prompt, {
+        mode: "worker_callback",
+        consumedTaskIds,
+        primaryTaskId,
+        promptSummary,
+      }),
+    );
+    this.turnQueue = next.catch(() => {});
+    return next;
+  }
+
+  private async runSerializedTurn(
+    userMessage: string,
+    options?: {
+      mode?: "user" | "worker_callback";
+      consumedTaskIds?: string[];
+      primaryTaskId?: string;
+      promptSummary?: string;
+    },
+  ): Promise<RouterTurnResult> {
+    const mode = options?.mode ?? "user";
+    const isWorkerCallback = mode === "worker_callback";
+
     this.onActivity?.();
     this.refreshMemorySnapshotIfIdle();
     this.writeBudgetTracker.resetTurn();
@@ -1708,8 +1876,14 @@ export class ThinRouter {
     const systemPromptPrefix = this.buildSystemPromptPrefix();
     const { assembled, zoneB } = this.assembleBudgetedSystemPrompt();
     const systemPrompt = assembled.text;
-    const tools = this.createRouterTools();
+    const allTools = this.createRouterTools();
+    const tools = isWorkerCallback
+      ? allTools.filter((tool) => WORKER_CALLBACK_TOOL_NAMES.has(tool.name))
+      : allTools;
 
+    if (options?.consumedTaskIds && options.consumedTaskIds.length > 0) {
+      this.consumePendingWorkerUpdates(options.consumedTaskIds);
+    }
     const drainedUpdates = this.pendingWorkerUpdates.splice(0, this.pendingWorkerUpdates.length);
     const modelUserMessage =
       drainedUpdates.length === 0
@@ -1732,6 +1906,7 @@ export class ThinRouter {
         l0: this.l0Snapshot,
         zoneB,
         tools,
+        ...(isWorkerCallback ? { registeredTools: allTools } : {}),
         memory: this.memory,
         supervisor: this.supervisor,
       });
@@ -1751,9 +1926,14 @@ export class ThinRouter {
         this.memory.routing.record({
           sessionId: this.sessionId,
           channel: this.channel,
-          promptSummary: userMessage,
+          promptSummary: options?.promptSummary ?? userMessage,
           routeType: "fast_triage",
-          reason: err instanceof Error ? err.message.slice(0, 120) : "turn_error",
+          ...(isWorkerCallback ? { taskId: options?.primaryTaskId } : {}),
+          reason: isWorkerCallback
+            ? "worker_completion_callback"
+            : err instanceof Error
+              ? err.message.slice(0, 120)
+              : "turn_error",
           outcome: "failed",
           latencyMs: turnLatencyMs,
         });
@@ -1797,27 +1977,40 @@ export class ThinRouter {
     );
 
     if (this.turnDispatchedRecordIds.length === 0) {
-      const routeType: RouteType =
-        dispatchedTaskIds.length > 0
-          ? "worker_dispatch"
-          : this.turnUsedMemoryRecall
-            ? "memory_recall"
-            : "fast_triage";
-      this.memory.routing.record({
-        sessionId: this.sessionId,
-        channel: this.channel,
-        promptSummary: userMessage,
-        routeType,
-        taskId: dispatchedTaskIds[0],
-        reason:
-          routeType === "worker_dispatch"
-            ? "worker_dispatch_turn"
-            : routeType === "memory_recall"
-              ? "memory_recall_turn"
-              : "fast_triage_reply",
-        outcome: "completed",
-        latencyMs,
-      });
+      if (isWorkerCallback) {
+        this.memory.routing.record({
+          sessionId: this.sessionId,
+          channel: this.channel,
+          promptSummary: options?.promptSummary ?? userMessage,
+          routeType: "fast_triage",
+          taskId: options?.primaryTaskId,
+          reason: "worker_completion_callback",
+          outcome: "completed",
+          latencyMs,
+        });
+      } else {
+        const routeType: RouteType =
+          dispatchedTaskIds.length > 0
+            ? "worker_dispatch"
+            : this.turnUsedMemoryRecall
+              ? "memory_recall"
+              : "fast_triage";
+        this.memory.routing.record({
+          sessionId: this.sessionId,
+          channel: this.channel,
+          promptSummary: userMessage,
+          routeType,
+          taskId: dispatchedTaskIds[0],
+          reason:
+            routeType === "worker_dispatch"
+              ? "worker_dispatch_turn"
+              : routeType === "memory_recall"
+                ? "memory_recall_turn"
+                : "fast_triage_reply",
+          outcome: "completed",
+          latencyMs,
+        });
+      }
     } else {
       for (const recId of this.turnDispatchedRecordIds) {
         const existing = this.memory.routing.getById(recId);

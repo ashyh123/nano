@@ -1,0 +1,382 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import type { AgentSession } from "@mariozechner/pi-coding-agent";
+import { MemoryStore } from "@pa/memory";
+import type { LayeredCard } from "@pa/protocol";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  PiRouterModelBackend,
+  type RouterModelBackend,
+  type RouterTurnContext,
+  ThinRouter,
+  type WorkerCompletionUpdate,
+} from "../index.js";
+
+function createTempDir(prefix: string): string {
+  return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+}
+
+describe("ThinRouter.handleWorkerCompletion", () => {
+  let tmpDir: string;
+  let memory: MemoryStore;
+
+  beforeEach(() => {
+    tmpDir = createTempDir("pa-router-callback-test-");
+    const l0Dir = path.join(tmpDir, "l0");
+    fs.mkdirSync(l0Dir, { recursive: true });
+    fs.writeFileSync(path.join(l0Dir, "identity.md"), "# Identity\nNano Router", "utf8");
+    fs.writeFileSync(path.join(l0Dir, "profile.md"), "# Profile\nOwner: Test User", "utf8");
+    fs.writeFileSync(path.join(l0Dir, "rules.md"), "# Rules\nKeep L0 immutable.", "utf8");
+
+    memory = new MemoryStore({
+      dbPath: path.join(tmpDir, "memory.db"),
+      l0Dir,
+    });
+  });
+
+  afterEach(() => {
+    memory.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  it("returns null for an empty updates array without invoking the backend", async () => {
+    const runTurn = vi.fn<RouterModelBackend["runTurn"]>();
+    const onCard = vi.fn();
+    const router = new ThinRouter({ memory, backend: { runTurn }, onCard });
+
+    const result = await router.handleWorkerCompletion([]);
+
+    expect(result).toBeNull();
+    expect(runTurn).not.toHaveBeenCalled();
+    expect(onCard).not.toHaveBeenCalled();
+  });
+
+  it("serializes on turnQueue, synthesizes a dialogue card, records routing, and dedupes pendingWorkerUpdates", async () => {
+    const events: string[] = [];
+    const seenMessages: string[] = [];
+    const cards: LayeredCard[] = [];
+    let releaseFirstTurn!: () => void;
+
+    const backend: RouterModelBackend = {
+      async runTurn(ctx) {
+        seenMessages.push(ctx.userMessage);
+        if (ctx.userMessage.startsWith("user-1")) {
+          events.push("user-1:start");
+          await new Promise<void>((resolve) => {
+            releaseFirstTurn = resolve;
+          });
+          events.push("user-1:end");
+          return { text: "First reply" };
+        }
+        if (ctx.userMessage.includes("后台任务完成通知")) {
+          events.push("callback:start");
+          events.push("callback:end");
+          return { text: "代码审查完成了，没有发现阻塞问题。" };
+        }
+        events.push("user-2:start");
+        events.push("user-2:end");
+        return { text: "Second reply" };
+      },
+    };
+
+    const router = new ThinRouter({
+      memory,
+      backend,
+      onCard: (card) => cards.push(card),
+    });
+
+    const p1 = router.handleMessage("user-1");
+    await vi.waitFor(() => {
+      expect(events).toEqual(["user-1:start"]);
+    });
+
+    // Record exits WHILE user-1 is actively running (after user-1 drained pendingWorkerUpdates)
+    router.recordSupervisorExit("task-cb-1", "completed", {
+      workerKind: "pi",
+      reason: "Review completed cleanly",
+    });
+    router.recordSupervisorExit("task-other-2", "failed", {
+      workerKind: "headless",
+      reason: "Lint failed",
+    });
+
+    const pCallback = router.handleWorkerCompletion([
+      {
+        taskId: "task-cb-1",
+        workerKind: "pi",
+        goal: "Review router callback diff",
+        outcome: "completed",
+        durationMs: 4200,
+        summary: "Reviewed diff with no blockers",
+        evidence: "All 12 assertions passed in router suite.",
+        fileTrails: [{ path: "packages/router/src/router.ts", changeType: "modified" }],
+        artifacts: ["reports/review.md"],
+        nextActions: ["Merge when ready"],
+      },
+    ]);
+    const p2 = router.handleMessage("user-2");
+
+    releaseFirstTurn();
+
+    const [r1, rCb, r2] = await Promise.all([p1, pCallback, p2]);
+    expect(r1.reply).toBe("First reply");
+    expect(seenMessages[0]).toBe("user-1");
+    expect(rCb).not.toBeNull();
+    expect(rCb?.reply).toBe("代码审查完成了，没有发现阻塞问题。");
+    expect(rCb?.cards).toHaveLength(1);
+    expect(rCb?.cards[0]?.kind).toBe("dialogue");
+    expect(rCb?.cards[0]?.body).toBe("代码审查完成了，没有发现阻塞问题。");
+    expect(r2.reply).toBe("Second reply");
+
+    expect(events).toEqual([
+      "user-1:start",
+      "user-1:end",
+      "callback:start",
+      "callback:end",
+      "user-2:start",
+      "user-2:end",
+    ]);
+
+    // Callback prompt includes synthesized details and does not repeat task-cb-1 under [Background Worker Updates]
+    const callbackPrompt = seenMessages[1] ?? "";
+    expect(callbackPrompt).toContain("Review router callback diff");
+    expect(callbackPrompt).toContain("Reviewed diff with no blockers");
+    expect(callbackPrompt).toContain("All 12 assertions passed in router suite.");
+    expect(callbackPrompt).toContain("packages/router/src/router.ts (modified)");
+    expect(callbackPrompt).toContain("reports/review.md");
+    expect(callbackPrompt).toContain("Merge when ready");
+    expect(callbackPrompt).not.toContain("task-cb-1 [pi]");
+    // Unrelated update is still drained and preserved once
+    expect(callbackPrompt).toContain("task-other-2 [headless] failed: Lint failed");
+
+    // Subsequent user turn does not repeat task-cb-1 or task-other-2
+    expect(seenMessages[2]).toBe("user-2");
+
+    // Routing record matches worker_completion_callback contract
+    const records = memory.routing.listRecent(10);
+    const cbRecord = records.find((r) => r.reason === "worker_completion_callback");
+    expect(cbRecord).toBeDefined();
+    expect(cbRecord?.routeType).toBe("fast_triage");
+    expect(cbRecord?.taskId).toBe("task-cb-1");
+    expect(cbRecord?.outcome).toBe("completed");
+  });
+
+  it("restricts ctx.tools to read-only tools and excludes dispatch_worker/message_worker/write tools", async () => {
+    let callbackToolNames: string[] = [];
+    let registeredToolNames: string[] = [];
+    let userToolNames: string[] = [];
+
+    const backend: RouterModelBackend = {
+      async runTurn(ctx) {
+        if (ctx.userMessage.includes("Worker Completion Callback")) {
+          callbackToolNames = ctx.tools.map((t) => t.name);
+          registeredToolNames = (ctx.registeredTools ?? []).map((t) => t.name);
+          return { text: "已汇报结果" };
+        }
+        userToolNames = ctx.tools.map((t) => t.name);
+        return { text: "正常回复" };
+      },
+    };
+
+    const router = new ThinRouter({ memory, backend });
+
+    await router.handleWorkerCompletion([
+      {
+        taskId: "task-guard-1",
+        workerKind: "headless",
+        outcome: "completed",
+        summary: "Checks passed",
+      },
+    ]);
+    await router.handleMessage("hello");
+
+    expect(callbackToolNames.sort()).toEqual([
+      "dream_status",
+      "inspect_worker",
+      "ledger_drilldown",
+      "ledger_search",
+      "memory_recall",
+      "obelisk_search",
+    ]);
+    expect(callbackToolNames).not.toContain("dispatch_worker");
+    expect(callbackToolNames).not.toContain("message_worker");
+    expect(callbackToolNames).not.toContain("resume_blocked_task");
+    expect(callbackToolNames).not.toContain("memory_set_slot");
+    expect(callbackToolNames).not.toContain("memory_log_narrative");
+
+    expect(registeredToolNames).toContain("dispatch_worker");
+    expect(registeredToolNames).toContain("message_worker");
+    expect(userToolNames).toContain("dispatch_worker");
+    expect(userToolNames).toContain("message_worker");
+  });
+
+  it("emits Memory Provenance card during callback only when provenance is collected", async () => {
+    memory.l1.slots.setSlot("deploy_env", "staging", "test");
+    const backend: RouterModelBackend = {
+      async runTurn(ctx) {
+        const recall = ctx.tools.find((t) => t.name === "memory_recall");
+        if (recall) {
+          await recall.execute(
+            "call-1",
+            { query: "deploy_env" },
+            undefined,
+            undefined,
+            {} as never,
+          );
+        }
+        return { text: "部署已完成（staging 环境）。" };
+      },
+    };
+
+    const router = new ThinRouter({ memory, backend });
+    const result = await router.handleWorkerCompletion([
+      {
+        taskId: "task-prov-1",
+        workerKind: "headless",
+        outcome: "completed",
+        summary: "Deploy ok",
+      },
+    ]);
+
+    expect(result?.cards.map((c) => c.kind)).toEqual(["dialogue", "memory"]);
+    expect(result?.cards[1]?.title).toBe("Memory Provenance");
+    expect(result?.cards[1]?.provenance.length).toBeGreaterThan(0);
+  });
+
+  it("batches multiple worker completions into one synthesized reply and caps oversized fields", async () => {
+    let capturedPrompt = "";
+    const backend: RouterModelBackend = {
+      async runTurn(ctx) {
+        capturedPrompt = ctx.userMessage;
+        return { text: "两个任务都处理完了：第一个已通过，第二个失败需要你确认是否重试。" };
+      },
+    };
+
+    const router = new ThinRouter({ memory, backend });
+    const longEvidence = "E".repeat(2000);
+    const longStderr = "S".repeat(900);
+    const updates: WorkerCompletionUpdate[] = [
+      {
+        taskId: "task-batch-1",
+        workerKind: "pi",
+        goal: "Refactor parser",
+        outcome: "completed",
+        summary: "Parser refactored cleanly",
+        evidence: longEvidence,
+        stderr: "should-not-appear-for-completed",
+        fileTrails: Array.from({ length: 13 }, (_, i) => ({
+          path: `src/file-${i + 1}.ts`,
+          changeType: "modified",
+        })),
+        artifacts: Array.from({ length: 7 }, (_, i) => `art-${i + 1}.log`),
+      },
+      {
+        taskId: "task-batch-2",
+        workerKind: "headless",
+        goal: "Run integration tests",
+        outcome: "failed",
+        summary: "Integration tests failed",
+        stderr: longStderr,
+        nextActions: ["Retry failed suite"],
+      },
+    ];
+
+    const result = await router.handleWorkerCompletion(updates);
+
+    expect(result?.cards).toHaveLength(1);
+    expect(result?.reply).toContain("两个任务都处理完了");
+    expect(capturedPrompt).toContain("批量完成通知 (2 项)");
+    expect(capturedPrompt).toContain("Refactor parser");
+    expect(capturedPrompt).toContain("Run integration tests");
+    expect(capturedPrompt).toContain("(+3 more)");
+    expect(capturedPrompt).toContain("(+2 more)");
+    expect(capturedPrompt).toContain("Retry failed suite");
+    expect(capturedPrompt).not.toContain("should-not-appear-for-completed");
+    expect(capturedPrompt).not.toContain("E".repeat(1601));
+    expect(capturedPrompt).toContain("E".repeat(1600));
+    expect(capturedPrompt).not.toContain("S".repeat(601));
+    expect(capturedPrompt).toContain("S".repeat(600));
+  });
+
+  it("records a failed routing entry when callback backend throws", async () => {
+    const backend: RouterModelBackend = {
+      async runTurn() {
+        throw new Error("llm down");
+      },
+    };
+
+    const router = new ThinRouter({ memory, backend });
+    await expect(
+      router.handleWorkerCompletion([
+        {
+          taskId: "task-err-1",
+          workerKind: "pi",
+          outcome: "completed",
+          summary: "Done",
+        },
+      ]),
+    ).rejects.toThrow("llm down");
+
+    const record = memory.routing.listRecent(5).find((r) => r.taskId === "task-err-1");
+    expect(record).toBeDefined();
+    expect(record?.routeType).toBe("fast_triage");
+    expect(record?.reason).toBe("worker_completion_callback");
+    expect(record?.outcome).toBe("failed");
+  });
+
+  it("switches active tools on reused PiRouterModelBackend session and restores them afterward", async () => {
+    let activeTools = ["memory_recall", "dispatch_worker", "message_worker", "dream_status"];
+    const calls: string[] = [];
+
+    const fakeSession = {
+      getActiveToolNames: () => [...activeTools],
+      setActiveToolsByName: (names: string[]) => {
+        activeTools = [...names];
+        calls.push(`set:${names.join(",")}`);
+      },
+      prompt: async () => {
+        calls.push(`prompt:${activeTools.join(",")}`);
+      },
+      getLastAssistantText: () => "synthesized",
+      dispose: () => {},
+    } as unknown as AgentSession;
+
+    const backend = new PiRouterModelBackend({ memory });
+    (backend as unknown as { activeSession: AgentSession }).activeSession = fakeSession;
+
+    const makeCtx = (toolNames: string[], shouldThrow = false): RouterTurnContext => ({
+      userMessage: shouldThrow ? "boom" : "cb",
+      systemPrompt: "sys",
+      systemPromptPrefix: "prefix",
+      tools: toolNames.map((name) => ({ name }) as RouterTurnContext["tools"][number]),
+      memory,
+    });
+
+    const resp = await backend.runTurn(makeCtx(["memory_recall", "dream_status"]));
+    expect(resp.text).toBe("synthesized");
+    expect(activeTools).toEqual([
+      "memory_recall",
+      "dispatch_worker",
+      "message_worker",
+      "dream_status",
+    ]);
+    expect(calls).toEqual([
+      "set:memory_recall,dream_status",
+      "prompt:memory_recall,dream_status",
+      "set:memory_recall,dispatch_worker,message_worker,dream_status",
+    ]);
+
+    // Verify restoration even when prompt throws
+    fakeSession.prompt = async () => {
+      throw new Error("prompt failed");
+    };
+    await expect(backend.runTurn(makeCtx(["memory_recall"]))).rejects.toThrow("prompt failed");
+    expect(activeTools).toEqual([
+      "memory_recall",
+      "dispatch_worker",
+      "message_worker",
+      "dream_status",
+    ]);
+  });
+});

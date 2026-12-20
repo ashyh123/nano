@@ -23,7 +23,9 @@ import {
   CalmGuard,
   createDeepSeekDreamPatchGenerator,
   hasConfiguredLlmKey,
+  type RouterModelBackend,
   ThinRouter,
+  type WorkerCompletionUpdate,
 } from "@pa/router";
 import { defaultSocketPath, HerdrAdapter, SocketBusClient, TaskSupervisor } from "@pa/supervisor";
 import {
@@ -40,6 +42,10 @@ import type {
   TelegramAdapterConfig,
 } from "./adapter.js";
 import {
+  buildWorkerCompletionFallbackCard,
+  buildWorkerCompletionUpdate,
+  computeExitReason,
+  createWorkerCompletionCoalescer,
   findDreamRunFromExit,
   formatCronJobsBody,
   formatDreamDiffBody,
@@ -110,6 +116,9 @@ export interface DaemonOptions {
   webhookSecret?: string;
   enableDreamScheduler?: boolean;
   enableCronScheduler?: boolean;
+  enableWorkerCompletionCallback?: boolean;
+  workerCompletionCoalesceMs?: number;
+  routerBackend?: RouterModelBackend;
   startImAdapters?: boolean;
   cronPollIntervalMs?: number;
   dreamGenerator?: DreamPatchGenerator;
@@ -403,7 +412,7 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
 
   function shouldSuppressExitCardOnIm(
     card: LayeredCard,
-    opts: { hadLiveCard: boolean; isFastHeadlessSuccess: boolean },
+    opts: { hadLiveCard: boolean; isFastHeadlessSuccess: boolean; callbackEnabled: boolean },
   ): boolean {
     if (isSuppressedImMemoryCard(card)) {
       return true;
@@ -416,7 +425,12 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
     if (hasTrackedLiveCard) {
       return true;
     }
-    if (opts.isFastHeadlessSuccess && card.status !== "failed" && card.status !== "blocked") {
+    if (
+      opts.callbackEnabled &&
+      opts.isFastHeadlessSuccess &&
+      card.status !== "failed" &&
+      card.status !== "blocked"
+    ) {
       return true;
     }
     return false;
@@ -427,6 +441,12 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
     await broadcastToIm(card);
   }
 
+  type ReplyTarget = (card: LayeredCard) => Promise<void>;
+  const taskReplyTargets = new Map<string, ReplyTarget>();
+  const canRunWorkerCompletionCallback = (): boolean =>
+    Boolean(options.enableWorkerCompletionCallback ?? true) &&
+    (Boolean(options.routerBackend) || hasConfiguredLlmKey());
+
   const calmGuard = options.calmGuard ?? new CalmGuard();
   let dreamScheduler!: DreamScheduler;
 
@@ -435,6 +455,7 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
   const router = new ThinRouter({
     memory,
     supervisor,
+    ...(options.routerBackend ? { backend: options.routerBackend } : {}),
     sessionDir,
     persistSession: true,
     calmGuard,
@@ -455,6 +476,88 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
       }
     },
   });
+
+  async function deliverWorkerCompletionBatch(
+    sendFn: ReplyTarget,
+    batch: WorkerCompletionUpdate[],
+  ): Promise<void> {
+    const sendFallback = async (): Promise<void> => {
+      for (const update of batch) {
+        const fallbackCard = buildWorkerCompletionFallbackCard(update);
+        options.onCard?.(fallbackCard);
+        try {
+          await sendFn(fallbackCard);
+        } catch (sendErr) {
+          log(
+            `[pa-daemon] worker completion fallback send error: ${sendErr instanceof Error ? sendErr.message : String(sendErr)}`,
+          );
+        }
+      }
+    };
+
+    try {
+      const result = await router.handleWorkerCompletion(batch);
+      if (!result?.reply.trim()) {
+        await sendFallback();
+        return;
+      }
+      for (const card of result.cards) {
+        if (isSuppressedImMemoryCard(card)) {
+          continue;
+        }
+        try {
+          await sendFn(card);
+        } catch (sendErr) {
+          log(
+            `[pa-daemon] worker completion send error: ${sendErr instanceof Error ? sendErr.message : String(sendErr)}`,
+          );
+        }
+      }
+    } catch (err) {
+      log(
+        `[pa-daemon] handleWorkerCompletion error: ${err instanceof Error ? err.message : String(err)}`,
+      );
+      await sendFallback();
+    }
+  }
+
+  const completionCoalescer = createWorkerCompletionCoalescer<ReplyTarget>({
+    coalesceMs: options.workerCompletionCoalesceMs,
+    onFlush: async (target, batch) => {
+      if (target !== broadcastToIm) {
+        await deliverWorkerCompletionBatch(target, batch);
+        return;
+      }
+      // Late-bind targets in case a fast worker exited before handleMessage/rework recorded its reply fn.
+      const grouped = new Map<ReplyTarget, WorkerCompletionUpdate[]>();
+      for (const update of batch) {
+        const lateTarget = taskReplyTargets.get(update.taskId);
+        if (lateTarget) {
+          taskReplyTargets.delete(update.taskId);
+        }
+        const resolved = lateTarget ?? broadcastToIm;
+        const list = grouped.get(resolved);
+        if (list) {
+          list.push(update);
+        } else {
+          grouped.set(resolved, [update]);
+        }
+      }
+      for (const [resolvedTarget, updates] of grouped) {
+        await deliverWorkerCompletionBatch(resolvedTarget, updates);
+      }
+    },
+  });
+
+  function enqueueExitCompletion(update: WorkerCompletionUpdate): void {
+    const bound = taskReplyTargets.get(update.taskId);
+    if (bound) {
+      taskReplyTargets.delete(update.taskId);
+      completionCoalescer.enqueue(bound, update);
+      return;
+    }
+    completionCoalescer.enqueue(broadcastToIm, update);
+  }
 
   const dispatchedSpecs = new Map<string, WorkerTaskSpec>();
 
@@ -1042,6 +1145,7 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
         return;
       }
       dispatchedSpecs.set(record.taskId, { ...parsed.spec, taskId: record.taskId });
+      taskReplyTargets.set(record.taskId, reply);
       await sendReply(
         LayeredCardSchema.parse({
           id: randomUUID(),
@@ -1057,7 +1161,7 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
       return;
     }
 
-    if (!hasConfiguredLlmKey()) {
+    if (!options.routerBackend && !hasConfiguredLlmKey()) {
       await sendReply(
         makeSystemCard(
           "No LLM API Key Configured",
@@ -1069,6 +1173,9 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
 
     try {
       const result = await router.handleMessage(line);
+      for (const taskId of result.dispatchedTaskIds) {
+        taskReplyTargets.set(taskId, reply);
+      }
       for (const card of result.cards) {
         if (isSuppressedImMemoryCard(card)) {
           continue;
@@ -1218,16 +1325,15 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
       return;
     }
     if (event.type === "exit") {
-      const taskStatus = supervisor.getTask(event.taskId)?.status;
+      const taskRecord = supervisor.getTask(event.taskId);
+      const taskStatus = taskRecord?.status;
+      const taskGoal = taskRecord?.goal;
       const outcome = mapExitEventToRouteOutcome(event, taskStatus);
       const originalSpec = dispatchedSpecs.get(event.taskId);
       dispatchedSpecs.delete(event.taskId);
-      const summaryPart = event.receipt?.summary?.trim();
-      const evidencePart = event.receipt?.verification.evidence?.trim();
-      const exitReason =
-        summaryPart && evidencePart && summaryPart !== evidencePart
-          ? `${summaryPart} | ${evidencePart}`
-          : summaryPart || evidencePart || event.stderr?.trim() || `exitCode=${event.exitCode}`;
+      const exitReason = computeExitReason(event);
+      const isCancelledOrInterrupted = outcome === "cancelled" || outcome === "interrupted";
+      const callbackEnabled = canRunWorkerCompletionCallback() && !isCancelledOrInterrupted;
       const hadLiveCard =
         event.workerKind !== "dreaming" && Boolean(progressTracker?.hasMessage(event.taskId));
       const isFastHeadlessSuccess =
@@ -1245,6 +1351,7 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
         reason: exitReason,
       });
       if (event.workerKind === "dreaming") {
+        taskReplyTargets.delete(event.taskId);
         const dreamRecord = findDreamRunFromExit(memory, event);
         if (dreamRecord) {
           const res = router.notifyDreamCompleted(dreamRecord);
@@ -1274,10 +1381,12 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
         }
         return;
       }
+      if (isCancelledOrInterrupted) {
+        taskReplyTargets.delete(event.taskId);
+      }
       if (
         event.receipt &&
-        outcome !== "cancelled" &&
-        outcome !== "interrupted" &&
+        !isCancelledOrInterrupted &&
         (event.receipt.verification.passed || originalSpec !== undefined)
       ) {
         const receipt = event.receipt;
@@ -1293,8 +1402,44 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
                 taskId: res.reworkTaskId,
               });
             }
+            const isReworking =
+              res.needsRework && Boolean(res.reworkTaskId || res.reworkMessageSent);
+            if (isReworking) {
+              const originTarget = taskReplyTargets.get(event.taskId);
+              if (res.reworkTaskId && originTarget) {
+                taskReplyTargets.set(res.reworkTaskId, originTarget);
+                taskReplyTargets.delete(event.taskId);
+              }
+              if (!callbackEnabled) {
+                for (const card of res.cards) {
+                  if (
+                    shouldSuppressExitCardOnIm(card, {
+                      hadLiveCard,
+                      isFastHeadlessSuccess,
+                      callbackEnabled,
+                    })
+                  ) {
+                    continue;
+                  }
+                  void broadcastToIm(card);
+                }
+              }
+              return;
+            }
+            if (callbackEnabled) {
+              enqueueExitCompletion(
+                buildWorkerCompletionUpdate(event, outcome, exitReason, taskGoal),
+              );
+              return;
+            }
             for (const card of res.cards) {
-              if (shouldSuppressExitCardOnIm(card, { hadLiveCard, isFastHeadlessSuccess })) {
+              if (
+                shouldSuppressExitCardOnIm(card, {
+                  hadLiveCard,
+                  isFastHeadlessSuccess,
+                  callbackEnabled,
+                })
+              ) {
                 continue;
               }
               void broadcastToIm(card);
@@ -1304,12 +1449,27 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
             log(
               `[pa-daemon] verifyReceiptWithRework error: ${err instanceof Error ? err.message : String(err)}`,
             );
+            if (callbackEnabled) {
+              enqueueExitCompletion(
+                buildWorkerCompletionUpdate(event, outcome, exitReason, taskGoal),
+              );
+            }
           });
+        return;
+      }
+      if (callbackEnabled) {
+        enqueueExitCompletion(buildWorkerCompletionUpdate(event, outcome, exitReason, taskGoal));
         return;
       }
       const exitCards = router.socketEventToCards(event);
       for (const card of exitCards) {
-        if (shouldSuppressExitCardOnIm(card, { hadLiveCard, isFastHeadlessSuccess })) {
+        if (
+          shouldSuppressExitCardOnIm(card, {
+            hadLiveCard,
+            isFastHeadlessSuccess,
+            callbackEnabled,
+          })
+        ) {
           continue;
         }
         void broadcastToIm(card);
@@ -1354,6 +1514,8 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
       return stopPromise;
     }
     stopPromise = (async () => {
+      completionCoalescer.close();
+      taskReplyTargets.clear();
       progressTracker?.close();
       cronScheduler.stop();
       dreamScheduler.stop();
