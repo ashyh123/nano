@@ -46,7 +46,7 @@ import {
   type WorkerKind,
   type WorkerTaskSpec,
 } from "@pa/protocol";
-import type { TaskRecord, TaskSupervisor } from "@pa/supervisor";
+import { detectDaemonSelfTermination, type TaskRecord, type TaskSupervisor } from "@pa/supervisor";
 import { CalmGuard } from "./calm-guard.js";
 
 export const ENV_LLM_API_KEYS = [
@@ -1616,7 +1616,7 @@ export class ThinRouter {
       name: "dispatch_worker",
       label: "Dispatch Worker",
       description:
-        "Dispatch an asynchronous background worker task via TaskSupervisor (pi: isolated coding/research worktree for natural-language goals; headless: stateless audits/scripts/builds as a literal shell command only, e.g. 'git status', NEVER natural language; sedna: browser automation; herdr: interactive panes via headless herdr server — use agy for Gemini (Antigravity CLI), codex, or devin; avoid legacy gemini CLI unless GEMINI_API_KEY/GOOGLE_CLOUD_PROJECT is set; dreaming: nightly memory consolidation into Zone B).",
+        "Dispatch an asynchronous background worker task via TaskSupervisor (pi: isolated coding/research worktree for natural-language goals; headless: stateless audits/scripts/builds as a literal shell command only, e.g. 'git status', NEVER natural language; sedna: browser automation; herdr: interactive panes via headless herdr server — use agy for Gemini (Antigravity CLI), codex, or devin; avoid legacy gemini CLI unless GEMINI_API_KEY/GOOGLE_CLOUD_PROJECT is set; dreaming: nightly memory consolidation into Zone B). NEVER kill/pkill/restart pa-daemon from a worker; ask the user to restart it externally.",
       parameters: Type.Object({
         taskId: Type.Optional(Type.String()),
         workerKind: Type.Union([
@@ -1647,6 +1647,30 @@ export class ThinRouter {
         }
         const taskId = params.taskId ?? `task-${randomUUID().slice(0, 8)}`;
         const workerKind = params.workerKind as WorkerKind;
+        if (workerKind === "headless") {
+          const selfTerm = detectDaemonSelfTermination(params.instructions);
+          if (selfTerm.blocked) {
+            const routingEntry = this.memory.routing.record({
+              sessionId: this.sessionId,
+              channel: this.channel,
+              promptSummary: params.goal,
+              routeType: "worker_dispatch",
+              workerKind,
+              taskId,
+              reason: selfTerm.reason ?? "self_termination_blocked",
+              outcome: "blocked",
+            });
+            this.turnDispatchedRecordIds.push(routingEntry.id);
+            return makeToolTextResult({
+              error: "SELF_TERMINATION_BLOCKED",
+              taskId,
+              workerKind,
+              reason: selfTerm.reason,
+              message:
+                "Cannot kill or restart pa-daemon from a worker because the worker runs inside pa-daemon and would terminate itself. Tell the user the build is ready and ask them to restart pa-daemon externally.",
+            });
+          }
+        }
         const circuit = this.calm.checkCircuit(workerKind);
         if (circuit.open) {
           const routingEntry = this.memory.routing.record({

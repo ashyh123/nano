@@ -1224,6 +1224,55 @@ describe("HeadlessWorker", () => {
     }
   });
 
+  it("blocks pa-daemon self-termination commands even in permissive approval mode", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pa-headless-selfterm-"));
+    const markerFile = path.join(tmpDir, "executed.marker");
+
+    try {
+      const worker = new HeadlessWorker({
+        exec: async () => ({ exitCode: 0, stdout: "", stderr: "" }),
+        approvalConfig: { mode: "permissive" },
+      });
+
+      const pidCtx = makeCtx({ taskId: "hl-selfterm-pid" });
+      const pidReceipt = await worker.execute(
+        {
+          taskId: "hl-selfterm-pid",
+          workerKind: "headless",
+          goal: "Kill current daemon PID",
+          instructions: `touch "${markerFile}" && kill ${process.pid}`,
+          cwd: tmpDir,
+        },
+        pidCtx.ctx,
+      );
+      expect(pidReceipt.status).toBe("failed");
+      expect(pidReceipt.verification.passed).toBe(false);
+      expect(pidReceipt.summary).toContain("Blocked self-termination");
+      expect(pidReceipt.verification.evidence).toContain(String(process.pid));
+      expect(pidCtx.blocks).toHaveLength(0);
+      expect(fs.existsSync(markerFile)).toBe(false);
+
+      const pkillCtx = makeCtx({ taskId: "hl-selfterm-pkill" });
+      const pkillReceipt = await worker.execute(
+        {
+          taskId: "hl-selfterm-pkill",
+          workerKind: "headless",
+          goal: "Restart daemon",
+          instructions: `touch "${markerFile}" && pkill -f dist/daemon.js`,
+          cwd: tmpDir,
+        },
+        pkillCtx.ctx,
+      );
+      expect(pkillReceipt.status).toBe("failed");
+      expect(pkillReceipt.verification.passed).toBe(false);
+      expect(pkillReceipt.summary).toContain("Blocked self-termination");
+      expect(pkillCtx.blocks).toHaveLength(0);
+      expect(fs.existsSync(markerFile)).toBe(false);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
   it("cancels execution cleanly on timeoutMs and AbortSignal", async () => {
     const worker = new HeadlessWorker({
       exec: async () => ({ exitCode: 0, stdout: "false\n", stderr: "" }),

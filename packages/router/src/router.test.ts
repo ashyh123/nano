@@ -2224,4 +2224,43 @@ describe("ThinRouter", () => {
     expect(cards).toEqual([]);
     expect(onCard).not.toHaveBeenCalled();
   });
+
+  it("blocks headless dispatch_worker commands that target pa-daemon without dispatching", async () => {
+    const dispatchSpy = vi.spyOn(supervisor, "dispatch");
+    let toolDetails: { error?: string; workerKind?: string; taskId?: string } | undefined;
+
+    const backend: RouterModelBackend = {
+      async runTurn(ctx) {
+        const dispatchTool = ctx.tools.find((t) => t.name === "dispatch_worker");
+        if (!dispatchTool) {
+          throw new Error("Expected dispatch_worker tool to be registered");
+        }
+        const res = await dispatchTool.execute(
+          "call-selfterm",
+          {
+            taskId: "task-selfterm-blocked",
+            workerKind: "headless",
+            goal: "Restart pa-daemon",
+            instructions: "pkill -f pa-daemon",
+          },
+          undefined,
+          undefined,
+          {} as never,
+        );
+        toolDetails = res.details as { error?: string; workerKind?: string; taskId?: string };
+        return { text: "Cannot restart daemon from worker." };
+      },
+    };
+
+    const router = new ThinRouter({ memory, supervisor, backend });
+    await router.handleMessage("Restart daemon");
+
+    expect(dispatchSpy).not.toHaveBeenCalled();
+    expect(toolDetails?.error).toBe("SELF_TERMINATION_BLOCKED");
+    expect(toolDetails?.workerKind).toBe("headless");
+    expect(toolDetails?.taskId).toBe("task-selfterm-blocked");
+
+    const record = memory.routing.listRecent(5).find((r) => r.taskId === "task-selfterm-blocked");
+    expect(record?.outcome).toBe("blocked");
+  });
 });

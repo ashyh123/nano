@@ -6,7 +6,11 @@ import { promisify } from "node:util";
 import { L3Ledger, openMemoryDb } from "@pa/memory";
 import type { SocketEvent } from "@pa/protocol";
 import { afterEach, describe, expect, it } from "vitest";
-import { evaluateActionRisk, requestApprovalIfNeeded } from "./approval.js";
+import {
+  detectDaemonSelfTermination,
+  evaluateActionRisk,
+  requestApprovalIfNeeded,
+} from "./approval.js";
 import { DurableTaskStore } from "./durable-store.js";
 import { createWorktree, removeWorktree } from "./git-worktree.js";
 import { HerdrAdapter } from "./herdr-adapter.js";
@@ -901,6 +905,41 @@ describe("approval guardrails", () => {
     } finally {
       await client.close();
       await supervisor.stop();
+    }
+  });
+
+  it("detects and blocks commands that kill or restart pa-daemon while allowing safe inspection and unrelated PIDs", () => {
+    const selfPid = 42424;
+    const blockedCommands = [
+      `kill ${selfPid}`,
+      `kill -TERM ${selfPid}`,
+      "kill -9 $PPID",
+      `kill -TERM $${""}{PPID}`,
+      'pkill -f "packages/channels/dist/daemon.js"',
+      "kill $(pgrep -f pa-daemon)",
+      "killall node",
+      "pkill -f node",
+      `node -e "process.kill(${selfPid})"`,
+      `python3 -c "import os; os.kill(${selfPid}, 15)"`,
+      "launchctl stop com.nano.pa-daemon",
+    ];
+    for (const cmd of blockedCommands) {
+      const result = detectDaemonSelfTermination(cmd, { selfPid });
+      expect(result.blocked, `expected "${cmd}" to be blocked`).toBe(true);
+      expect(result.reason).toBeTruthy();
+    }
+
+    const allowedCommands = [
+      "ps aux | grep daemon.js",
+      "pgrep -f pa-daemon",
+      "pnpm build && pnpm test",
+      "kill 999999",
+      "pkill -f unrelated-script.py",
+      "",
+    ];
+    for (const cmd of allowedCommands) {
+      const result = detectDaemonSelfTermination(cmd, { selfPid });
+      expect(result.blocked, `expected "${cmd}" to be allowed`).toBe(false);
     }
   });
 });

@@ -19,6 +19,80 @@ export interface ApprovalPolicyConfig {
   mode: "strict" | "balanced" | "permissive";
 }
 
+export interface SelfTerminationCheckResult {
+  blocked: boolean;
+  reason?: string;
+}
+
+const KILL_PRIMITIVE_RE = /(?:^|[\s;&|(`])(?:\/(?:usr\/)?bin\/)?(?:kill|pkill|killall)\b/i;
+const LAUNCHCTL_STOP_RE = /\blaunchctl\s+(?:stop|unload|kickstart|bootout)\b/i;
+const PPID_TARGET_RE = /(?:^|[\s"'])\$\{?PPID\}?(?=$|[\s"'|;&)])/;
+const DAEMON_NAME_TARGET_RE =
+  /(?:pa-daemon|packages\/channels\/dist\/daemon(?:\.js)?|dist\/daemon\.js|\bdaemon\.js\b)/i;
+const INDISCRIMINATE_NODE_KILL_RE =
+  /(?:^|[\s;&|(`])(?:\/(?:usr\/)?bin\/)?(?:pkill|killall)\b[^\n;|&]*\bnode\b/i;
+
+/**
+ * Pure guardrail detecting shell or inline-script commands that would kill or
+ * restart the current `pa-daemon` process (including its parent PID or all
+ * `node` processes). Read-only checks (`ps`, `pgrep`) and unrelated PIDs pass.
+ */
+export function detectDaemonSelfTermination(
+  command: string,
+  options?: { selfPid?: number },
+): SelfTerminationCheckResult {
+  const trimmed = command.trim();
+  if (trimmed.length === 0) {
+    return { blocked: false };
+  }
+
+  const selfPid = options?.selfPid ?? process.pid;
+  const inlineKillRe = new RegExp(`\\b(?:process|os)\\.kill\\s*\\(\\s*${selfPid}\\b`);
+  if (inlineKillRe.test(trimmed)) {
+    return {
+      blocked: true,
+      reason: `Inline process/os.kill targeting current pa-daemon PID ${selfPid}`,
+    };
+  }
+
+  const hasKillPrimitive = KILL_PRIMITIVE_RE.test(trimmed) || LAUNCHCTL_STOP_RE.test(trimmed);
+  if (!hasKillPrimitive) {
+    return { blocked: false };
+  }
+
+  const selfPidTokenRe = new RegExp(`(?:^|[\\s,;])(${selfPid})(?=$|[\\s;|&),])`);
+  if (selfPidTokenRe.test(trimmed)) {
+    return {
+      blocked: true,
+      reason: `Blocked self-termination: command sends a signal to current pa-daemon PID ${selfPid}`,
+    };
+  }
+
+  if (PPID_TARGET_RE.test(trimmed)) {
+    return {
+      blocked: true,
+      reason: "Blocked self-termination: command targets parent daemon via $PPID",
+    };
+  }
+
+  if (DAEMON_NAME_TARGET_RE.test(trimmed)) {
+    return {
+      blocked: true,
+      reason: "Blocked self-termination: command terminates pa-daemon / daemon.js",
+    };
+  }
+
+  if (INDISCRIMINATE_NODE_KILL_RE.test(trimmed)) {
+    return {
+      blocked: true,
+      reason:
+        "Blocked self-termination: indiscriminate pkill/killall of node processes would terminate pa-daemon",
+    };
+  }
+
+  return { blocked: false };
+}
+
 const DEFAULT_POLICY: ApprovalPolicyConfig = { mode: "balanced" };
 
 const HIGH_RISK_BASH_PATTERNS: Array<{ pattern: RegExp; reason: string }> = [

@@ -2,6 +2,7 @@ import { execFile, spawn } from "node:child_process";
 import { type WorkerDoneReceipt, WorkerDoneReceiptSchema, type WorkerTaskSpec } from "@pa/protocol";
 import {
   type ApprovalPolicyConfig,
+  detectDaemonSelfTermination,
   requestApprovalIfNeeded,
   type WorkerContext,
   type WorkerRunner,
@@ -254,9 +255,29 @@ export class HeadlessWorker implements WorkerRunner {
       });
     }
 
+    const approvalDetail = formatApprovalDetail(parsed);
+    const selfTerm = detectDaemonSelfTermination(approvalDetail);
+    if (selfTerm.blocked) {
+      return WorkerDoneReceiptSchema.parse({
+        taskId: spec.taskId,
+        workerKind: "headless",
+        status: "failed",
+        summary: `Blocked self-termination of pa-daemon: ${spec.goal}`,
+        artifacts: [],
+        verification: {
+          passed: false,
+          evidence:
+            selfTerm.reason ?? "Cannot kill or restart parent pa-daemon process from a worker.",
+        },
+        fileTrails: [],
+        nextActions: [
+          "Ask the user to restart pa-daemon externally instead of terminating the parent daemon from a worker.",
+        ],
+      });
+    }
+
     ctx.emitState("starting", `Preparing headless command in ${workdir}`);
 
-    const approvalDetail = formatApprovalDetail(parsed);
     const approval = await requestApprovalIfNeeded(
       ctx,
       {
