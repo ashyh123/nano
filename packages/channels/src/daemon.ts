@@ -23,6 +23,7 @@ import {
   CalmGuard,
   createDeepSeekDreamPatchGenerator,
   hasConfiguredLlmKey,
+  type RouterImageAttachment,
   type RouterModelBackend,
   ThinRouter,
   type WorkerCompletionUpdate,
@@ -210,6 +211,35 @@ function extractChatId(message: ChannelInboundMessage): string | undefined {
   return typeof chatId === "string" && chatId.length > 0 ? chatId : undefined;
 }
 
+function extractInboundImages(message: ChannelInboundMessage): RouterImageAttachment[] {
+  const raw = message.metadata?.images;
+  if (!Array.isArray(raw)) {
+    return [];
+  }
+  const images: RouterImageAttachment[] = [];
+  for (const item of raw) {
+    if (typeof item !== "object" || item === null || Array.isArray(item)) {
+      continue;
+    }
+    const candidate = item as Record<string, unknown>;
+    if (
+      typeof candidate.mimeType !== "string" ||
+      candidate.mimeType.length === 0 ||
+      typeof candidate.data !== "string" ||
+      candidate.data.length === 0
+    ) {
+      continue;
+    }
+    images.push({
+      mimeType: candidate.mimeType,
+      data: candidate.data,
+      ...(typeof candidate.localPath === "string" ? { localPath: candidate.localPath } : {}),
+      ...(typeof candidate.name === "string" ? { name: candidate.name } : {}),
+    });
+  }
+  return images;
+}
+
 function extractFeishuChatId(message: ChannelInboundMessage): string | undefined {
   const metadataChatId = extractChatId(message);
   if (metadataChatId) {
@@ -370,6 +400,7 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
         defaultReceiveId: feishuOpts.defaultReceiveId,
         receiveIdType: feishuOpts.receiveIdType,
         apiBaseUrl: feishuOpts.apiBaseUrl,
+        mediaDir: path.join(dataDir, "feishu-media"),
         wsClientFactory: feishuOpts.wsClientFactory,
         onError: (ctx, err) => {
           log(
@@ -781,7 +812,8 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
   ): Promise<void> {
     dreamScheduler.recordUserActivity();
     const line = message.text.trim();
-    if (!line) {
+    const images = extractInboundImages(message);
+    if (!line && images.length === 0) {
       return;
     }
 
@@ -1254,7 +1286,9 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
         ...(feishuReceiveId ? { feishuReceiveId } : {}),
         boundTaskIds,
       };
-      const result = await runOnRouterQueue(ctx, () => router.handleMessage(line));
+      const result = await runOnRouterQueue(ctx, () =>
+        router.handleMessage(line, images.length > 0 ? { images } : undefined),
+      );
       for (const taskId of result.dispatchedTaskIds) {
         if (boundTaskIds.has(taskId)) {
           continue;

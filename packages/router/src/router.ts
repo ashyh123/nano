@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type { ThinkingLevel } from "@mariozechner/pi-agent-core";
-import { type Api, type Model, Type } from "@mariozechner/pi-ai";
+import { type Api, type ImageContent, type Model, Type } from "@mariozechner/pi-ai";
 import {
   type AgentSession,
   AuthStorage,
@@ -223,8 +223,16 @@ export function hasConfiguredLlmKey(
   return false;
 }
 
+export interface RouterImageAttachment {
+  mimeType: string;
+  data: string;
+  localPath?: string;
+  name?: string;
+}
+
 export interface RouterTurnContext {
   userMessage: string;
+  images?: RouterImageAttachment[];
   systemPrompt: string;
   systemPromptPrefix: string;
   l0?: L0CoreResult;
@@ -383,6 +391,61 @@ export interface PiRouterModelBackendOptions {
   persistSession?: boolean;
   memory?: MemoryStore;
   onCompactionComplete?: (result: RecordCompactionResult) => void;
+}
+
+function formatAttachedImagesBlock(images: readonly RouterImageAttachment[]): string[] {
+  return [
+    "[Attached Images]",
+    ...images.map((img) => {
+      const label = img.localPath?.trim() || img.name?.trim();
+      return label ? `- ${label} (${img.mimeType})` : `- ${img.mimeType}`;
+    }),
+  ];
+}
+
+function isVisionUnsupportedError(err: unknown): boolean {
+  if (err instanceof Error && err.name === "AbortError") {
+    return false;
+  }
+  const message =
+    err instanceof Error
+      ? err.message
+      : typeof err === "string"
+        ? err
+        : typeof err === "object" &&
+            err !== null &&
+            "message" in err &&
+            typeof err.message === "string"
+          ? err.message
+          : "";
+  if (message.length === 0) {
+    return false;
+  }
+
+  if (
+    /\b(abort(?:ed)?|timed?\s*out|econnreset|econnrefused|enotfound|fetch failed|network error|unauthorized|invalid api key|authentication|forbidden|rate limit)\b/i.test(
+      message,
+    )
+  ) {
+    return false;
+  }
+
+  if (!/\b(image(?:_url|s)?|vision|multimodal|media)\b/i.test(message)) {
+    return false;
+  }
+
+  if (
+    /\b(not support(?:ed)?|unsupported|does not support|doesn't support|cannot process|cannot accept|only support(?:ed)?|not allowed|unknown variant|invalid content|invalid type|reject(?:ed)?|not a vision)\b/i.test(
+      message,
+    )
+  ) {
+    return true;
+  }
+
+  return (
+    /\b400\b/.test(message) ||
+    (typeof err === "object" && err !== null && "status" in err && err.status === 400)
+  );
 }
 
 /**
@@ -553,7 +616,27 @@ export class PiRouterModelBackend implements RouterModelBackend {
       session.setActiveToolsByName(desiredToolNames);
     }
     try {
-      await session.prompt(ctx.userMessage);
+      const piImages: ImageContent[] | undefined =
+        ctx.images && ctx.images.length > 0
+          ? ctx.images.map((img) => ({
+              type: "image",
+              data: img.data,
+              mimeType: img.mimeType,
+            }))
+          : undefined;
+
+      if (piImages) {
+        try {
+          await session.prompt(ctx.userMessage, { images: piImages });
+        } catch (err) {
+          if (!isVisionUnsupportedError(err)) {
+            throw err;
+          }
+          await session.prompt(ctx.userMessage);
+        }
+      } else {
+        await session.prompt(ctx.userMessage);
+      }
       const text = session.getLastAssistantText() ?? "";
       return { text };
     } finally {
@@ -1957,8 +2040,13 @@ export class ThinRouter {
    * Handles a user message via Fast Triage or worker dispatch.
    * Serializes overlapping turns so per-turn state is never clobbered.
    */
-  handleMessage(userMessage: string): Promise<RouterTurnResult> {
-    const next = this.turnQueue.then(() => this.runSerializedTurn(userMessage));
+  handleMessage(
+    userMessage: string,
+    options?: { images?: RouterImageAttachment[] },
+  ): Promise<RouterTurnResult> {
+    const next = this.turnQueue.then(() =>
+      this.runSerializedTurn(userMessage, options?.images ? { images: options.images } : undefined),
+    );
     this.turnQueue = next.catch(() => {});
     return next;
   }
@@ -2002,10 +2090,12 @@ export class ThinRouter {
       consumedTaskIds?: string[];
       primaryTaskId?: string;
       promptSummary?: string;
+      images?: RouterImageAttachment[];
     },
   ): Promise<RouterTurnResult> {
     const mode = options?.mode ?? "user";
     const isWorkerCallback = mode === "worker_callback";
+    const images = options?.images && options.images.length > 0 ? options.images : undefined;
 
     this.onActivity?.();
     this.refreshMemorySnapshotIfIdle();
@@ -2030,17 +2120,18 @@ export class ThinRouter {
       this.consumePendingWorkerUpdates(options.consumedTaskIds);
     }
     const drainedUpdates = this.pendingWorkerUpdates.splice(0, this.pendingWorkerUpdates.length);
-    const modelUserMessage =
-      drainedUpdates.length === 0
-        ? userMessage
-        : [
-            userMessage,
-            "",
-            "[Background Worker Updates]",
-            ...drainedUpdates.map(
-              (u) => `- ${u.taskId} [${u.workerKind}] ${u.outcome}: ${u.summary}`,
-            ),
-          ].join("\n");
+    const messageSections = [userMessage];
+    if (images) {
+      messageSections.push("", ...formatAttachedImagesBlock(images));
+    }
+    if (drainedUpdates.length > 0) {
+      messageSections.push(
+        "",
+        "[Background Worker Updates]",
+        ...drainedUpdates.map((u) => `- ${u.taskId} [${u.workerKind}] ${u.outcome}: ${u.summary}`),
+      );
+    }
+    const modelUserMessage = messageSections.join("\n");
 
     let response: RouterModelResponse;
     try {
@@ -2052,6 +2143,7 @@ export class ThinRouter {
         zoneB,
         tools,
         ...(isWorkerCallback ? { registeredTools: allTools } : {}),
+        ...(images ? { images } : {}),
         memory: this.memory,
         supervisor: this.supervisor,
       });

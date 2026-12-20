@@ -1,6 +1,10 @@
 import crypto from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { EventDispatcher, LoggerLevel, WSClient } from "@larksuiteoapi/node-sdk";
 import type { CardKind, LayeredCard } from "@pa/protocol";
+import type { RouterImageAttachment } from "@pa/router";
 import { z } from "zod";
 import {
   type ChannelAdapter,
@@ -13,6 +17,10 @@ import { normalizeWebhookPath } from "./webhook-server.js";
 
 const DEFAULT_FEISHU_API_BASE_URL = "https://open.feishu.cn";
 const DEFAULT_TOKEN_EXPIRE_SECONDS = 7200;
+const DEFAULT_FEISHU_MEDIA_DIR = path.join(os.tmpdir(), "pa-feishu-media");
+const MAX_FEISHU_IMAGE_BYTES = 10 * 1024 * 1024;
+const MAX_FEISHU_POST_IMAGES = 5;
+const DEFAULT_FEISHU_IMAGE_PROMPT = "（用户发送了一张图片，请结合图片内容回复或处理）";
 
 const FEISHU_HEADER_TEMPLATES: Record<CardKind, string> = {
   dialogue: "blue",
@@ -178,6 +186,7 @@ export interface FeishuAdapterOptions {
   defaultReceiveId?: string;
   receiveIdType?: FeishuReceiveIdType;
   apiBaseUrl?: string;
+  mediaDir?: string;
   wsClientFactory?: FeishuWsClientFactory;
   onError?: (context: string, err: unknown) => void;
   logger?: (message: string) => void;
@@ -266,6 +275,137 @@ function stripFeishuMentions(text: string, mentions?: Array<{ key: string }> | n
     }
   }
   return cleaned.trim();
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function resolveFeishuPostBody(raw: unknown): Record<string, unknown> | null {
+  if (!isPlainRecord(raw)) {
+    return null;
+  }
+  if (Array.isArray(raw.content)) {
+    return raw;
+  }
+  const preferredLocales = ["zh_cn", "en_us"];
+  for (const locale of preferredLocales) {
+    const candidate = raw[locale];
+    if (isPlainRecord(candidate) && Array.isArray(candidate.content)) {
+      return candidate;
+    }
+  }
+  for (const value of Object.values(raw)) {
+    if (isPlainRecord(value) && Array.isArray(value.content)) {
+      return value;
+    }
+  }
+  return null;
+}
+
+/**
+ * Parses a Feishu `post` rich-text message payload (either direct `{ title?, content }`
+ * or locale-wrapped `{ zh_cn: { title?, content }, ... }`) into plain text and
+ * deduplicated `image_key`s in document order.
+ */
+export function parseFeishuPostContent(raw: unknown): { text: string; imageKeys: string[] } {
+  const post = resolveFeishuPostBody(raw);
+  if (!post) {
+    return { text: "", imageKeys: [] };
+  }
+
+  const lines: string[] = [];
+  if (typeof post.title === "string" && post.title.trim().length > 0) {
+    lines.push(post.title.trim());
+  }
+
+  const imageKeys: string[] = [];
+  const seenImageKeys = new Set<string>();
+  const rows = post.content;
+  if (Array.isArray(rows)) {
+    for (const row of rows) {
+      if (!Array.isArray(row)) {
+        continue;
+      }
+      const parts: string[] = [];
+      for (const node of row) {
+        if (!isPlainRecord(node)) {
+          continue;
+        }
+        const tag = typeof node.tag === "string" ? node.tag : "";
+        if (tag === "text") {
+          if (typeof node.text === "string" && node.text.length > 0) {
+            parts.push(node.text);
+          }
+        } else if (tag === "a") {
+          const text =
+            typeof node.text === "string" && node.text.length > 0
+              ? node.text
+              : typeof node.href === "string"
+                ? node.href
+                : "";
+          if (text.length > 0) {
+            parts.push(text);
+          }
+        } else if (tag === "at") {
+          const mention =
+            typeof node.user_name === "string" && node.user_name.length > 0
+              ? node.user_name
+              : typeof node.user_id === "string"
+                ? node.user_id
+                : "";
+          if (mention.length > 0) {
+            parts.push(mention);
+          }
+        } else if (tag === "img") {
+          const key = typeof node.image_key === "string" ? node.image_key.trim() : "";
+          if (key.length > 0 && !seenImageKeys.has(key)) {
+            seenImageKeys.add(key);
+            imageKeys.push(key);
+          }
+        }
+      }
+      const rowText = parts.join("").trim();
+      if (rowText.length > 0) {
+        lines.push(rowText);
+      }
+    }
+  }
+
+  return { text: lines.join("\n").trim(), imageKeys };
+}
+
+/**
+ * Parses a Feishu `image` message payload `{ image_key }`.
+ */
+export function parseFeishuImageContent(raw: unknown): { imageKey?: string } {
+  if (!isPlainRecord(raw)) {
+    return {};
+  }
+  const key = typeof raw.image_key === "string" ? raw.image_key.trim() : "";
+  return key.length > 0 ? { imageKey: key } : {};
+}
+
+function deriveImageMimeAndExt(contentTypeHeader: string | null): {
+  mimeType: string;
+  ext: string;
+} {
+  const base = contentTypeHeader?.split(";")[0]?.trim().toLowerCase() ?? "";
+  const mimeType = base.startsWith("image/") ? base : "image/png";
+  if (mimeType === "image/jpeg" || mimeType === "image/jpg") {
+    return { mimeType, ext: "jpg" };
+  }
+  if (mimeType === "image/webp") {
+    return { mimeType, ext: "webp" };
+  }
+  if (mimeType === "image/gif") {
+    return { mimeType, ext: "gif" };
+  }
+  return { mimeType, ext: "png" };
+}
+
+function sanitizeMediaIdPart(value: string): string {
+  return value.replace(/[^a-zA-Z0-9_-]/g, "_");
 }
 
 function parseFeishuTimestamp(raw?: string | number | null): string {
@@ -416,6 +556,7 @@ export class FeishuAdapter implements ChannelAdapter {
   private readonly defaultReceiveId?: string;
   private readonly receiveIdType: FeishuReceiveIdType;
   private readonly apiBaseUrl: string;
+  private readonly mediaDir: string;
   private readonly wsClientFactory?: FeishuWsClientFactory;
   private readonly onError?: (context: string, err: unknown) => void;
   private readonly logger?: (message: string) => void;
@@ -437,6 +578,7 @@ export class FeishuAdapter implements ChannelAdapter {
     this.defaultReceiveId = options.defaultReceiveId;
     this.receiveIdType = options.receiveIdType ?? "chat_id";
     this.apiBaseUrl = (options.apiBaseUrl ?? DEFAULT_FEISHU_API_BASE_URL).replace(/\/+$/, "");
+    this.mediaDir = options.mediaDir ?? DEFAULT_FEISHU_MEDIA_DIR;
     this.wsClientFactory = options.wsClientFactory;
     this.onError = options.onError;
     this.logger = options.logger;
@@ -847,7 +989,11 @@ export class FeishuAdapter implements ChannelAdapter {
     if (candidateReceiveId) {
       this.lastReceiveId = candidateReceiveId;
     }
-    if (message.message_type !== "text") {
+    if (
+      message.message_type !== "text" &&
+      message.message_type !== "post" &&
+      message.message_type !== "image"
+    ) {
       this.logInfo(
         `[feishu] ignoring non-text message type=${message.message_type} id=${message.message_id}`,
       );
@@ -861,14 +1007,57 @@ export class FeishuAdapter implements ChannelAdapter {
       return false;
     }
 
-    const content = FeishuTextContentSchema.safeParse(rawContent);
-    if (!content.success) {
-      this.reportError("receive_message:parse_content", content.error.message);
-      return false;
+    let cleanedText = "";
+    let imageKeys: string[] = [];
+    const images: RouterImageAttachment[] = [];
+    let failedCount = 0;
+
+    if (message.message_type === "text") {
+      const content = FeishuTextContentSchema.safeParse(rawContent);
+      if (!content.success) {
+        this.reportError("receive_message:parse_content", content.error.message);
+        return false;
+      }
+      cleanedText = stripFeishuMentions(content.data.text, message.mentions);
+    } else if (message.message_type === "post") {
+      const parsed = parseFeishuPostContent(rawContent);
+      cleanedText = stripFeishuMentions(parsed.text, message.mentions);
+      imageKeys = parsed.imageKeys.slice(0, MAX_FEISHU_POST_IMAGES);
+      const downloaded = await Promise.all(
+        imageKeys.map((key) => this.downloadMessageImage(message.message_id, key)),
+      );
+      for (const item of downloaded) {
+        if (item) {
+          images.push(item);
+        } else {
+          failedCount += 1;
+        }
+      }
+      if (cleanedText.length === 0 && images.length > 0) {
+        cleanedText = DEFAULT_FEISHU_IMAGE_PROMPT;
+      }
+      if (failedCount > 0) {
+        const note = `(注: 有 ${failedCount} 张图片下载失败，可能缺少飞书 im:resource 权限)`;
+        cleanedText = cleanedText.length > 0 ? `${cleanedText}\n${note}` : note;
+      }
+    } else {
+      const parsed = parseFeishuImageContent(rawContent);
+      if (parsed.imageKey) {
+        imageKeys = [parsed.imageKey];
+        const item = await this.downloadMessageImage(message.message_id, parsed.imageKey);
+        if (item) {
+          images.push(item);
+        } else {
+          failedCount = 1;
+        }
+        cleanedText = DEFAULT_FEISHU_IMAGE_PROMPT;
+        if (failedCount > 0) {
+          cleanedText = `${cleanedText}\n(注: 有 ${failedCount} 张图片下载失败，可能缺少飞书 im:resource 权限)`;
+        }
+      }
     }
 
-    const cleanedText = stripFeishuMentions(content.data.text, message.mentions);
-    if (cleanedText.length === 0) {
+    if (cleanedText.length === 0 && images.length === 0 && imageKeys.length === 0) {
       return false;
     }
 
@@ -885,6 +1074,7 @@ export class FeishuAdapter implements ChannelAdapter {
         ...(eventId ? { eventId } : {}),
         ...(message.chat_id ? { chatId: message.chat_id } : {}),
         ...(message.chat_type ? { chatType: message.chat_type } : {}),
+        ...(images.length > 0 ? { images } : {}),
       },
       receivedAt: parseFeishuTimestamp(message.create_time),
     };
@@ -1057,6 +1247,67 @@ export class FeishuAdapter implements ChannelAdapter {
     this.cachedToken = parsed.data.tenant_access_token;
     this.tokenExpiresAtMs = Date.now() + ttlMs;
     return this.cachedToken;
+  }
+
+  private async downloadMessageImage(
+    messageId: string,
+    imageKey: string,
+  ): Promise<RouterImageAttachment | null> {
+    try {
+      const token = await this.getTenantAccessToken();
+      const url = `${this.apiBaseUrl}/open-apis/im/v1/messages/${encodeURIComponent(messageId)}/resources/${encodeURIComponent(imageKey)}?type=image`;
+      const response = await this.fetchImpl(url, {
+        method: "GET",
+        headers: {
+          authorization: `Bearer ${token}`,
+        },
+      });
+      if (!response.ok) {
+        this.logInfo(
+          `[feishu] image download failed message=${messageId} key=${imageKey} status=${response.status}`,
+        );
+        return null;
+      }
+
+      const contentLengthRaw = response.headers.get("content-length");
+      if (contentLengthRaw) {
+        const contentLength = Number(contentLengthRaw);
+        if (Number.isFinite(contentLength) && contentLength > MAX_FEISHU_IMAGE_BYTES) {
+          this.logInfo(
+            `[feishu] image too large message=${messageId} key=${imageKey} contentLength=${contentLength}`,
+          );
+          return null;
+        }
+      }
+
+      const buf = Buffer.from(await response.arrayBuffer());
+      if (buf.byteLength === 0 || buf.byteLength > MAX_FEISHU_IMAGE_BYTES) {
+        this.logInfo(
+          `[feishu] image rejected message=${messageId} key=${imageKey} bytes=${buf.byteLength}`,
+        );
+        return null;
+      }
+
+      const { mimeType, ext } = deriveImageMimeAndExt(response.headers.get("content-type"));
+      const safeMsgId = sanitizeMediaIdPart(messageId);
+      const safeKey = sanitizeMediaIdPart(imageKey);
+      fs.mkdirSync(this.mediaDir, { recursive: true });
+      const localPath = path.join(this.mediaDir, `${safeMsgId}-${safeKey}.${ext}`);
+      fs.writeFileSync(localPath, buf);
+
+      return {
+        mimeType,
+        data: buf.toString("base64"),
+        localPath,
+        name: imageKey,
+      };
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      this.logInfo(
+        `[feishu] image download error message=${messageId} key=${imageKey}: ${message}`,
+      );
+      return null;
+    }
   }
 
   private async dispatch(message: ChannelInboundMessage): Promise<void> {

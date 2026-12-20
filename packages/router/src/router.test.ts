@@ -21,6 +21,7 @@ import {
   hasConfiguredLlmKey,
   PiRouterModelBackend,
   presentTaskProgress,
+  type RouterImageAttachment,
   type RouterModelBackend,
   registerDeepSeekV41Flash,
   resolveRouterModelConfig,
@@ -2477,5 +2478,125 @@ describe("ThinRouter", () => {
     expect(record.status).toBe("completed");
     expect(dispatchedSpecs).toHaveLength(1);
     expect(dispatchedSpecs[0]?.workerKind).toBe("cua");
+  });
+
+  it("forwards image attachments in handleMessage, appends [Attached Images], and keeps routing promptSummary clean", async () => {
+    const seenContexts: Array<{ userMessage: string; images?: RouterImageAttachment[] }> = [];
+    const backend: RouterModelBackend = {
+      async runTurn(ctx) {
+        seenContexts.push({ userMessage: ctx.userMessage, images: ctx.images });
+        return { text: "已收到图片。" };
+      },
+    };
+    const router = new ThinRouter({ memory, supervisor, backend });
+
+    const attachments: RouterImageAttachment[] = [
+      {
+        mimeType: "image/png",
+        data: "aGVsbG8=",
+        localPath: "/tmp/uploads/chart.png",
+        name: "chart.png",
+      },
+      {
+        mimeType: "image/jpeg",
+        data: "d29ybGQ=",
+        name: "photo.jpg",
+      },
+    ];
+
+    await router.handleMessage("分析这张图", { images: attachments });
+    expect(seenContexts).toHaveLength(1);
+    expect(seenContexts[0]?.images).toEqual(attachments);
+    expect(seenContexts[0]?.userMessage).toContain("分析这张图");
+    expect(seenContexts[0]?.userMessage).toContain("[Attached Images]");
+    expect(seenContexts[0]?.userMessage).toContain("- /tmp/uploads/chart.png (image/png)");
+    expect(seenContexts[0]?.userMessage).toContain("- photo.jpg (image/jpeg)");
+
+    const lastRec = memory.routing.listRecent(1)[0];
+    expect(lastRec?.promptSummary).toBe("分析这张图");
+
+    // Empty images array is omitted and does not append [Attached Images]
+    await router.handleMessage("纯文本消息", { images: [] });
+    expect(seenContexts[1]?.images).toBeUndefined();
+    expect(seenContexts[1]?.userMessage).toBe("纯文本消息");
+  });
+
+  it("PiRouterModelBackend passes images to session.prompt, retries plain text on vision-unsupported errors, and rethrows unrelated errors", async () => {
+    const createMockBackend = (
+      promptImpl: (text: string, options?: { images?: unknown[] }) => Promise<void>,
+      lastText = "fallback ok",
+    ) => {
+      const backend = new PiRouterModelBackend({
+        memory,
+        authStorage: AuthStorage.inMemory(),
+      });
+      const prompt = vi.fn(promptImpl);
+      const fakeSession = {
+        getActiveToolNames: () => [],
+        setActiveToolsByName: vi.fn(),
+        prompt,
+        getLastAssistantText: () => lastText,
+        dispose: () => {},
+      };
+      (backend as unknown as { activeSession: unknown }).activeSession = fakeSession;
+      return { backend, prompt };
+    };
+
+    const images: RouterImageAttachment[] = [
+      {
+        mimeType: "image/png",
+        data: "aGVsbG8=",
+        localPath: "/tmp/diagram.png",
+        name: "diagram.png",
+      },
+    ];
+    const baseCtx = {
+      userMessage: "分析这张图\n\n[Attached Images]\n- /tmp/diagram.png (image/png)",
+      images,
+      systemPrompt: "sys",
+      systemPromptPrefix: "sys",
+      tools: [],
+      memory,
+      supervisor,
+    };
+
+    // 1. Sends mapped ImageContent[] on success
+    const ok = createMockBackend(async () => {}, "vision reply");
+    const okRes = await ok.backend.runTurn(baseCtx);
+    expect(okRes.text).toBe("vision reply");
+    expect(ok.prompt).toHaveBeenCalledTimes(1);
+    expect(ok.prompt).toHaveBeenCalledWith(baseCtx.userMessage, {
+      images: [{ type: "image", data: "aGVsbG8=", mimeType: "image/png" }],
+    });
+
+    // 2. Retries ONCE as plain text when model rejects image input
+    let calls = 0;
+    const unsupported = createMockBackend(async () => {
+      calls += 1;
+      if (calls === 1) {
+        throw new Error("400 Bad Request: Unknown variant `image_url`, expected `text`");
+      }
+    }, "delegated via path");
+    const fallbackRes = await unsupported.backend.runTurn(baseCtx);
+    expect(fallbackRes.text).toBe("delegated via path");
+    expect(unsupported.prompt).toHaveBeenCalledTimes(2);
+    expect(unsupported.prompt).toHaveBeenNthCalledWith(1, baseCtx.userMessage, {
+      images: [{ type: "image", data: "aGVsbG8=", mimeType: "image/png" }],
+    });
+    expect(unsupported.prompt).toHaveBeenNthCalledWith(2, baseCtx.userMessage);
+
+    // 3. Rethrows unrelated errors (auth / timeout / abort) without retrying
+    const unrelatedErrors = [
+      new Error("401 Unauthorized: invalid api key"),
+      new Error("Network timeout uploading image"),
+      Object.assign(new Error("Request aborted"), { name: "AbortError" }),
+    ];
+    for (const err of unrelatedErrors) {
+      const failing = createMockBackend(async () => {
+        throw err;
+      });
+      await expect(failing.backend.runTurn(baseCtx)).rejects.toThrow(err.message);
+      expect(failing.prompt).toHaveBeenCalledTimes(1);
+    }
   });
 });

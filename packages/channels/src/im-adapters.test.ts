@@ -12,6 +12,8 @@ import {
   type FeishuWsClientFactory,
   formatFeishuInteractiveCard,
   formatFeishuPlainText,
+  parseFeishuImageContent,
+  parseFeishuPostContent,
   sanitizeFeishuCardMarkdown,
 } from "./feishu-adapter.js";
 import { formatElapsed, TaskProgressTracker, workerRoleLabel } from "./progress-tracker.js";
@@ -600,7 +602,7 @@ describe("FeishuAdapter", () => {
     });
     expect(textRes).toEqual({ status: 200, body: { ok: true } });
 
-    const imageRes = await adapter.handleWebhookEvent({
+    const stickerRes = await adapter.handleWebhookEvent({
       header: {
         event_id: "evt-2",
         event_type: "im.message.receive_v1",
@@ -609,12 +611,12 @@ describe("FeishuAdapter", () => {
       event: {
         message: {
           message_id: "om_124",
-          message_type: "image",
-          content: JSON.stringify({ image_key: "img_1" }),
+          message_type: "sticker",
+          content: JSON.stringify({ file_key: "stk_1" }),
         },
       },
     });
-    expect(imageRes).toEqual({ status: 200, body: { ok: true, ignored: true } });
+    expect(stickerRes).toEqual({ status: 200, body: { ok: true, ignored: true } });
 
     const actionRes = await adapter.handleWebhookEvent({
       header: {
@@ -763,16 +765,16 @@ describe("FeishuAdapter", () => {
     expect(typeof receiveHandler).toBe("function");
     expect(typeof cardActionHandler).toBe("function");
 
-    // Non-text and empty/mention-only messages should be ignored gracefully
+    // Unsupported non-text and empty/mention-only messages should be ignored gracefully
     await receiveHandler?.({
-      event_id: "ws-evt-img",
+      event_id: "ws-evt-sticker",
       sender: { sender_id: { open_id: "ou_1" } },
       message: {
-        message_id: "om_img",
+        message_id: "om_sticker",
         chat_id: "oc_group_1",
         chat_type: "group",
-        message_type: "image",
-        content: JSON.stringify({ image_key: "img_1" }),
+        message_type: "sticker",
+        content: JSON.stringify({ file_key: "stk_1" }),
       },
     });
     await receiveHandler?.({
@@ -982,20 +984,20 @@ describe("FeishuAdapter", () => {
       ).status,
     ).toBe(401);
 
-    // Non-text message logs concisely without secrets
+    // Unsupported non-text message logs concisely without secrets
     await adapter.handleWebhookEvent({
-      header: { event_id: "e-img", event_type: "im.message.receive_v1", token: "vtok-secret" },
+      header: { event_id: "e-stk", event_type: "im.message.receive_v1", token: "vtok-secret" },
       event: {
         sender: { sender_id: { open_id: "ou_person_1" } },
         message: {
-          message_id: "om_img_1",
+          message_id: "om_stk_1",
           chat_id: "oc_should_not_be_used",
-          message_type: "image",
-          content: JSON.stringify({ image_key: "img_1" }),
+          message_type: "sticker",
+          content: JSON.stringify({ file_key: "stk_1" }),
         },
       },
     });
-    expect(logs.some((l) => l.includes("image") && l.includes("om_img_1"))).toBe(true);
+    expect(logs.some((l) => l.includes("sticker") && l.includes("om_stk_1"))).toBe(true);
     expect(logs.some((l) => l.includes("sec-app") || l.includes("vtok-secret"))).toBe(false);
     // open_id stored as lastReceiveId instead of chat_id
     expect(adapter.getLastReceiveId()).toBe("ou_person_1");
@@ -1039,6 +1041,286 @@ describe("FeishuAdapter", () => {
         );
       },
     );
+  });
+
+  it("parses direct and locale-wrapped Feishu post payloads and image payloads", () => {
+    const direct = parseFeishuPostContent({
+      title: "  Bug Report  ",
+      content: [
+        [
+          { tag: "text", text: "See " },
+          { tag: "a", text: "docs", href: "https://example.com" },
+          { tag: "text", text: " and ask " },
+          { tag: "at", user_name: "Nano", user_id: "ou_nano" },
+        ],
+        [
+          { tag: "img", image_key: "img_a" },
+          { tag: "text", text: " " },
+          { tag: "img", image_key: "img_b" },
+          { tag: "img", image_key: "img_a" },
+        ],
+        [{ tag: "a", href: "https://fallback.example.com" }],
+        [{ tag: "at", user_id: "ou_only" }],
+      ],
+    });
+    expect(direct).toEqual({
+      text: "Bug Report\nSee docs and ask Nano\nhttps://fallback.example.com\nou_only",
+      imageKeys: ["img_a", "img_b"],
+    });
+
+    const localeWrapped = parseFeishuPostContent({
+      en_us: {
+        title: "English Title",
+        content: [[{ tag: "text", text: "english body" }]],
+      },
+      zh_cn: {
+        title: "中文标题",
+        content: [
+          [
+            { tag: "text", text: "看图：" },
+            { tag: "img", image_key: "img_zh_1" },
+          ],
+          [{ tag: "img", image_key: "img_zh_1" }],
+        ],
+      },
+    });
+    expect(localeWrapped).toEqual({
+      text: "中文标题\n看图：",
+      imageKeys: ["img_zh_1"],
+    });
+
+    expect(parseFeishuImageContent({ image_key: " img_solo " })).toEqual({
+      imageKey: "img_solo",
+    });
+    expect(parseFeishuImageContent({})).toEqual({});
+  });
+
+  it("downloads post images to mediaDir and attaches base64 metadata", async () => {
+    const mediaDir = fs.mkdtempSync(path.join(os.tmpdir(), "pa-feishu-post-media-"));
+    const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+    const requestedUrls: string[] = [];
+
+    const fetchMock: typeof fetch = async (input) => {
+      const url = String(input);
+      requestedUrls.push(url);
+      if (url.endsWith("/open-apis/auth/v3/tenant_access_token/internal")) {
+        return jsonResponse({ code: 0, tenant_access_token: "media-tok", expire: 3600 });
+      }
+      if (url.includes("/open-apis/im/v1/messages/om_post_1/resources/img_key%2F1?type=image")) {
+        return new Response(pngBytes, {
+          status: 200,
+          headers: { "content-type": "image/png; charset=binary" },
+        });
+      }
+      return jsonResponse({ code: 404, msg: "not found" }, 404);
+    };
+
+    try {
+      let capturedDispatcher: EventDispatcher | null = null;
+      const adapter = new FeishuAdapter({
+        config: { appId: "cli_media", appSecret: "sec-media" },
+        apiBaseUrl: "https://feishu.test.local",
+        mediaDir,
+        fetchImpl: fetchMock,
+        wsClientFactory: () => ({
+          start: async ({ eventDispatcher }) => {
+            capturedDispatcher = eventDispatcher;
+          },
+          close: () => {},
+        }),
+      });
+
+      const received: ChannelInboundMessage[] = [];
+      adapter.onMessage((msg) => {
+        received.push(msg);
+      });
+
+      await adapter.start();
+      const receiveHandler = (capturedDispatcher as unknown as EventDispatcher).handles.get(
+        "im.message.receive_v1",
+      );
+      await receiveHandler?.({
+        event_id: "evt-post-1",
+        sender: { sender_id: { open_id: "ou_post" } },
+        message: {
+          message_id: "om_post_1",
+          chat_id: "oc_post_1",
+          chat_type: "group",
+          message_type: "post",
+          content: JSON.stringify({
+            zh_cn: {
+              title: "截图说明",
+              content: [
+                [{ tag: "text", text: "@_user_1 帮我看看这个报错" }],
+                [{ tag: "img", image_key: "img_key/1" }],
+              ],
+            },
+          }),
+          mentions: [{ key: "@_user_1" }],
+        },
+      });
+
+      expect(requestedUrls.some((u) => u.includes("/resources/img_key%2F1?type=image"))).toBe(true);
+      expect(received).toHaveLength(1);
+      expect(received[0]?.text).toBe("截图说明\n帮我看看这个报错");
+      const images = received[0]?.metadata?.images as Array<{
+        mimeType: string;
+        data: string;
+        localPath: string;
+        name: string;
+      }>;
+      expect(images).toHaveLength(1);
+      expect(images[0]?.mimeType).toBe("image/png");
+      expect(images[0]?.data).toBe(pngBytes.toString("base64"));
+      expect(images[0]?.name).toBe("img_key/1");
+      expect(images[0]?.localPath).toBe(path.join(mediaDir, "om_post_1-img_key_1.png"));
+      expect(fs.readFileSync(images[0]?.localPath ?? "")).toEqual(pngBytes);
+
+      await adapter.stop();
+    } finally {
+      fs.rmSync(mediaDir, { recursive: true, force: true });
+    }
+  });
+
+  it("delivers standalone image messages with default prompt text and metadata.images", async () => {
+    const mediaDir = fs.mkdtempSync(path.join(os.tmpdir(), "pa-feishu-img-media-"));
+    const jpegBytes = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10]);
+
+    const fetchMock: typeof fetch = async (input) => {
+      const url = String(input);
+      if (url.endsWith("/open-apis/auth/v3/tenant_access_token/internal")) {
+        return jsonResponse({ code: 0, tenant_access_token: "img-tok", expire: 3600 });
+      }
+      if (url.includes("/open-apis/im/v1/messages/om_img_solo/resources/img_solo?type=image")) {
+        return new Response(jpegBytes, {
+          status: 200,
+          headers: { "content-type": "image/jpeg" },
+        });
+      }
+      return jsonResponse({ code: 404, msg: "not found" }, 404);
+    };
+
+    try {
+      let capturedDispatcher: EventDispatcher | null = null;
+      const adapter = new FeishuAdapter({
+        config: { appId: "cli_img", appSecret: "sec-img" },
+        apiBaseUrl: "https://feishu.test.local",
+        mediaDir,
+        fetchImpl: fetchMock,
+        wsClientFactory: () => ({
+          start: async ({ eventDispatcher }) => {
+            capturedDispatcher = eventDispatcher;
+          },
+          close: () => {},
+        }),
+      });
+
+      const received: ChannelInboundMessage[] = [];
+      adapter.onMessage((msg) => {
+        received.push(msg);
+      });
+
+      await adapter.start();
+      const receiveHandler = (capturedDispatcher as unknown as EventDispatcher).handles.get(
+        "im.message.receive_v1",
+      );
+      await receiveHandler?.({
+        event_id: "evt-img-solo",
+        sender: { sender_id: { open_id: "ou_img" } },
+        message: {
+          message_id: "om_img_solo",
+          chat_id: "oc_img_1",
+          chat_type: "p2p",
+          message_type: "image",
+          content: JSON.stringify({ image_key: "img_solo" }),
+        },
+      });
+
+      expect(received).toHaveLength(1);
+      expect(received[0]?.text).toBe("（用户发送了一张图片，请结合图片内容回复或处理）");
+      const images = received[0]?.metadata?.images as Array<{
+        mimeType: string;
+        data: string;
+        localPath: string;
+        name: string;
+      }>;
+      expect(images).toHaveLength(1);
+      expect(images[0]?.mimeType).toBe("image/jpeg");
+      expect(images[0]?.data).toBe(jpegBytes.toString("base64"));
+      expect(images[0]?.localPath).toBe(path.join(mediaDir, "om_img_solo-img_solo.jpg"));
+
+      await adapter.stop();
+    } finally {
+      fs.rmSync(mediaDir, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps delivering post text with a failure note when image download returns HTTP 403", async () => {
+    const mediaDir = fs.mkdtempSync(path.join(os.tmpdir(), "pa-feishu-403-media-"));
+    const logs: string[] = [];
+
+    const fetchMock: typeof fetch = async (input) => {
+      const url = String(input);
+      if (url.endsWith("/open-apis/auth/v3/tenant_access_token/internal")) {
+        return jsonResponse({ code: 0, tenant_access_token: "tok-403-secret", expire: 3600 });
+      }
+      return jsonResponse({ code: 230001, msg: "no permission tok-403-secret" }, 403);
+    };
+
+    try {
+      let capturedDispatcher: EventDispatcher | null = null;
+      const adapter = new FeishuAdapter({
+        config: { appId: "cli_403", appSecret: "sec-403" },
+        apiBaseUrl: "https://feishu.test.local",
+        mediaDir,
+        fetchImpl: fetchMock,
+        logger: (msg) => logs.push(msg),
+        wsClientFactory: () => ({
+          start: async ({ eventDispatcher }) => {
+            capturedDispatcher = eventDispatcher;
+          },
+          close: () => {},
+        }),
+      });
+
+      const received: ChannelInboundMessage[] = [];
+      adapter.onMessage((msg) => {
+        received.push(msg);
+      });
+
+      await adapter.start();
+      const receiveHandler = (capturedDispatcher as unknown as EventDispatcher).handles.get(
+        "im.message.receive_v1",
+      );
+      await receiveHandler?.({
+        event_id: "evt-post-403",
+        sender: { sender_id: { open_id: "ou_403" } },
+        message: {
+          message_id: "om_post_403",
+          chat_id: "oc_403",
+          chat_type: "p2p",
+          message_type: "post",
+          content: JSON.stringify({
+            content: [
+              [{ tag: "text", text: "请看这张图" }],
+              [{ tag: "img", image_key: "img_denied" }],
+            ],
+          }),
+        },
+      });
+
+      expect(received).toHaveLength(1);
+      expect(received[0]?.text).toBe(
+        "请看这张图\n(注: 有 1 张图片下载失败，可能缺少飞书 im:resource 权限)",
+      );
+      expect(received[0]?.metadata?.images).toBeUndefined();
+      expect(logs.some((l) => l.includes("403") && l.includes("img_denied"))).toBe(true);
+      expect(logs.some((l) => l.includes("tok-403-secret"))).toBe(false);
+
+      await adapter.stop();
+    } finally {
+      fs.rmSync(mediaDir, { recursive: true, force: true });
+    }
   });
 
   it("mounts /webhooks/feishu only in webhook mode and falls back to lastReceiveId in broadcastToIm", async () => {
