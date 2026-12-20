@@ -19,6 +19,7 @@ import { describe, expect, it, vi } from "vitest";
 import {
   DreamingWorker,
   type ExecFn,
+  evaluatePiBashToolCall,
   HeadlessWorker,
   HerdrAgentWorker,
   PA_LEDGER_GUIDANCE,
@@ -2265,6 +2266,7 @@ describe("Worker progress streaming", () => {
     try {
       const worker = new PiWorker({
         exec: async () => ({ exitCode: 0, stdout: "false\n", stderr: "" }),
+        maxSubmitResultReminders: 0,
       });
       const { ctx, progressEvents, inspect } = makeCtx({ taskId: "pi-progress-1" });
       const receipt = await worker.execute(
@@ -2544,5 +2546,301 @@ describe("Worker progress streaming", () => {
     const combined = progressEvents.map((e) => e.text).join("\n");
     expect(combined).toContain("chunk-1");
     expect(combined).toContain("tail-no-newline");
+  });
+});
+
+describe("PiWorker P0-3 submit_result & P0-4 self-termination guard", () => {
+  it("evaluatePiBashToolCall unconditionally blocks daemon self-termination commands", async () => {
+    const dangerousCommands = [`kill ${process.pid}`, "pkill -f dist/daemon.js", "killall node"];
+    const alwaysApprove = vi.fn(async () => true);
+
+    for (const cmd of dangerousCommands) {
+      const noCallback = await evaluatePiBashToolCall(cmd);
+      expect(noCallback?.block).toBe(true);
+      expect(noCallback?.reason).toMatch(/self-termination/i);
+
+      const withAlwaysApprove = await evaluatePiBashToolCall(cmd, alwaysApprove);
+      expect(withAlwaysApprove?.block).toBe(true);
+      expect(withAlwaysApprove?.reason).toMatch(/self-termination/i);
+    }
+
+    expect(alwaysApprove).not.toHaveBeenCalled();
+
+    expect(await evaluatePiBashToolCall("echo hello")).toBeUndefined();
+    expect(await evaluatePiBashToolCall("echo hello", alwaysApprove)).toBeUndefined();
+    expect(alwaysApprove).toHaveBeenCalledTimes(1);
+
+    const denyResult = await evaluatePiBashToolCall("rm -rf /tmp/demo", async () => false);
+    expect(denyResult).toEqual({
+      block: true,
+      reason: "Command blocked by user approval policy",
+    });
+  });
+
+  it("PiWorker.execute uses submit_result for failed status instead of blindly completing", async () => {
+    const worker = new PiWorker({
+      exec: async () => ({ exitCode: 0, stdout: "false\n", stderr: "" }),
+      sessionRunner: async (input) => {
+        expect(input.systemPromptGuidance).toContain("submit_result");
+        const submitTool = input.customTools?.find((t) => t.name === "submit_result");
+        expect(submitTool).toBeDefined();
+        const res = await submitTool?.execute(
+          "tc-submit-1",
+          {
+            status: "failed",
+            summary: "Tests failed in login flow",
+            verificationPassed: false,
+            verificationEvidence: "vitest: 1 failed (login.test.ts)",
+            nextActions: ["Fix null guard in login.ts"],
+          },
+          undefined,
+          undefined,
+          {} as never,
+        );
+        expect(res?.details).toEqual({
+          accepted: true,
+          status: "failed",
+          verificationPassed: false,
+        });
+        expect(input.getSubmittedResult?.()?.status).toBe("failed");
+        return {
+          ok: true,
+          summary: "Runner returned ok:true",
+          outputText: "finished",
+          verificationEvidence: "should be overridden",
+        };
+      },
+    });
+
+    const { ctx } = makeCtx({ taskId: "pi-submit-fail-1", worktreePath: os.tmpdir() });
+    const receipt = await worker.execute(
+      {
+        taskId: "pi-submit-fail-1",
+        workerKind: "pi",
+        goal: "Fix login flow",
+        instructions: "Run tests and submit result",
+      },
+      ctx,
+    );
+
+    expect(receipt.status).toBe("failed");
+    expect(receipt.summary).toBe("Tests failed in login flow");
+    expect(receipt.verification).toEqual({
+      passed: false,
+      evidence: "vitest: 1 failed (login.test.ts)",
+    });
+    expect(receipt.nextActions).toEqual(["Fix null guard in login.ts"]);
+  });
+
+  it("PiWorker.execute merges submitted artifacts before fileTrails artifacts and applies nextActions", async () => {
+    const exec: ExecFn = async (_cmd, args) => {
+      if (args[0] === "rev-parse") return { exitCode: 0, stdout: "true\n", stderr: "" };
+      if (args[0] === "status") return { exitCode: 0, stdout: " M src/a.ts\n", stderr: "" };
+      if (args[0] === "diff" && args[1] === "--stat") {
+        return { exitCode: 0, stdout: " src/a.ts | 2 +-\n", stderr: "" };
+      }
+      return { exitCode: 0, stdout: "", stderr: "" };
+    };
+
+    const worker = new PiWorker({
+      exec,
+      sessionRunner: async (input) => {
+        const submitTool = input.customTools?.find((t) => t.name === "submit_result");
+        await submitTool?.execute(
+          "tc-submit-2",
+          {
+            status: "completed",
+            summary: "Published build report",
+            verificationPassed: true,
+            verificationEvidence: "vitest: 10 passed",
+            artifacts: [
+              {
+                kind: "url",
+                location: "https://example.com/report",
+                description: "Build verification report",
+              },
+            ],
+            nextActions: ["Open PR"],
+          },
+          undefined,
+          undefined,
+          {} as never,
+        );
+        return {
+          ok: true,
+          summary: "fallback summary",
+          outputText: "ok",
+        };
+      },
+    });
+
+    const { ctx } = makeCtx({ taskId: "pi-submit-ok-1", worktreePath: os.tmpdir() });
+    const receipt = await worker.execute(
+      {
+        taskId: "pi-submit-ok-1",
+        workerKind: "pi",
+        goal: "Ship report",
+        instructions: "Build and submit result",
+      },
+      ctx,
+    );
+
+    expect(receipt.status).toBe("completed");
+    expect(receipt.summary).toBe("Published build report");
+    expect(receipt.verification).toEqual({
+      passed: true,
+      evidence: "vitest: 10 passed",
+    });
+    expect(receipt.artifacts).toEqual([
+      {
+        kind: "url",
+        location: "https://example.com/report",
+        description: "Build verification report",
+      },
+      {
+        kind: "file",
+        location: "src/a.ts",
+        description: "modify: 2 +-",
+      },
+    ]);
+    expect(receipt.nextActions).toEqual(["Open PR"]);
+  });
+
+  it("PiWorker.execute falls back to runOutput when submit_result is not called", async () => {
+    const worker = new PiWorker({
+      exec: async () => ({ exitCode: 0, stdout: "false\n", stderr: "" }),
+      sessionRunner: async (input) => {
+        expect(input.getSubmittedResult?.()).toBeUndefined();
+        return {
+          ok: true,
+          summary: "Legacy runner completed",
+          outputText: "done",
+          verificationEvidence: "legacy evidence",
+          nextActions: ["Follow up"],
+        };
+      },
+    });
+
+    const { ctx } = makeCtx({ taskId: "pi-submit-fallback-1", worktreePath: os.tmpdir() });
+    const receipt = await worker.execute(
+      {
+        taskId: "pi-submit-fallback-1",
+        workerKind: "pi",
+        goal: "Legacy task",
+        instructions: "Complete without calling submit_result",
+      },
+      ctx,
+    );
+
+    expect(receipt.status).toBe("completed");
+    expect(receipt.summary).toBe("Legacy runner completed");
+    expect(receipt.verification).toEqual({ passed: true, evidence: "legacy evidence" });
+    expect(receipt.nextActions).toEqual(["Follow up"]);
+  });
+
+  it("PiWorker.execute ignores submittedResult when ctx.signal is aborted", async () => {
+    const controller = new AbortController();
+    const worker = new PiWorker({
+      exec: async () => ({ exitCode: 0, stdout: "false\n", stderr: "" }),
+      sessionRunner: async (input) => {
+        const submitTool = input.customTools?.find((t) => t.name === "submit_result");
+        await submitTool?.execute(
+          "tc-submit-abort",
+          {
+            status: "completed",
+            summary: "Claimed completed before abort",
+            verificationPassed: true,
+            verificationEvidence: "ok",
+          },
+          undefined,
+          undefined,
+          {} as never,
+        );
+        controller.abort(new Error("cancelled by user"));
+        return {
+          ok: false,
+          summary: "Pi session aborted: cancelled by user",
+          outputText: "",
+          stderr: "cancelled by user",
+          verificationEvidence: "cancelled by user",
+        };
+      },
+    });
+
+    const { ctx } = makeCtx({
+      taskId: "pi-submit-abort-1",
+      worktreePath: os.tmpdir(),
+      signal: controller.signal,
+    });
+    const receipt = await worker.execute(
+      {
+        taskId: "pi-submit-abort-1",
+        workerKind: "pi",
+        goal: "Aborted task",
+        instructions: "Abort mid-run",
+      },
+      ctx,
+    );
+
+    expect(receipt.status).toBe("failed");
+    expect(receipt.summary).toContain("aborted");
+    expect(receipt.verification.passed).toBe(false);
+  });
+
+  it("defaultPiSessionRunner enforces softRequestBudget via steer and sends submit_result reminder", async () => {
+    let listener: ((event: unknown) => void) | undefined;
+    const prompts: string[] = [];
+    const steers: string[] = [];
+
+    piMocks.stubResourceLoader = true;
+    piMocks.createAgentSessionImpl = async () => ({
+      session: {
+        subscribe: (fn: (event: unknown) => void) => {
+          listener = fn;
+          return () => {};
+        },
+        steer: async (text: string) => {
+          steers.push(text);
+        },
+        prompt: async (text: string) => {
+          prompts.push(text);
+          if (prompts.length === 1) {
+            listener?.({ type: "turn_start" });
+            listener?.({ type: "turn_start" });
+            listener?.({ type: "turn_start" });
+          }
+        },
+        getLastAssistantText: () => "Done after reminder",
+        dispose: () => {},
+      },
+    });
+
+    try {
+      const worker = new PiWorker({
+        exec: async () => ({ exitCode: 0, stdout: "false\n", stderr: "" }),
+        softRequestBudget: 2,
+        maxSubmitResultReminders: 1,
+      });
+      const { ctx } = makeCtx({ taskId: "pi-budget-1", worktreePath: os.tmpdir() });
+      const receipt = await worker.execute(
+        {
+          taskId: "pi-budget-1",
+          workerKind: "pi",
+          goal: "Budget test",
+          instructions: "Run multiple turns",
+        },
+        ctx,
+      );
+
+      expect(receipt.status).toBe("completed");
+      expect(steers).toHaveLength(1);
+      expect(steers[0]).toContain("Soft request budget reached (2/2 turns)");
+      expect(steers[0]).toContain("submit_result");
+      expect(prompts).toHaveLength(2);
+      expect(prompts[1]).toContain("submit_result");
+    } finally {
+      piMocks.createAgentSessionImpl = undefined;
+      piMocks.stubResourceLoader = false;
+    }
   });
 });

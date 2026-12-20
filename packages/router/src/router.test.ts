@@ -2263,4 +2263,149 @@ describe("ThinRouter", () => {
     const record = memory.routing.listRecent(5).find((r) => r.taskId === "task-selfterm-blocked");
     expect(record?.outcome).toBe("blocked");
   });
+
+  it("forwards extended WorkerTaskSpec fields, fires onTaskDispatched before turn ends, and blocks kill command/args", async () => {
+    const dispatchedSpecs: Parameters<typeof supervisor.dispatch>[0][] = [];
+    const hookEvents: Array<{
+      recordTaskId: string;
+      spec: Parameters<typeof supervisor.dispatch>[0];
+      turnFinished: boolean;
+    }> = [];
+    let turnFinished = false;
+
+    supervisor.registerRunner("headless", {
+      async execute(spec) {
+        dispatchedSpecs.push(spec);
+        return {
+          taskId: spec.taskId,
+          workerKind: "headless",
+          status: "completed",
+          summary: "ok",
+          artifacts: [],
+          verification: { passed: true, evidence: "ok" },
+          fileTrails: [],
+          nextActions: [],
+        };
+      },
+    });
+
+    const backend: RouterModelBackend = {
+      async runTurn(ctx) {
+        const dispatchTool = ctx.tools.find((t) => t.name === "dispatch_worker");
+        if (!dispatchTool) {
+          throw new Error("Expected dispatch_worker tool to be registered");
+        }
+
+        // 1. Valid dispatch with extended fields
+        await dispatchTool.execute(
+          "call-ext",
+          {
+            taskId: "task-ext-1",
+            workerKind: "headless",
+            goal: "Run echo command",
+            instructions: "echo hello",
+            branchBase: "develop",
+            timeoutMs: 30_000,
+            sednaSessionId: "pa-sedna-42",
+            command: "echo",
+            args: ["hello", "world"],
+            idempotencyKey: "idem-ext-1",
+          },
+          undefined,
+          undefined,
+          {} as never,
+        );
+
+        // Hook MUST have fired synchronously during dispatch, before turn finishes
+        expect(hookEvents).toHaveLength(1);
+        expect(hookEvents[0]?.turnFinished).toBe(false);
+        expect(hookEvents[0]?.recordTaskId).toBe("task-ext-1");
+        expect(hookEvents[0]?.spec).toEqual(
+          expect.objectContaining({
+            taskId: "task-ext-1",
+            workerKind: "headless",
+            branchBase: "develop",
+            timeoutMs: 30_000,
+            sednaSessionId: "pa-sedna-42",
+            metadata: {
+              command: "echo",
+              args: ["hello", "world"],
+              idempotencyKey: "idem-ext-1",
+            },
+          }),
+        );
+
+        // 2. Blocked kill via command + args
+        const blockedRes = await dispatchTool.execute(
+          "call-kill-cmd",
+          {
+            taskId: "task-kill-cmd",
+            workerKind: "headless",
+            goal: "Stop process",
+            instructions: "safe text here",
+            command: "kill",
+            args: [String(process.pid)],
+          },
+          undefined,
+          undefined,
+          {} as never,
+        );
+        const details = blockedRes.details as { error?: string; taskId?: string };
+        expect(details.error).toBe("SELF_TERMINATION_BLOCKED");
+        expect(details.taskId).toBe("task-kill-cmd");
+
+        return { text: "Done." };
+      },
+    };
+
+    const router = new ThinRouter({
+      memory,
+      supervisor,
+      backend,
+      onTaskDispatched: (record, spec) => {
+        hookEvents.push({ recordTaskId: record.taskId, spec, turnFinished });
+      },
+    });
+
+    await router.handleMessage("Run extended dispatch");
+    turnFinished = true;
+
+    expect(dispatchedSpecs).toHaveLength(1);
+    expect(dispatchedSpecs[0]?.branchBase).toBe("develop");
+    expect(dispatchedSpecs[0]?.timeoutMs).toBe(30_000);
+    expect(dispatchedSpecs[0]?.sednaSessionId).toBe("pa-sedna-42");
+    expect(dispatchedSpecs[0]?.metadata).toEqual({
+      command: "echo",
+      args: ["hello", "world"],
+      idempotencyKey: "idem-ext-1",
+    });
+
+    // Also verify dispatchTask() invokes onTaskDispatched and remaps spec.taskId when supervisor returns another taskId
+    const dispatchSpy = vi.spyOn(supervisor, "dispatch").mockResolvedValueOnce({
+      taskId: "task-remapped-99",
+      workerKind: "headless",
+      goal: "Direct dispatch",
+      status: "queued",
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    });
+    try {
+      await router.dispatchTask({
+        taskId: "task-orig-99",
+        workerKind: "headless",
+        goal: "Direct dispatch",
+        instructions: "echo direct",
+      });
+    } finally {
+      dispatchSpy.mockRestore();
+    }
+    expect(hookEvents).toHaveLength(2);
+    expect(hookEvents[1]?.recordTaskId).toBe("task-remapped-99");
+    expect(hookEvents[1]?.spec.taskId).toBe("task-remapped-99");
+
+    const blockedRecord = memory.routing.listRecent(10).find((r) => r.taskId === "task-kill-cmd");
+    expect(blockedRecord?.outcome).toBe("blocked");
+
+    await supervisor.waitForTask("task-ext-1");
+  });
 });

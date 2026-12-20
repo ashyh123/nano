@@ -942,6 +942,84 @@ describe("approval guardrails", () => {
       expect(result.blocked, `expected "${cmd}" to be allowed`).toBe(false);
     }
   });
+
+  it("returns task spec from memory and from durableStore after restart", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pa-sup-spec-"));
+    const storePath = path.join(tmpDir, "tasks.db");
+    const socket1 = nextTempSocketPath();
+    const socket2 = nextTempSocketPath();
+    cleanupPaths.push(tmpDir, socket1, socket2);
+
+    const spec = {
+      taskId: "task-spec-1",
+      workerKind: "headless" as const,
+      goal: "Run lint check",
+      instructions: "Run pnpm lint",
+      cwd: tmpDir,
+      branchBase: "main",
+      timeoutMs: 15_000,
+      sednaSessionId: "pa-sess-1",
+      metadata: {
+        command: "echo",
+        args: ["ok"],
+        idempotencyKey: "idem-spec-1",
+      },
+    };
+
+    const sup1 = new TaskSupervisor({ socketPath: socket1, storePath });
+    sup1.registerRunner("headless", {
+      async execute(s) {
+        return {
+          taskId: s.taskId,
+          workerKind: "headless",
+          status: "completed",
+          summary: "done",
+          artifacts: [],
+          verification: { passed: true, evidence: "ok" },
+          fileTrails: [],
+          nextActions: [],
+        };
+      },
+    });
+    await sup1.start();
+    try {
+      await sup1.dispatch(spec);
+      expect(sup1.getTaskSpec("task-spec-1")).toEqual(spec);
+      expect(sup1.getTaskSpec("nonexistent-task")).toBeUndefined();
+      await sup1.waitForTask("task-spec-1");
+    } finally {
+      await sup1.stop();
+    }
+
+    const sup2 = new TaskSupervisor({ socketPath: socket2, storePath });
+    await sup2.start();
+    try {
+      expect(sup2.getTaskSpec("task-spec-1")).toEqual(spec);
+    } finally {
+      await sup2.stop();
+    }
+
+    // Invalid specJson in durableStore returns undefined instead of throwing
+    const store = new DurableTaskStore(storePath);
+    try {
+      const now = new Date().toISOString();
+      store.upsertTask(
+        {
+          taskId: "task-bad-json",
+          workerKind: "headless",
+          goal: "bad json",
+          status: "failed",
+          createdAt: now,
+          updatedAt: now,
+        },
+        { specJson: "{not valid json" },
+      );
+      const sup3 = new TaskSupervisor({ socketPath: nextTempSocketPath(), durableStore: store });
+      expect(sup3.getTaskSpec("task-bad-json")).toBeUndefined();
+    } finally {
+      store.close();
+    }
+  });
 });
 
 async function viWaitFor(predicate: () => boolean, timeoutMs = 2000): Promise<void> {

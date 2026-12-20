@@ -145,6 +145,7 @@ export interface DaemonRuntime {
   handleInboundMessage: (
     message: ChannelInboundMessage,
     reply: (card: LayeredCard) => Promise<void>,
+    meta?: { feishuReceiveId?: string },
   ) => Promise<void>;
   stop: () => Promise<void>;
 }
@@ -362,13 +363,44 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
       })
     : null;
 
+  type ReplyTarget = (card: LayeredCard) => Promise<void>;
+  const taskReplyTargets = new Map<string, ReplyTarget>();
+  const taskFeishuTargets = new Map<string, string>();
+  const dispatchedSpecs = new Map<string, WorkerTaskSpec>();
+  interface InboundContext {
+    reply: ReplyTarget;
+    feishuReceiveId?: string;
+    boundTaskIds: Set<string>;
+  }
+  let activeInboundContext: InboundContext | null = null;
+  let inboundRouterQueue: Promise<void> = Promise.resolve();
+  const runOnRouterQueue = <T>(ctx: InboundContext | null, fn: () => Promise<T>): Promise<T> => {
+    const run = async (): Promise<T> => {
+      activeInboundContext = ctx;
+      try {
+        return await fn();
+      } finally {
+        activeInboundContext = null;
+      }
+    };
+    const next = inboundRouterQueue.then(run, run);
+    inboundRouterQueue = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    return next;
+  };
+
   const telegramHasDefaultTarget = Boolean(telegramOpts?.defaultChatId);
   const progressTracker =
     feishu && process.env.PA_STREAM_PROGRESS !== "0"
       ? new TaskProgressTracker({
           headlessInitialDelayMs: 1200,
-          sendCard: async (card) => {
-            const target = feishu.getLastReceiveId() ?? feishuOpts?.defaultReceiveId;
+          sendCard: async (card, taskId) => {
+            const target =
+              (taskId ? taskFeishuTargets.get(taskId) : undefined) ??
+              feishu.getLastReceiveId() ??
+              feishuOpts?.defaultReceiveId;
             if (!target) {
               return undefined;
             }
@@ -441,8 +473,6 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
     await broadcastToIm(card);
   }
 
-  type ReplyTarget = (card: LayeredCard) => Promise<void>;
-  const taskReplyTargets = new Map<string, ReplyTarget>();
   const canRunWorkerCompletionCallback = (): boolean =>
     Boolean(options.enableWorkerCompletionCallback ?? true) &&
     (Boolean(options.routerBackend) || hasConfiguredLlmKey());
@@ -462,6 +492,16 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
     channel: "daemon",
     onActivity: () => {
       dreamScheduler?.recordUserActivity();
+    },
+    onTaskDispatched: (record, spec) => {
+      dispatchedSpecs.set(record.taskId, spec);
+      if (activeInboundContext) {
+        activeInboundContext.boundTaskIds.add(record.taskId);
+        taskReplyTargets.set(record.taskId, activeInboundContext.reply);
+        if (activeInboundContext.feishuReceiveId) {
+          taskFeishuTargets.set(record.taskId, activeInboundContext.feishuReceiveId);
+        }
+      }
     },
     onCard: (card) => {
       options.onCard?.(card);
@@ -559,8 +599,6 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
     completionCoalescer.enqueue(broadcastToIm, update);
   }
 
-  const dispatchedSpecs = new Map<string, WorkerTaskSpec>();
-
   dreamScheduler = new DreamScheduler({
     consolidator: memory.dream,
     generator: dreamGenerator,
@@ -633,7 +671,7 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
         return;
       }
       router.refreshMemorySnapshotIfIdle();
-      const result = await router.handleMessage(payload.prompt);
+      const result = await runOnRouterQueue(null, () => router.handleMessage(payload.prompt));
       const hasAttentionCard = result.cards.some(
         (card) => card.status === "failed" || card.status === "blocked",
       );
@@ -723,12 +761,22 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
   async function handleInboundMessage(
     message: ChannelInboundMessage,
     reply: (card: LayeredCard) => Promise<void>,
+    meta?: { feishuReceiveId?: string },
   ): Promise<void> {
     dreamScheduler.recordUserActivity();
     const line = message.text.trim();
     if (!line) {
       return;
     }
+
+    const feishuReceiveId =
+      meta?.feishuReceiveId ??
+      (message.channel === "feishu"
+        ? feishuOpts?.receiveIdType === "open_id" && message.senderId !== "unknown"
+          ? message.senderId
+          : (extractFeishuChatId(message) ??
+            (message.senderId !== "unknown" ? message.senderId : undefined))
+        : undefined);
 
     const sendReply = async (card: LayeredCard): Promise<void> => {
       options.onCard?.(card);
@@ -1146,6 +1194,9 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
       }
       dispatchedSpecs.set(record.taskId, { ...parsed.spec, taskId: record.taskId });
       taskReplyTargets.set(record.taskId, reply);
+      if (feishuReceiveId) {
+        taskFeishuTargets.set(record.taskId, feishuReceiveId);
+      }
       await sendReply(
         LayeredCardSchema.parse({
           id: randomUUID(),
@@ -1172,9 +1223,21 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
     }
 
     try {
-      const result = await router.handleMessage(line);
+      const boundTaskIds = new Set<string>();
+      const ctx: InboundContext = {
+        reply,
+        ...(feishuReceiveId ? { feishuReceiveId } : {}),
+        boundTaskIds,
+      };
+      const result = await runOnRouterQueue(ctx, () => router.handleMessage(line));
       for (const taskId of result.dispatchedTaskIds) {
+        if (boundTaskIds.has(taskId)) {
+          continue;
+        }
         taskReplyTargets.set(taskId, reply);
+        if (feishuReceiveId) {
+          taskFeishuTargets.set(taskId, feishuReceiveId);
+        }
       }
       for (const card of result.cards) {
         if (isSuppressedImMemoryCard(card)) {
@@ -1203,15 +1266,19 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
           ? msg.senderId
           : extractFeishuChatId(msg);
       log(`[pa-daemon] inbound channel=${msg.channel} len=${msg.text.length}`);
-      await handleInboundMessage(msg, async (card) => {
-        try {
-          await feishu.sendCard(card, replyTarget);
-        } catch (err) {
-          log(
-            `[pa-daemon] feishu sendCard error: ${err instanceof Error ? err.message : String(err)}`,
-          );
-        }
-      });
+      await handleInboundMessage(
+        msg,
+        async (card) => {
+          try {
+            await feishu.sendCard(card, replyTarget);
+          } catch (err) {
+            log(
+              `[pa-daemon] feishu sendCard error: ${err instanceof Error ? err.message : String(err)}`,
+            );
+          }
+        },
+        replyTarget ? { feishuReceiveId: replyTarget } : undefined,
+      );
     });
   }
 
@@ -1329,7 +1396,8 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
       const taskStatus = taskRecord?.status;
       const taskGoal = taskRecord?.goal;
       const outcome = mapExitEventToRouteOutcome(event, taskStatus);
-      const originalSpec = dispatchedSpecs.get(event.taskId);
+      const originalSpec =
+        dispatchedSpecs.get(event.taskId) ?? supervisor.getTaskSpec(event.taskId);
       dispatchedSpecs.delete(event.taskId);
       const exitReason = computeExitReason(event);
       const isCancelledOrInterrupted = outcome === "cancelled" || outcome === "interrupted";
@@ -1352,6 +1420,7 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
       });
       if (event.workerKind === "dreaming") {
         taskReplyTargets.delete(event.taskId);
+        taskFeishuTargets.delete(event.taskId);
         const dreamRecord = findDreamRunFromExit(memory, event);
         if (dreamRecord) {
           const res = router.notifyDreamCompleted(dreamRecord);
@@ -1383,11 +1452,13 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
       }
       if (isCancelledOrInterrupted) {
         taskReplyTargets.delete(event.taskId);
+        taskFeishuTargets.delete(event.taskId);
       }
       if (
         event.receipt &&
         !isCancelledOrInterrupted &&
-        (event.receipt.verification.passed || originalSpec !== undefined)
+        (event.receipt.verification.passed ||
+          (originalSpec !== undefined && event.receipt.status === "completed"))
       ) {
         const receipt = event.receipt;
         void router
@@ -1406,9 +1477,16 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
               res.needsRework && Boolean(res.reworkTaskId || res.reworkMessageSent);
             if (isReworking) {
               const originTarget = taskReplyTargets.get(event.taskId);
-              if (res.reworkTaskId && originTarget) {
-                taskReplyTargets.set(res.reworkTaskId, originTarget);
-                taskReplyTargets.delete(event.taskId);
+              const originFeishuTarget = taskFeishuTargets.get(event.taskId);
+              if (res.reworkTaskId) {
+                if (originTarget) {
+                  taskReplyTargets.set(res.reworkTaskId, originTarget);
+                  taskReplyTargets.delete(event.taskId);
+                }
+                if (originFeishuTarget) {
+                  taskFeishuTargets.set(res.reworkTaskId, originFeishuTarget);
+                  taskFeishuTargets.delete(event.taskId);
+                }
               }
               if (!callbackEnabled) {
                 for (const card of res.cards) {
@@ -1426,6 +1504,7 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
               }
               return;
             }
+            taskFeishuTargets.delete(event.taskId);
             if (callbackEnabled) {
               enqueueExitCompletion(
                 buildWorkerCompletionUpdate(event, outcome, exitReason, taskGoal),
@@ -1446,6 +1525,7 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
             }
           })
           .catch((err) => {
+            taskFeishuTargets.delete(event.taskId);
             log(
               `[pa-daemon] verifyReceiptWithRework error: ${err instanceof Error ? err.message : String(err)}`,
             );
@@ -1457,6 +1537,7 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
           });
         return;
       }
+      taskFeishuTargets.delete(event.taskId);
       if (callbackEnabled) {
         enqueueExitCompletion(buildWorkerCompletionUpdate(event, outcome, exitReason, taskGoal));
         return;
@@ -1516,6 +1597,7 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
     stopPromise = (async () => {
       completionCoalescer.close();
       taskReplyTargets.clear();
+      taskFeishuTargets.clear();
       progressTracker?.close();
       cronScheduler.stop();
       dreamScheduler.stop();

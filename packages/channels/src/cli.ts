@@ -1008,7 +1008,8 @@ export async function createCliRuntime(options: CliChannelOptions = {}): Promise
       const taskStatus = taskRecord?.status;
       const taskGoal = taskRecord?.goal;
       const outcome = mapExitEventToRouteOutcome(event, taskStatus);
-      const originalSpec = dispatchedSpecs.get(event.taskId);
+      const originalSpec =
+        dispatchedSpecs.get(event.taskId) ?? supervisor.getTaskSpec(event.taskId);
       dispatchedSpecs.delete(event.taskId);
       const exitReason = computeExitReason(event);
       const callbackEnabled =
@@ -1049,7 +1050,8 @@ export async function createCliRuntime(options: CliChannelOptions = {}): Promise
         event.receipt &&
         outcome !== "cancelled" &&
         outcome !== "interrupted" &&
-        (event.receipt.verification.passed || originalSpec !== undefined)
+        (event.receipt.verification.passed ||
+          (originalSpec !== undefined && event.receipt.status === "completed"))
       ) {
         const receipt = event.receipt;
         if (callbackEnabled) {

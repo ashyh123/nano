@@ -61,7 +61,7 @@ interface TrackedTaskState {
 }
 
 export interface TaskProgressTrackerOptions {
-  sendCard: (card: LayeredCard) => Promise<string | undefined>;
+  sendCard: (card: LayeredCard, taskId?: string) => Promise<string | undefined>;
   updateCard: (messageId: string, card: LayeredCard) => Promise<void>;
   throttleMs?: number;
   headlessInitialDelayMs?: number;
@@ -261,7 +261,7 @@ function buildProgressCard(entry: TrackedTaskState): LayeredCard {
  * interactive progress cards via a single `sendCard` followed by `updateCard`.
  */
 export class TaskProgressTracker {
-  private readonly sendCardFn: (card: LayeredCard) => Promise<string | undefined>;
+  private readonly sendCardFn: (card: LayeredCard, taskId?: string) => Promise<string | undefined>;
   private readonly updateCardFn: (messageId: string, card: LayeredCard) => Promise<void>;
   private readonly throttleMs: number;
   private readonly headlessInitialDelayMs: number;
@@ -516,7 +516,7 @@ export class TaskProgressTracker {
     entry.dirty = false;
     const createPromise = (async (): Promise<string | undefined> => {
       try {
-        const messageId = await this.sendCardFn(card);
+        const messageId = await this.sendCardFn(card, entry.taskId);
         if (messageId) {
           entry.messageId = messageId;
           this.recordLiveCard(entry.taskId);

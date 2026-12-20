@@ -65,6 +65,7 @@ export function createProgressBuffer(options: ProgressBufferOptions): ProgressBu
 export interface SessionProgressSubscriptionOptions {
   onOutputChunk?: (chunk: string) => void;
   onProgress?: (kind: ProgressKind, text: string) => void;
+  onTurnStart?: () => void;
   throttleMs?: number;
 }
 
@@ -79,8 +80,12 @@ export function subscribeSessionProgress(
 ): SessionProgressSubscription {
   const hasOutputChunk = typeof options.onOutputChunk === "function";
   const hasProgress = typeof options.onProgress === "function";
+  const hasTurnStart = typeof options.onTurnStart === "function";
 
-  if ((!hasOutputChunk && !hasProgress) || typeof session.subscribe !== "function") {
+  if (
+    (!hasOutputChunk && !hasProgress && !hasTurnStart) ||
+    typeof session.subscribe !== "function"
+  ) {
     return {
       flush: () => {},
       dispose: () => {},
@@ -111,6 +116,11 @@ export function subscribeSessionProgress(
   };
 
   const unsubscribe = session.subscribe((event) => {
+    if (event.type === "turn_start") {
+      options.onTurnStart?.();
+      return;
+    }
+
     if (event.type === "message_update") {
       const msgEvent = event.assistantMessageEvent;
       if (msgEvent.type === "thinking_delta") {

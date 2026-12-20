@@ -274,6 +274,7 @@ export interface ThinRouterOptions {
   persistSession?: boolean;
   onCard?: (card: LayeredCard) => void;
   onActivity?: () => void;
+  onTaskDispatched?: (record: TaskRecord, spec: WorkerTaskSpec) => void;
   calmGuard?: CalmGuard;
   maxOnlineWritesPerTurn?: number;
   sessionId?: string;
@@ -1067,6 +1068,7 @@ export class ThinRouter {
   private readonly l0Snapshot: L0CoreResult;
   private readonly onCard?: (card: LayeredCard) => void;
   private readonly onActivity?: () => void;
+  private readonly onTaskDispatched?: (record: TaskRecord, spec: WorkerTaskSpec) => void;
   private readonly writeBudgetTracker: WriteBudgetTracker;
   private readonly channel: string;
   private sessionId: string;
@@ -1101,6 +1103,7 @@ export class ThinRouter {
     this.l0Snapshot = options.memory.l0;
     this.onCard = options.onCard;
     this.onActivity = options.onActivity;
+    this.onTaskDispatched = options.onTaskDispatched;
     this.writeBudgetTracker = new WriteBudgetTracker(options.maxOnlineWritesPerTurn);
     this.channel = options.channel ?? "router";
     this.sessionId = options.sessionId ?? `router-${randomUUID().slice(0, 8)}`;
@@ -1639,7 +1642,19 @@ export class ThinRouter {
         instructions: Type.String({ description: "Detailed worker instructions" }),
         cwd: Type.Optional(Type.String()),
         repoRoot: Type.Optional(Type.String()),
+        branchBase: Type.Optional(Type.String()),
+        timeoutMs: Type.Optional(
+          Type.Integer({ minimum: 1, description: "Optional task timeout in milliseconds" }),
+        ),
+        sednaSessionId: Type.Optional(Type.String()),
         sednaSpace: Type.Optional(Type.String()),
+        command: Type.Optional(
+          Type.String({ description: "Executable for headless direct execFile without shell" }),
+        ),
+        args: Type.Optional(
+          Type.Array(Type.String(), { description: "Arguments paired with command" }),
+        ),
+        idempotencyKey: Type.Optional(Type.String()),
       }),
       execute: async (_toolCallId, params) => {
         if (!this.supervisor) {
@@ -1648,7 +1663,11 @@ export class ThinRouter {
         const taskId = params.taskId ?? `task-${randomUUID().slice(0, 8)}`;
         const workerKind = params.workerKind as WorkerKind;
         if (workerKind === "headless") {
-          const selfTerm = detectDaemonSelfTermination(params.instructions);
+          const instrSelfTerm = detectDaemonSelfTermination(params.instructions);
+          const cmdSelfTerm = params.command
+            ? detectDaemonSelfTermination(`${params.command} ${(params.args ?? []).join(" ")}`)
+            : { blocked: false as const };
+          const selfTerm = instrSelfTerm.blocked ? instrSelfTerm : cmdSelfTerm;
           if (selfTerm.blocked) {
             const routingEntry = this.memory.routing.record({
               sessionId: this.sessionId,
@@ -1693,6 +1712,16 @@ export class ThinRouter {
             message: circuit.message,
           });
         }
+        const metadata: Record<string, unknown> = {};
+        if (params.command !== undefined) {
+          metadata.command = params.command;
+        }
+        if (params.args !== undefined) {
+          metadata.args = params.args;
+        }
+        if (params.idempotencyKey !== undefined) {
+          metadata.idempotencyKey = params.idempotencyKey;
+        }
         const spec: WorkerTaskSpec = {
           taskId,
           workerKind,
@@ -1701,7 +1730,11 @@ export class ThinRouter {
           instructions: params.instructions,
           cwd: params.cwd,
           repoRoot: params.repoRoot,
+          branchBase: params.branchBase,
+          timeoutMs: params.timeoutMs,
+          sednaSessionId: params.sednaSessionId,
           sednaSpace: params.sednaSpace,
+          ...(Object.keys(metadata).length > 0 ? { metadata } : {}),
         };
         const routingEntry = this.memory.routing.record({
           sessionId: this.sessionId,
@@ -1735,6 +1768,9 @@ export class ThinRouter {
             taskId: record.taskId,
           });
         }
+        const dispatchedSpec =
+          record.taskId !== spec.taskId ? { ...spec, taskId: record.taskId } : spec;
+        this.onTaskDispatched?.(record, dispatchedSpec);
         this.turnDispatchedTaskIds.push(record.taskId);
         return makeToolTextResult({
           ...record,
@@ -2190,6 +2226,9 @@ export class ThinRouter {
         taskId: record.taskId,
       });
     }
+    const dispatchedSpec =
+      record.taskId !== spec.taskId ? { ...spec, taskId: record.taskId } : spec;
+    this.onTaskDispatched?.(record, dispatchedSpec);
     return record;
   }
 

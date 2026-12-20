@@ -676,4 +676,373 @@ describe("Worker -> Router real-time completion callbacks", () => {
       await runtime.close();
     }
   });
+
+  it("routes callback to originating reply target even when worker exits <50ms during a 500ms Router turn", async () => {
+    restoreEnv = clearLlmEnv();
+    const { tmpDir, dataDir, sockPath } = createTempFixture("pa-cb-fast-race-");
+    tempDirs.push(tmpDir);
+    sockPaths.push(sockPath);
+
+    const feishuMock = createMockFeishuFetch();
+    const originReplies: LayeredCard[] = [];
+    let workerExitedAt = 0;
+    let routerTurnEndedAt = 0;
+
+    const backend: RouterModelBackend = {
+      async runTurn(ctx: RouterTurnContext) {
+        if (ctx.userMessage.includes("快速任务")) {
+          const dispatchTool = ctx.tools.find((t) => t.name === "dispatch_worker");
+          expect(dispatchTool).toBeDefined();
+          if (dispatchTool) {
+            await dispatchTool.execute(
+              "call-race-1",
+              {
+                workerKind: "headless",
+                goal: "Fast race check",
+                instructions: "echo race-ok",
+                taskId: "cb-race-hd-1",
+              },
+              undefined,
+              undefined,
+              {} as never,
+            );
+          }
+          // Hold the dispatching turn open well past workerCompletionCoalesceMs (30ms).
+          await new Promise((resolve) => setTimeout(resolve, 500));
+          routerTurnEndedAt = Date.now();
+          return {
+            text: "已派发快速任务。",
+            dispatchedTaskIds: ["cb-race-hd-1"],
+          };
+        }
+        return {
+          text: `回调结果：${ctx.userMessage.includes("race-ok") ? "race-ok" : "missing"}`,
+        };
+      },
+    };
+
+    const runtime = await createDaemonRuntime({
+      dataDir,
+      socketPath: sockPath,
+      startImAdapters: false,
+      enableDreamScheduler: false,
+      enableCronScheduler: false,
+      workerCompletionCoalesceMs: 30,
+      routerBackend: backend,
+      feishu: {
+        appId: "cli_cb_race",
+        appSecret: "sec_cb_race",
+        defaultReceiveId: "oc_default_fallback",
+        apiBaseUrl: "https://feishu.cb-race.test",
+        fetchImpl: feishuMock.fetchImpl,
+      },
+    });
+
+    try {
+      runtime.supervisor.registerRunner("headless", {
+        async execute(spec) {
+          await new Promise((resolve) => setTimeout(resolve, 10));
+          workerExitedAt = Date.now();
+          return {
+            taskId: spec.taskId,
+            workerKind: spec.workerKind,
+            status: "completed",
+            summary: "race-ok",
+            artifacts: [],
+            verification: { passed: true, evidence: "race-ok" },
+            fileTrails: [],
+            nextActions: [],
+          };
+        },
+      });
+
+      await runtime.handleInboundMessage(
+        {
+          id: crypto.randomUUID(),
+          channel: "feishu",
+          senderId: "ou_race_user",
+          metadata: { chatId: "oc_origin_race" },
+          text: "快速任务",
+          receivedAt: new Date().toISOString(),
+        },
+        async (card) => {
+          originReplies.push(card);
+        },
+      );
+
+      await waitForCondition(
+        () => originReplies.some((c) => c.body.includes("回调结果：race-ok")),
+        "originating replyTarget receives callback instead of fallback broadcastToIm",
+      );
+
+      expect(workerExitedAt).toBeGreaterThan(0);
+      expect(routerTurnEndedAt).toBeGreaterThan(workerExitedAt);
+      expect(feishuMock.posts.some((p) => p.content.includes("回调结果：race-ok"))).toBe(false);
+    } finally {
+      await runtime.stop();
+    }
+  });
+
+  it("triggers automatic verifyReceiptWithRework for tool-dispatched (dispatch_worker) tasks failing verification", async () => {
+    restoreEnv = clearLlmEnv();
+    const { tmpDir, dataDir, sockPath } = createTempFixture("pa-cb-tool-rework-");
+    tempDirs.push(tmpDir);
+    sockPaths.push(sockPath);
+
+    const seenTaskIds: string[] = [];
+    const originReplies: LayeredCard[] = [];
+
+    const backend: RouterModelBackend = {
+      async runTurn(ctx: RouterTurnContext) {
+        if (ctx.userMessage.includes("跑校验")) {
+          const dispatchTool = ctx.tools.find((t) => t.name === "dispatch_worker");
+          expect(dispatchTool).toBeDefined();
+          if (dispatchTool) {
+            await dispatchTool.execute(
+              "call-tool-rework-1",
+              {
+                workerKind: "headless",
+                goal: "Run verification via tool",
+                instructions: "run-check",
+                taskId: "cb-tool-rw-1",
+              },
+              undefined,
+              undefined,
+              {} as never,
+            );
+          }
+          return {
+            text: "已启动校验任务。",
+            dispatchedTaskIds: ["cb-tool-rw-1"],
+          };
+        }
+        return {
+          text: ctx.userMessage.includes("tool-attempt-2-passed")
+            ? "工具任务重试后通过"
+            : `Unexpected: ${ctx.userMessage}`,
+        };
+      },
+    };
+
+    const runtime = await createDaemonRuntime({
+      dataDir,
+      socketPath: sockPath,
+      startImAdapters: false,
+      enableDreamScheduler: false,
+      enableCronScheduler: false,
+      workerCompletionCoalesceMs: 40,
+      routerBackend: backend,
+    });
+
+    const spy = vi.spyOn(runtime.router, "handleWorkerCompletion");
+
+    try {
+      runtime.supervisor.registerRunner("headless", {
+        async execute(spec) {
+          seenTaskIds.push(spec.taskId);
+          if (seenTaskIds.length === 1) {
+            return {
+              taskId: spec.taskId,
+              workerKind: spec.workerKind,
+              status: "completed",
+              summary: "tool-attempt-1-failed",
+              artifacts: [],
+              verification: { passed: false, evidence: "lint failed once" },
+              fileTrails: [],
+              nextActions: ["fix lint and retry"],
+            };
+          }
+          return {
+            taskId: spec.taskId,
+            workerKind: spec.workerKind,
+            status: "completed",
+            summary: "tool-attempt-2-passed",
+            artifacts: [],
+            verification: { passed: true, evidence: "lint clean" },
+            fileTrails: [],
+            nextActions: [],
+          };
+        },
+      });
+
+      await runtime.handleInboundMessage(
+        {
+          id: crypto.randomUUID(),
+          channel: "feishu",
+          senderId: "ou_tool_rw",
+          metadata: { chatId: "oc_tool_rw" },
+          text: "跑校验",
+          receivedAt: new Date().toISOString(),
+        },
+        async (card) => {
+          originReplies.push(card);
+        },
+      );
+
+      await waitForCondition(
+        () => originReplies.some((c) => c.body.includes("工具任务重试后通过")),
+        "tool-dispatched task triggers rework and delivers final callback to originating replyTarget",
+      );
+
+      expect(seenTaskIds).toHaveLength(2);
+      expect(seenTaskIds[0]).toBe("cb-tool-rw-1");
+      expect(spy).toHaveBeenCalledTimes(1);
+      expect(spy.mock.calls[0]?.[0]?.[0]?.taskId).toBe(seenTaskIds[1]);
+    } finally {
+      await runtime.stop();
+    }
+  });
+
+  it("routes progressTracker cards to each task's own bound Feishu chat receiveId", async () => {
+    restoreEnv = clearLlmEnv();
+    const { tmpDir, dataDir, sockPath } = createTempFixture("pa-cb-multi-chat-");
+    tempDirs.push(tmpDir);
+    sockPaths.push(sockPath);
+
+    const feishuMock = createMockFeishuFetch();
+    const releaseMap = new Map<string, () => void>();
+    const startedMap = new Map<string, () => void>();
+    const startedPromises = {
+      A: new Promise<void>((resolve) => startedMap.set("task-chat-A", resolve)),
+      B: new Promise<void>((resolve) => startedMap.set("task-chat-B", resolve)),
+    };
+
+    const backend: RouterModelBackend = {
+      async runTurn(ctx: RouterTurnContext) {
+        const dispatchTool = ctx.tools.find((t) => t.name === "dispatch_worker");
+        if (ctx.userMessage.includes("ALPHA") && dispatchTool) {
+          await dispatchTool.execute(
+            "call-chat-a",
+            {
+              workerKind: "pi",
+              goal: "Task for chat Alpha",
+              instructions: "alpha work",
+              taskId: "task-chat-A",
+            },
+            undefined,
+            undefined,
+            {} as never,
+          );
+          return { text: "Alpha dispatched", dispatchedTaskIds: ["task-chat-A"] };
+        }
+        if (ctx.userMessage.includes("BETA") && dispatchTool) {
+          await dispatchTool.execute(
+            "call-chat-b",
+            {
+              workerKind: "pi",
+              goal: "Task for chat Beta",
+              instructions: "beta work",
+              taskId: "task-chat-B",
+            },
+            undefined,
+            undefined,
+            {} as never,
+          );
+          return { text: "Beta dispatched", dispatchedTaskIds: ["task-chat-B"] };
+        }
+        return { text: `Done: ${ctx.userMessage}` };
+      },
+    };
+
+    const runtime = await createDaemonRuntime({
+      dataDir,
+      socketPath: sockPath,
+      startImAdapters: false,
+      enableDreamScheduler: false,
+      enableCronScheduler: false,
+      workerCompletionCoalesceMs: 40,
+      routerBackend: backend,
+      feishu: {
+        appId: "cli_cb_multi",
+        appSecret: "sec_cb_multi",
+        defaultReceiveId: "oc_default_unused",
+        apiBaseUrl: "https://feishu.cb-multi.test",
+        fetchImpl: feishuMock.fetchImpl,
+      },
+    });
+
+    try {
+      let emitA: ((text: string) => void) | undefined;
+      let emitB: ((text: string) => void) | undefined;
+
+      runtime.supervisor.registerRunner("pi", {
+        async execute(spec, ctx) {
+          if (spec.taskId === "task-chat-A") {
+            emitA = (text) => ctx.emitProgress("output", text);
+          } else if (spec.taskId === "task-chat-B") {
+            emitB = (text) => ctx.emitProgress("output", text);
+          }
+          startedMap.get(spec.taskId)?.();
+          await new Promise<void>((resolve) => {
+            releaseMap.set(spec.taskId, resolve);
+          });
+          return {
+            taskId: spec.taskId,
+            workerKind: spec.workerKind,
+            status: "completed",
+            summary: `finished-${spec.taskId}`,
+            artifacts: [],
+            verification: { passed: true, evidence: "ok" },
+            fileTrails: [],
+            nextActions: [],
+          };
+        },
+      });
+
+      await runtime.feishu?.handleWebhookEvent({
+        header: { event_id: "evt-chat-a", event_type: "im.message.receive_v1" },
+        event: {
+          sender: { sender_id: { open_id: "ou_a" } },
+          message: {
+            message_id: "om_chat_a",
+            chat_id: "oc_chat_A",
+            message_type: "text",
+            content: JSON.stringify({ text: "ALPHA" }),
+          },
+        },
+      });
+      await startedPromises.A;
+
+      await runtime.feishu?.handleWebhookEvent({
+        header: { event_id: "evt-chat-b", event_type: "im.message.receive_v1" },
+        event: {
+          sender: { sender_id: { open_id: "ou_b" } },
+          message: {
+            message_id: "om_chat_b",
+            chat_id: "oc_chat_B",
+            message_type: "text",
+            content: JSON.stringify({ text: "BETA" }),
+          },
+        },
+      });
+      await startedPromises.B;
+
+      // lastReceiveId is now oc_chat_B, yet task-chat-A's progress card MUST still go to oc_chat_A.
+      emitA?.("alpha-progress-marker");
+      await waitForCondition(
+        () => feishuMock.posts.some((p) => p.content.includes("alpha-progress-marker")),
+        "progress card for task-chat-A sent",
+      );
+
+      emitB?.("beta-progress-marker");
+      await waitForCondition(
+        () => feishuMock.posts.some((p) => p.content.includes("beta-progress-marker")),
+        "progress card for task-chat-B sent",
+      );
+
+      const cardA = feishuMock.posts.find((p) => p.content.includes("alpha-progress-marker"));
+      const cardB = feishuMock.posts.find((p) => p.content.includes("beta-progress-marker"));
+      expect(cardA?.receiveId).toBe("oc_chat_A");
+      expect(cardB?.receiveId).toBe("oc_chat_B");
+
+      releaseMap.get("task-chat-A")?.();
+      releaseMap.get("task-chat-B")?.();
+      await runtime.supervisor.waitForTask("task-chat-A");
+      await runtime.supervisor.waitForTask("task-chat-B");
+    } finally {
+      releaseMap.get("task-chat-A")?.();
+      releaseMap.get("task-chat-B")?.();
+      await runtime.stop();
+    }
+  });
 });

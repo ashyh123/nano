@@ -11,6 +11,7 @@ import {
 import {
   type FileTrail,
   type ProgressKind,
+  type WorkerArtifact,
   type WorkerDoneReceipt,
   WorkerDoneReceiptSchema,
   type WorkerMessage,
@@ -19,6 +20,7 @@ import {
 import {
   type ApprovalAction,
   type ApprovalPolicyConfig,
+  detectDaemonSelfTermination,
   requestApprovalIfNeeded,
   type WorkerContext,
   type WorkerRunner,
@@ -27,6 +29,83 @@ import { subscribeSessionProgress } from "./progress.js";
 import { defaultExec, type ExecFn } from "./sedna-runner.js";
 
 const MAX_OUTPUT_BUFFER_CHARS = 32_768;
+const DEFAULT_MAX_SUBMIT_RESULT_REMINDERS = 1;
+const DEFAULT_SOFT_REQUEST_BUDGET = 40;
+
+export interface SubmittedPiResult {
+  status: "completed" | "failed" | "blocked";
+  summary: string;
+  verificationPassed: boolean;
+  verificationEvidence: string;
+  artifacts?: WorkerArtifact[];
+  nextActions?: string[];
+}
+
+const WorkerArtifactParams = Type.Object({
+  kind: Type.Union([
+    Type.Literal("file"),
+    Type.Literal("git_branch"),
+    Type.Literal("sedna_space"),
+    Type.Literal("url"),
+    Type.Literal("data"),
+  ]),
+  location: Type.String({ minLength: 1, description: "Artifact path, branch, space, or URL." }),
+  description: Type.String({ minLength: 1, description: "Concise description of the artifact." }),
+});
+
+const SubmitResultParams = Type.Object({
+  status: Type.Union([Type.Literal("completed"), Type.Literal("failed"), Type.Literal("blocked")]),
+  summary: Type.String({ minLength: 1, description: "Concise summary of the final outcome." }),
+  verificationPassed: Type.Boolean({
+    description: "Whether verification checks passed for this task.",
+  }),
+  verificationEvidence: Type.String({
+    description: "Concrete evidence from commands, tests, or checks supporting the status.",
+  }),
+  artifacts: Type.Optional(
+    Type.Array(WorkerArtifactParams, {
+      description: "Optional structured artifacts produced by this task.",
+    }),
+  ),
+  nextActions: Type.Optional(
+    Type.Array(Type.String(), {
+      description: "Optional recommended follow-up actions.",
+    }),
+  ),
+});
+
+export function createSubmitResultTool(
+  onSubmit: (result: SubmittedPiResult) => void,
+): ToolDefinition {
+  const tool: ToolDefinition<typeof SubmitResultParams> = {
+    name: "submit_result",
+    label: "Submit Result",
+    description:
+      "Submit the final structured outcome for this task before finishing, including accurate status, summary, verificationPassed, and verificationEvidence.",
+    parameters: SubmitResultParams,
+    async execute(_toolCallId, params: Static<typeof SubmitResultParams>) {
+      const result: SubmittedPiResult = {
+        status: params.status,
+        summary: params.summary,
+        verificationPassed: params.verificationPassed,
+        verificationEvidence: params.verificationEvidence,
+        ...(params.artifacts ? { artifacts: params.artifacts } : {}),
+        ...(params.nextActions ? { nextActions: params.nextActions } : {}),
+      };
+      onSubmit(result);
+      const details = {
+        accepted: true,
+        status: result.status,
+        verificationPassed: result.verificationPassed,
+      };
+      return {
+        content: [{ type: "text" as const, text: JSON.stringify(details) }],
+        details,
+      };
+    },
+  };
+  return tool as unknown as ToolDefinition;
+}
 
 const AskRouterParams = Type.Object({
   question: Type.String({
@@ -79,6 +158,7 @@ export const PA_LEDGER_GUIDANCE = [
   "  - pa-ledger failures <query>",
   '  - obelisk --search "<query>" --limit 5',
   "Do not mutate L0/L1/L2 memory stores directly; return a structured result.",
+  "Before finishing, call the `submit_result` tool with accurate `status`, `summary`, `verificationPassed`, and `verificationEvidence` (plus optional `artifacts` and `nextActions`).",
 ].join("\n");
 
 export interface PiSessionRunInput {
@@ -92,6 +172,33 @@ export interface PiSessionRunInput {
   onSteeringSubscribe?: (handler: (msg: WorkerMessage) => Promise<void> | void) => void;
   onOutputChunk?: (chunk: string) => void;
   onProgress?: (kind: ProgressKind, text: string) => void;
+  maxSubmitResultReminders?: number;
+  softRequestBudget?: number;
+  getSubmittedResult?: () => SubmittedPiResult | undefined;
+}
+
+export async function evaluatePiBashToolCall(
+  command: string,
+  onApprovalRequired?: PiSessionRunInput["onApprovalRequired"],
+): Promise<{ block: true; reason: string } | undefined> {
+  const selfTerm = detectDaemonSelfTermination(command);
+  if (selfTerm.blocked) {
+    return {
+      block: true,
+      reason: selfTerm.reason ?? "Blocked self-termination of pa-daemon",
+    };
+  }
+  if (onApprovalRequired) {
+    const approved = await onApprovalRequired({
+      kind: "bash",
+      summary: "Execute bash command",
+      detail: command,
+    });
+    if (!approved) {
+      return { block: true, reason: "Command blocked by user approval policy" };
+    }
+  }
+  return undefined;
 }
 
 export interface PiSessionRunOutput {
@@ -116,6 +223,8 @@ export interface PiWorkerOptions {
   exec?: ExecFn;
   customTools?: ToolDefinition[];
   approvalConfig?: ApprovalPolicyConfig;
+  maxSubmitResultReminders?: number;
+  softRequestBudget?: number;
 }
 
 function getAbortReasonMessage(signal: AbortSignal, fallback: string): string {
@@ -144,16 +253,8 @@ export async function defaultPiSessionRunner(
 
   const approvalExtension: ExtensionFactory = (pi) => {
     pi.on("tool_call", async (event) => {
-      if (isToolCallEventType("bash", event) && input.onApprovalRequired) {
-        const command = event.input.command;
-        const approved = await input.onApprovalRequired({
-          kind: "bash",
-          summary: `Execute bash command`,
-          detail: command,
-        });
-        if (!approved) {
-          return { block: true, reason: "Command blocked by user approval policy" };
-        }
+      if (isToolCallEventType("bash", event)) {
+        return await evaluatePiBashToolCall(event.input.command, input.onApprovalRequired);
       }
       return undefined;
     });
@@ -176,6 +277,11 @@ export async function defaultPiSessionRunner(
   let disposed = false;
   let promptActive = false;
   const pendingFallbackPrompts: string[] = [];
+  const softRequestBudget = input.softRequestBudget ?? DEFAULT_SOFT_REQUEST_BUDGET;
+  const maxSubmitResultReminders =
+    input.maxSubmitResultReminders ?? DEFAULT_MAX_SUBMIT_RESULT_REMINDERS;
+  let assistantTurnCount = 0;
+  let budgetWarned = false;
   const sessionWithSteering = session as typeof session & {
     steer?: (text: string) => Promise<void>;
     followUp?: (text: string) => Promise<void>;
@@ -184,6 +290,27 @@ export async function defaultPiSessionRunner(
   const progressSubscription = subscribeSessionProgress(session, {
     onOutputChunk: input.onOutputChunk,
     onProgress: input.onProgress,
+    onTurnStart: () => {
+      if (disposed || budgetWarned || softRequestBudget <= 0) return;
+      assistantTurnCount += 1;
+      if (assistantTurnCount >= softRequestBudget && !input.getSubmittedResult?.()) {
+        budgetWarned = true;
+        const budgetMsg = `Soft request budget reached (${assistantTurnCount}/${softRequestBudget} turns). Please wrap up now and call \`submit_result\` with your current status, summary, verificationPassed, and verificationEvidence.`;
+        if (typeof sessionWithSteering.steer === "function") {
+          try {
+            void Promise.resolve(sessionWithSteering.steer(budgetMsg)).catch(() => {
+              if (!disposed) {
+                pendingFallbackPrompts.push(budgetMsg);
+              }
+            });
+          } catch {
+            pendingFallbackPrompts.push(budgetMsg);
+          }
+        } else {
+          pendingFallbackPrompts.push(budgetMsg);
+        }
+      }
+    },
   });
 
   const forwardSteering = async (msg: WorkerMessage): Promise<void> => {
@@ -251,6 +378,19 @@ export async function defaultPiSessionRunner(
       if (nextPrompt !== undefined) {
         await session.prompt(nextPrompt);
       }
+    }
+    let reminderAttempts = 0;
+    while (
+      !disposed &&
+      !input.signal?.aborted &&
+      input.getSubmittedResult &&
+      !input.getSubmittedResult() &&
+      reminderAttempts < maxSubmitResultReminders
+    ) {
+      reminderAttempts += 1;
+      await session.prompt(
+        "Before finishing, please call the `submit_result` tool now with your accurate `status` (`completed` | `failed` | `blocked`), `summary`, `verificationPassed`, and `verificationEvidence`.",
+      );
     }
     if (input.signal?.aborted) {
       const msg = getAbortReasonMessage(input.signal, "Pi session aborted");
@@ -374,12 +514,16 @@ export class PiWorker implements WorkerRunner {
   private readonly exec: ExecFn;
   private readonly customTools?: ToolDefinition[];
   private readonly approvalConfig?: ApprovalPolicyConfig;
+  private readonly maxSubmitResultReminders?: number;
+  private readonly softRequestBudget?: number;
 
   constructor(options: PiWorkerOptions = {}) {
     this.sessionRunner = options.sessionRunner ?? defaultPiSessionRunner;
     this.exec = options.exec ?? defaultExec;
     this.customTools = options.customTools;
     this.approvalConfig = options.approvalConfig;
+    this.maxSubmitResultReminders = options.maxSubmitResultReminders;
+    this.softRequestBudget = options.softRequestBudget;
   }
 
   async execute(spec: WorkerTaskSpec, ctx: WorkerContext): Promise<WorkerDoneReceipt> {
@@ -421,7 +565,14 @@ export class PiWorker implements WorkerRunner {
     };
     ctx.registerInspector((tailLines) => sliceTailLines(outputBuffer, tailLines));
 
-    const customTools: ToolDefinition[] = [...(this.customTools ?? []), createAskRouterTool(ctx)];
+    let submittedResult: SubmittedPiResult | undefined;
+    const customTools: ToolDefinition[] = [
+      ...(this.customTools ?? []),
+      createAskRouterTool(ctx),
+      createSubmitResultTool((res) => {
+        submittedResult = res;
+      }),
+    ];
 
     const prompt = [
       `Task ID: ${spec.taskId}`,
@@ -444,6 +595,13 @@ export class PiWorker implements WorkerRunner {
       onSteeringSubscribe: (handler) => ctx.onSteeringMessage(handler),
       onOutputChunk: appendOutput,
       onProgress: (kind, text) => ctx.emitProgress(kind, text),
+      getSubmittedResult: () => submittedResult,
+      ...(this.maxSubmitResultReminders !== undefined
+        ? { maxSubmitResultReminders: this.maxSubmitResultReminders }
+        : {}),
+      ...(this.softRequestBudget !== undefined
+        ? { softRequestBudget: this.softRequestBudget }
+        : {}),
     });
     if (outputBuffer.length === 0 && runOutput.outputText) {
       appendOutput(runOutput.outputText);
@@ -454,14 +612,31 @@ export class PiWorker implements WorkerRunner {
     ctx.emitState("verifying", `Collecting git file trails in ${cwd}`);
     const fileTrails = await collectGitFileTrails(cwd, this.exec);
 
-    const artifacts = [
-      ...(runOutput.artifacts ?? []),
-      ...fileTrails.map((trail) => ({
-        kind: "file" as const,
-        location: trail.path,
-        description: `${trail.changeType}: ${trail.diffSummary}`,
-      })),
-    ];
+    const fileTrailArtifacts = fileTrails.map((trail) => ({
+      kind: "file" as const,
+      location: trail.path,
+      description: `${trail.changeType}: ${trail.diffSummary}`,
+    }));
+
+    const effectiveSubmitted = !ctx.signal.aborted ? submittedResult : undefined;
+    if (effectiveSubmitted) {
+      return WorkerDoneReceiptSchema.parse({
+        taskId: spec.taskId,
+        workerKind: "pi",
+        status: effectiveSubmitted.status,
+        summary: effectiveSubmitted.summary,
+        artifacts: [...(effectiveSubmitted.artifacts ?? []), ...fileTrailArtifacts],
+        verification: {
+          passed: effectiveSubmitted.verificationPassed,
+          evidence: effectiveSubmitted.verificationEvidence,
+        },
+        fileTrails,
+        ...(runOutput.ledgerSessionId ? { ledgerSessionId: runOutput.ledgerSessionId } : {}),
+        nextActions: effectiveSubmitted.nextActions ?? runOutput.nextActions ?? [],
+      });
+    }
+
+    const artifacts = [...(runOutput.artifacts ?? []), ...fileTrailArtifacts];
 
     return WorkerDoneReceiptSchema.parse({
       taskId: spec.taskId,

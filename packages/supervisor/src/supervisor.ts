@@ -95,6 +95,7 @@ export interface DispatchOptions {
 
 interface InternalTaskState {
   record: TaskRecord;
+  spec?: WorkerTaskSpec;
   controller: AbortController;
   resumeResolver?: (payload: unknown) => void;
   resumeRejecter?: (err: Error) => void;
@@ -323,6 +324,23 @@ export class TaskSupervisor {
     }
     const persisted = this.durableStore?.getTask(taskId);
     return persisted ? this.durableToTaskRecord(persisted) : undefined;
+  }
+
+  getTaskSpec(taskId: string): WorkerTaskSpec | undefined {
+    const inMemory = this.tasks.get(taskId)?.spec;
+    if (inMemory) {
+      return { ...inMemory };
+    }
+    const specJson = this.durableStore?.getTask(taskId)?.specJson;
+    if (!specJson) {
+      return undefined;
+    }
+    try {
+      const parsed = WorkerTaskSpecSchema.safeParse(JSON.parse(specJson));
+      return parsed.success ? parsed.data : undefined;
+    } catch {
+      return undefined;
+    }
   }
 
   listTasks(): TaskRecord[] {
@@ -571,6 +589,7 @@ export class TaskSupervisor {
     const controller = new AbortController();
     const state: InternalTaskState = {
       record,
+      spec,
       controller,
       worktree,
       events: [],
