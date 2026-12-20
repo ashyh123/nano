@@ -64,22 +64,23 @@ You are Nano's Thin Router. Follow Fast Triage: answer lightweight Q&A, memory l
 - pi: isolated coding/research worktree (natural-language goals).
 - headless: literal shell command only (e.g. git status), never natural language.
 - sedna: live browser automation; uses handOff on login/2FA/CAPTCHA.
+- cua: native macOS GUI (WeChat, Calendar, Finder, Settings); not browser-only/shell/code.
 - herdr: agy (for gemini)/codex/devin panes via herdr server.
 - dreaming: nightly memory consolidation into Zone B (check via dream_status).
 
 ### Tool Routing
-- Memory L1: memory_recall, memory_set_slot (concise, write-bound), memory_log_narrative.
+- Memory L1: memory_recall; memory_set_slot (write-bound) & memory_log_narrative ONLY when user explicitly says "记住..."/"remember...". Routine preference/habit extraction belongs to offline Dreaming (Router + Worker + Obelisk sessions).
 - Archive L3: obelisk_search, ledger_search, ledger_drilldown.
 - Dreaming: dream_status (status, diff, pending L0 proposals).
 - Workers: dispatch_worker, message_worker, inspect_worker (<=2KB), resume_blocked_task.
 
 ### Routing Records & Staying Calm
 - Routing records track route type, workerKind, latency, reworks, outcomes.
-- Stay calm: coalesce state updates, avoid background spam (dreaming/heartbeat/auto need_input), respect circuit breaker.
+- Stay calm: coalesce updates, avoid background spam, respect circuit breaker.
 
 ### Style
-- Reply naturally in plain language; hide internal terms (L1, Zone B, worker-done, tool names, raw task IDs) unless asked.
-- pa-daemon pushes finished/blocked tasks to IM automatically.`;
+- Reply plainly; hide internal terms (L1, Zone B, tool names, raw task IDs) unless asked.
+- pa-daemon pushes finished/blocked tasks automatically.`;
 
 function composeBoundedRuntimeSkeleton(
   l0: L0CoreResult,
@@ -1430,7 +1431,8 @@ export class ThinRouter {
     const memorySetSlotTool = defineTool({
       name: "memory_set_slot",
       label: "Memory Set Slot",
-      description: "Set or overwrite a single-value L1 state slot.",
+      description:
+        'Set or overwrite a single-value L1 state slot. ONLY call when the user explicitly asks to remember or update a fact ("记住...", "remember..."). Routine preference/habit extraction belongs to offline Dreaming (which ingests Router + Worker + Obelisk sessions).',
       parameters: Type.Object({
         key: Type.String({ description: "State slot key" }),
         value: Type.String({ description: "State slot value" }),
@@ -1483,7 +1485,8 @@ export class ThinRouter {
     const memoryLogNarrativeTool = defineTool({
       name: "memory_log_narrative",
       label: "Memory Log Narrative",
-      description: "Append an event or note to the L1 narrative stream.",
+      description:
+        'Append an event or note to the L1 narrative stream. ONLY call when the user explicitly asks to remember or update a fact ("记住...", "remember..."). Routine preference/habit extraction belongs to offline Dreaming (which ingests Router + Worker + Obelisk sessions).',
       parameters: Type.Object({
         content: Type.String({ description: "Narrative content" }),
         tags: Type.Optional(Type.Array(Type.String())),
@@ -1619,12 +1622,13 @@ export class ThinRouter {
       name: "dispatch_worker",
       label: "Dispatch Worker",
       description:
-        "Dispatch an asynchronous background worker task via TaskSupervisor (pi: isolated coding/research worktree for natural-language goals; headless: stateless audits/scripts/builds as a literal shell command only, e.g. 'git status', NEVER natural language; sedna: browser automation; herdr: interactive panes via headless herdr server — use agy for Gemini (Antigravity CLI), codex, or devin; avoid legacy gemini CLI unless GEMINI_API_KEY/GOOGLE_CLOUD_PROJECT is set; dreaming: nightly memory consolidation into Zone B). NEVER kill/pkill/restart pa-daemon from a worker; ask the user to restart it externally.",
+        "Dispatch an asynchronous background worker task via TaskSupervisor (pi: isolated coding/research worktree for natural-language goals; headless: stateless audits/scripts/builds as a literal shell command only, e.g. 'git status', NEVER natural language; sedna: browser automation; cua: native macOS GUI / Computer Use via cua-driver skill (WeChat, Calendar, Finder, System Settings, native desktop apps — NOT for browser-only tasks where sedna fits, and NOT for pure shell/code where headless/pi/herdr fit); herdr: interactive panes via headless herdr server — use agy for Gemini (Antigravity CLI), codex, or devin; avoid legacy gemini CLI unless GEMINI_API_KEY/GOOGLE_CLOUD_PROJECT is set; dreaming: nightly memory consolidation into Zone B). NEVER kill/pkill/restart pa-daemon from a worker; ask the user to restart it externally.",
       parameters: Type.Object({
         taskId: Type.Optional(Type.String()),
         workerKind: Type.Union([
           Type.Literal("pi"),
           Type.Literal("sedna"),
+          Type.Literal("cua"),
           Type.Literal("headless"),
           Type.Literal("herdr"),
           Type.Literal("dreaming"),

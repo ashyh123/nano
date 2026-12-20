@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import readline from "node:readline";
 import { pathToFileURL } from "node:url";
@@ -45,6 +46,7 @@ import {
   TaskSupervisor,
 } from "@pa/supervisor";
 import {
+  CuaWorker,
   DreamingWorker,
   HeadlessWorker,
   HerdrAgentWorker,
@@ -286,6 +288,8 @@ export interface CliChannelOptions {
   dbPath?: string;
   l0Dir?: string;
   socketPath?: string;
+  routerSessionDir?: string;
+  workerSessionDir?: string;
   color?: boolean;
   output?: (text: string) => void;
   onProgress?: (event: ProgressEvent) => void;
@@ -486,6 +490,51 @@ export type ParsedDispatchCommand =
   | { ok: true; spec: WorkerTaskSpec; summarySuffix?: string }
   | { ok: false; title: string; message: string };
 
+export interface ResolvedSessionDirs {
+  routerSessionDir: string;
+  workerSessionDir?: string;
+}
+
+/**
+ * Resolves Pi session directories for ThinRouter and Pi/CUA workers.
+ *
+ * - Live mode (`dataDir` omitted): defaults to `~/.pi/agent/sessions/--nano-router--`
+ *   and `~/.pi/agent/sessions/--nano-workers--` (overridable via explicit options or
+ *   `PA_ROUTER_SESSION_DIR` / `PA_WORKER_SESSION_DIR`) so Obelisk's native `pi`
+ *   provider indexes Nano Router + worker sessions.
+ * - Isolated/test mode (`dataDir` explicitly provided): defaults router sessions to
+ *   `<dataDir>/sessions/router` and leaves worker sessions unset unless explicitly
+ *   passed, keeping tests out of `~/.pi/agent/sessions/`.
+ */
+export function resolveSessionDirs(options: {
+  dataDir?: string;
+  routerSessionDir?: string;
+  workerSessionDir?: string;
+}): ResolvedSessionDirs {
+  const explicitRouterDir = options.routerSessionDir?.trim();
+  const explicitWorkerDir = options.workerSessionDir?.trim();
+
+  if (options.dataDir !== undefined) {
+    return {
+      routerSessionDir: explicitRouterDir || path.join(options.dataDir, "sessions", "router"),
+      ...(explicitWorkerDir ? { workerSessionDir: explicitWorkerDir } : {}),
+    };
+  }
+
+  const envRouterDir = process.env.PA_ROUTER_SESSION_DIR?.trim();
+  const envWorkerDir = process.env.PA_WORKER_SESSION_DIR?.trim();
+  return {
+    routerSessionDir:
+      explicitRouterDir ||
+      envRouterDir ||
+      path.join(os.homedir(), ".pi", "agent", "sessions", "--nano-router--"),
+    workerSessionDir:
+      explicitWorkerDir ||
+      envWorkerDir ||
+      path.join(os.homedir(), ".pi", "agent", "sessions", "--nano-workers--"),
+  };
+}
+
 export function parseDispatchArgs(
   rawRest: string,
   cwd: string = process.cwd(),
@@ -516,7 +565,7 @@ export function parseDispatchArgs(
     return {
       ok: false,
       title: "Usage",
-      message: "/dispatch <pi|headless|sedna|herdr|dreaming> [gemini|codex|devin|force] <goal>",
+      message: "/dispatch <pi|headless|sedna|cua|herdr|dreaming> [gemini|codex|devin|force] <goal>",
     };
   }
 
@@ -544,11 +593,17 @@ export function parseDispatchArgs(
     }
   }
 
-  if (kind !== "pi" && kind !== "headless" && kind !== "sedna" && kind !== "herdr") {
+  if (
+    kind !== "pi" &&
+    kind !== "headless" &&
+    kind !== "sedna" &&
+    kind !== "cua" &&
+    kind !== "herdr"
+  ) {
     return {
       ok: false,
       title: "Invalid Worker",
-      message: `Unsupported workerKind "${kind}". Use "pi", "headless", "sedna", "herdr", or "dreaming".`,
+      message: `Unsupported workerKind "${kind}". Use "pi", "headless", "sedna", "cua", "herdr", or "dreaming".`,
     };
   }
 
@@ -747,6 +802,12 @@ export async function createCliRuntime(options: CliChannelOptions = {}): Promise
   const l0Dir = options.l0Dir ?? path.join(dataDir, "l0");
   const socketPath = options.socketPath ?? defaultSocketPath("pa-cli");
 
+  const { routerSessionDir, workerSessionDir } = resolveSessionDirs({
+    dataDir: options.dataDir,
+    routerSessionDir: options.routerSessionDir,
+    workerSessionDir: options.workerSessionDir,
+  });
+
   const memory = new MemoryStore({ dbPath, l0Dir });
   const dreamGenerator = options.dreamGenerator ?? createDeepSeekDreamPatchGenerator();
   const herdr = new HerdrAdapter();
@@ -756,9 +817,16 @@ export async function createCliRuntime(options: CliChannelOptions = {}): Promise
     herdr,
     storePath: path.join(dataDir, "supervisor.db"),
   });
-  supervisor.registerRunner("pi", new PiWorker());
+  supervisor.registerRunner(
+    "pi",
+    new PiWorker(workerSessionDir ? { sessionDir: workerSessionDir } : {}),
+  );
   supervisor.registerRunner("headless", new HeadlessWorker());
   supervisor.registerRunner("sedna", new SednaWorker());
+  supervisor.registerRunner(
+    "cua",
+    new CuaWorker(workerSessionDir ? { sessionDir: workerSessionDir } : {}),
+  );
   supervisor.registerRunner("herdr", new HerdrAgentWorker({ herdr }));
   supervisor.registerRunner("dreaming", new DreamingWorker({ memory, generator: dreamGenerator }));
   const recovery = supervisor.recover();
@@ -791,12 +859,11 @@ export async function createCliRuntime(options: CliChannelOptions = {}): Promise
     Boolean(options.enableWorkerCompletionCallback ?? true) &&
     (Boolean(options.routerBackend) || hasConfiguredLlmKey());
 
-  const sessionDir = path.join(dataDir, "sessions");
   const router = new ThinRouter({
     memory,
     supervisor,
     ...(options.routerBackend ? { backend: options.routerBackend } : {}),
-    sessionDir,
+    sessionDir: routerSessionDir,
     persistSession: true,
     calmGuard,
     channel: "cli",
@@ -1480,9 +1547,18 @@ export async function createCliRuntime(options: CliChannelOptions = {}): Promise
           return true;
         }
         const force = arg.includes("--force");
+        try {
+          await memory.obelisk.rebuildIndex();
+        } catch {
+          // Best-effort index refresh; ignore failures and continue dreaming.
+        }
+        const obeliskSessions = await memory.obelisk
+          .listSessionsAfter(memory.dream.getObeliskWatermark() ?? undefined)
+          .catch(() => []);
         const record = await memory.dream.run({
           triggerMode: "manual",
           force,
+          externalSessions: obeliskSessions,
           generator: dreamGenerator,
         });
         router.notifyDreamCompleted(record);
@@ -1677,7 +1753,7 @@ export async function createCliRuntime(options: CliChannelOptions = {}): Promise
       await channel.sendCard(
         makeSystemCard(
           "No LLM API Key Configured",
-          "Set DEEPSEEK_API_KEY, ANTHROPIC_API_KEY, OPENAI_API_KEY, GEMINI_API_KEY, or OPENROUTER_API_KEY for natural-language Router triage.\nYou can still use /slots, /recap, /tasks, /routes [limit], /dream, /cron, /prompt-budget, /obelisk <query>, /resume <taskId> [answer...], /msg <id> <text>, /inspect <id>, /sedna, /ledger <query>, /dispatch <pi|headless|sedna|herdr|dreaming> [agent|force] <goal>, and /quit.",
+          "Set DEEPSEEK_API_KEY, ANTHROPIC_API_KEY, OPENAI_API_KEY, GEMINI_API_KEY, or OPENROUTER_API_KEY for natural-language Router triage.\nYou can still use /slots, /recap, /tasks, /routes [limit], /dream, /cron, /prompt-budget, /obelisk <query>, /resume <taskId> [answer...], /msg <id> <text>, /inspect <id>, /sedna, /ledger <query>, /dispatch <pi|headless|sedna|cua|herdr|dreaming> [agent|force] <goal>, and /quit.",
         ),
       );
       return true;
@@ -1729,14 +1805,14 @@ export async function runCli(options: CliChannelOptions = {}): Promise<void> {
     await runtime.channel.sendCard(
       makeSystemCard(
         "Personal Agent CLI (Offline Triage Mode)",
-        "No LLM API key detected (DEEPSEEK_API_KEY / ANTHROPIC_API_KEY / OPENAI_API_KEY / GEMINI_API_KEY / OPENROUTER_API_KEY).\nCommands available: /slots, /recap, /tasks, /routes [limit], /new, /compact, /dream [status|diff|rollback|now|proposals|approve|reject], /cron [list|add|del], /prompt-budget, /obelisk <query>, /approve <id>, /deny <id>, /resume <id> [answer...], /msg <id> <text>, /inspect <id>, /herdr, /sedna, /ledger <query>, /dispatch <pi|headless|sedna|herdr|dreaming> [agent|force] <goal>, /quit.",
+        "No LLM API key detected (DEEPSEEK_API_KEY / ANTHROPIC_API_KEY / OPENAI_API_KEY / GEMINI_API_KEY / OPENROUTER_API_KEY).\nCommands available: /slots, /recap, /tasks, /routes [limit], /new, /compact, /dream [status|diff|rollback|now|proposals|approve|reject], /cron [list|add|del], /prompt-budget, /obelisk <query>, /approve <id>, /deny <id>, /resume <id> [answer...], /msg <id> <text>, /inspect <id>, /herdr, /sedna, /ledger <query>, /dispatch <pi|headless|sedna|cua|herdr|dreaming> [agent|force] <goal>, /quit.",
       ),
     );
   } else {
     await runtime.channel.sendCard(
       makeSystemCard(
         "Personal Agent CLI Ready",
-        "Commands: /slots, /recap, /tasks, /routes [limit], /new, /compact, /dream [status|diff|rollback|now|proposals|approve|reject], /cron [list|add|del], /prompt-budget, /obelisk <query>, /approve <id>, /deny <id>, /resume <id> [answer...], /msg <id> <text>, /inspect <id>, /herdr, /sedna, /ledger <query>, /dispatch <pi|headless|sedna|herdr|dreaming> [agent|force] <goal>, /quit.",
+        "Commands: /slots, /recap, /tasks, /routes [limit], /new, /compact, /dream [status|diff|rollback|now|proposals|approve|reject], /cron [list|add|del], /prompt-budget, /obelisk <query>, /approve <id>, /deny <id>, /resume <id> [answer...], /msg <id> <text>, /inspect <id>, /herdr, /sedna, /ledger <query>, /dispatch <pi|headless|sedna|cua|herdr|dreaming> [agent|force] <goal>, /quit.",
       ),
     );
   }

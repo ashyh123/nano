@@ -655,4 +655,78 @@ describe("dreaming, topic index, and system prompt budget", () => {
 
     store.close();
   });
+
+  it("consolidates external Obelisk sessions when local l3_sessions is empty and advances obelisk watermark independently", async () => {
+    const store = new MemoryStore({
+      dbPath: join(tempDir, "dream-external.db"),
+      l0Dir: join(tempDir, "l0"),
+    });
+
+    expect(store.dream.getObeliskWatermark()).toBeNull();
+
+    const externalSessions = [
+      {
+        id: "obelisk:claude:2",
+        channel: "claude",
+        summary: "Later session",
+        transcriptJsonl: '{"role":"user","text":"later"}',
+        createdAt: "2026-12-19T10:00:00.000Z",
+      },
+      {
+        id: "obelisk:claude:1",
+        channel: "claude",
+        summary: "Earlier session",
+        transcriptJsonl: '{"role":"user","text":"earlier"}',
+        createdAt: "2026-12-19T09:00:00.000Z",
+      },
+      {
+        id: "obelisk:claude:1",
+        channel: "claude",
+        summary: "Duplicate session should be deduped",
+        transcriptJsonl: '{"role":"user","text":"dup"}',
+        createdAt: "2026-12-19T09:30:00.000Z",
+      },
+    ];
+
+    // Failed run must not advance the obelisk watermark
+    const failedRun = await store.dream.run({
+      triggerMode: "manual",
+      now: new Date("2026-12-19T11:00:00.000Z"),
+      externalSessions,
+      generator: async () => {
+        throw new Error("boom");
+      },
+    });
+    expect(failedRun.status).toBe("failed");
+    expect(store.dream.getObeliskWatermark()).toBeNull();
+
+    let observedIds: string[] = [];
+    const okRun = await store.dream.run({
+      triggerMode: "manual",
+      now: new Date("2026-12-19T11:05:00.000Z"),
+      externalSessions,
+      generator: async (input) => {
+        observedIds = input.sessions.map((s) => s.id);
+        return {
+          upsertSlots: [{ key: "obelisk.synced", value: "yes" }],
+          deleteSlots: [],
+          upsertTopics: [],
+          archiveTopics: [],
+          pruneNarrativeIds: [],
+          l0Proposals: [],
+        };
+      },
+    });
+
+    expect(okRun.status).toBe("completed");
+    expect(observedIds).toEqual(["obelisk:claude:1", "obelisk:claude:2"]);
+    expect(store.l1.slots.getSlot("obelisk.synced")?.value).toBe("yes");
+    expect(store.dream.getObeliskWatermark()).toBe("2026-12-19T10:00:00.000Z");
+
+    const status = store.dream.getStatus(new Date("2026-12-19T11:10:00.000Z"));
+    expect(status.watermarks.sessionId).toBeNull();
+    expect(status.watermarks.sessionAt).toBeNull();
+
+    store.close();
+  });
 });

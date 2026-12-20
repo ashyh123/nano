@@ -29,6 +29,7 @@ import {
 } from "@pa/router";
 import { defaultSocketPath, HerdrAdapter, SocketBusClient, TaskSupervisor } from "@pa/supervisor";
 import {
+  CuaWorker,
   DreamingWorker,
   HeadlessWorker,
   HerdrAgentWorker,
@@ -63,6 +64,7 @@ import {
   parseCronAddArgs,
   parseDispatchArgs,
   parseRoutesLimit,
+  resolveSessionDirs,
 } from "./cli.js";
 import { CronScheduler } from "./cron-scheduler.js";
 import {
@@ -111,6 +113,8 @@ export interface DaemonOptions {
   dbPath?: string;
   l0Dir?: string;
   socketPath?: string;
+  routerSessionDir?: string;
+  workerSessionDir?: string;
   webhookHost?: string;
   webhookPort?: number;
   webhookSecret?: string;
@@ -303,6 +307,12 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
   const supervisorStorePath = path.join(dataDir, "supervisor.db");
   const cronDbPath = path.join(dataDir, "cron.db");
 
+  const { routerSessionDir, workerSessionDir } = resolveSessionDirs({
+    dataDir: options.dataDir,
+    routerSessionDir: options.routerSessionDir,
+    workerSessionDir: options.workerSessionDir,
+  });
+
   const memory = new MemoryStore({ dbPath, l0Dir });
   const dreamGenerator = options.dreamGenerator ?? createDeepSeekDreamPatchGenerator();
   const herdr = new HerdrAdapter();
@@ -312,9 +322,16 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
     herdr,
     storePath: supervisorStorePath,
   });
-  supervisor.registerRunner("pi", new PiWorker());
+  supervisor.registerRunner(
+    "pi",
+    new PiWorker(workerSessionDir ? { sessionDir: workerSessionDir } : {}),
+  );
   supervisor.registerRunner("headless", new HeadlessWorker());
   supervisor.registerRunner("sedna", new SednaWorker());
+  supervisor.registerRunner(
+    "cua",
+    new CuaWorker(workerSessionDir ? { sessionDir: workerSessionDir } : {}),
+  );
   supervisor.registerRunner("herdr", new HerdrAgentWorker({ herdr }));
   supervisor.registerRunner("dreaming", new DreamingWorker({ memory, generator: dreamGenerator }));
 
@@ -481,12 +498,11 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
   let dreamScheduler!: DreamScheduler;
 
   const activeNeedInputTaskIds = new Map<string, number>();
-  const sessionDir = path.join(dataDir, "sessions");
   const router = new ThinRouter({
     memory,
     supervisor,
     ...(options.routerBackend ? { backend: options.routerBackend } : {}),
-    sessionDir,
+    sessionDir: routerSessionDir,
     persistSession: true,
     calmGuard,
     channel: "daemon",
@@ -1073,9 +1089,18 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
           return;
         }
         const force = arg.includes("--force");
+        try {
+          await memory.obelisk.rebuildIndex();
+        } catch {
+          // Best-effort index refresh; ignore failures and continue dreaming.
+        }
+        const obeliskSessions = await memory.obelisk
+          .listSessionsAfter(memory.dream.getObeliskWatermark() ?? undefined)
+          .catch(() => []);
         const record = await memory.dream.run({
           triggerMode: "manual",
           force,
+          externalSessions: obeliskSessions,
           generator: dreamGenerator,
         });
         router.notifyDreamCompleted(record);
@@ -1216,7 +1241,7 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
       await sendReply(
         makeSystemCard(
           "No LLM API Key Configured",
-          "Set an LLM API key for natural-language Router triage. Available commands: /slots, /recap, /new, /compact, /prompt-budget, /obelisk <query>, /approve <id>, /deny <id>, /resume <id> [answer...], /msg <id> <text>, /inspect <id>, /tasks, /routes [limit], /dream [status|diff|rollback|now|proposals|approve|reject], /cron [list|add|del], /dispatch <pi|headless|sedna|herdr|dreaming> [agent|force] <goal>.",
+          "Set an LLM API key for natural-language Router triage. Available commands: /slots, /recap, /new, /compact, /prompt-budget, /obelisk <query>, /approve <id>, /deny <id>, /resume <id> [answer...], /msg <id> <text>, /inspect <id>, /tasks, /routes [limit], /dream [status|diff|rollback|now|proposals|approve|reject], /cron [list|add|del], /dispatch <pi|headless|sedna|cua|herdr|dreaming> [agent|force] <goal>.",
         ),
       );
       return;

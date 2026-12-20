@@ -234,10 +234,20 @@ export class DreamingWorker implements WorkerRunner {
 
     let record: DreamRunRecord;
     try {
+      try {
+        await this.memory.obelisk.rebuildIndex();
+      } catch {
+        // Best-effort index refresh; ignore failures and continue dreaming.
+      }
+      const obeliskSessions = await this.memory.obelisk
+        .listSessionsAfter(this.memory.dream.getObeliskWatermark() ?? undefined)
+        .catch(() => []);
+
       record = await this.memory.dream.run({
         triggerMode: meta.triggerMode,
         force: meta.force,
         ...(meta.runDateOverride ? { runDateOverride: meta.runDateOverride } : {}),
+        externalSessions: obeliskSessions,
         generator: guardedGenerator,
       });
     } catch (err) {

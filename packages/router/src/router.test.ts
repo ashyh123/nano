@@ -2408,4 +2408,74 @@ describe("ThinRouter", () => {
 
     await supervisor.waitForTask("task-ext-1");
   });
+
+  it("dispatches workerKind 'cua' via dispatch_worker and instructs offline Dreaming for routine preference extraction", async () => {
+    const dispatchedSpecs: Parameters<typeof supervisor.dispatch>[0][] = [];
+    supervisor.registerRunner("cua", {
+      async execute(spec) {
+        dispatchedSpecs.push(spec);
+        return {
+          taskId: spec.taskId,
+          workerKind: "cua",
+          status: "completed",
+          summary: "Checked macOS Calendar",
+          artifacts: [],
+          verification: { passed: true, evidence: "ok" },
+          fileTrails: [],
+          nextActions: [],
+        };
+      },
+    });
+
+    const backend: RouterModelBackend = {
+      async runTurn(ctx) {
+        const dispatchTool = ctx.tools.find((t) => t.name === "dispatch_worker");
+        if (!dispatchTool) {
+          throw new Error("Expected dispatch_worker tool to be registered");
+        }
+        await dispatchTool.execute(
+          "call-cua",
+          {
+            taskId: "task-cua-1",
+            workerKind: "cua",
+            goal: "Check today's Calendar events",
+            instructions: "Open Calendar and read today's schedule",
+          },
+          undefined,
+          undefined,
+          {} as never,
+        );
+        return { text: "Dispatched CUA task." };
+      },
+    };
+
+    const router = new ThinRouter({ memory, supervisor, backend });
+    const tools = router.createRouterTools();
+
+    const dispatchTool = tools.find((t) => t.name === "dispatch_worker");
+    expect(dispatchTool?.description).toContain("cua:");
+    expect(dispatchTool?.description).toContain("cua-driver");
+
+    // Verify offline Dreaming guidance in Zone C skeleton and memory write tools
+    expect(DEFAULT_ROUTER_RUNTIME_SKELETON).toContain("cua:");
+    expect(DEFAULT_ROUTER_RUNTIME_SKELETON).toContain("offline Dreaming");
+    expect(DEFAULT_ROUTER_RUNTIME_SKELETON).toContain("remember...");
+    expect(DEFAULT_ROUTER_RUNTIME_SKELETON).toContain("记住...");
+
+    for (const toolName of ["memory_set_slot", "memory_log_narrative"] as const) {
+      const tool = tools.find((t) => t.name === toolName);
+      expect(tool).toBeDefined();
+      expect(tool?.description).toContain("offline Dreaming");
+      expect(tool?.description).toContain("Router + Worker + Obelisk");
+      expect(tool?.description).toContain("ONLY call");
+    }
+
+    const turn = await router.handleMessage("Check my Calendar");
+    expect(turn.dispatchedTaskIds).toContain("task-cua-1");
+
+    const record = await supervisor.waitForTask("task-cua-1");
+    expect(record.status).toBe("completed");
+    expect(dispatchedSpecs).toHaveLength(1);
+    expect(dispatchedSpecs[0]?.workerKind).toBe("cua");
+  });
 });

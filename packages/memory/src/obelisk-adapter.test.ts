@@ -365,4 +365,154 @@ describe("ObeliskAdapter", () => {
 
     store.close();
   });
+
+  it("rebuildIndex runs --build with 30s timeout and returns ok=false without throwing on failure or missing binary", async () => {
+    const store = new MemoryStore({
+      dbPath: join(tempDir, "memory.db"),
+      l0Dir: join(tempDir, "l0"),
+    });
+
+    const missingAdapter = new ObeliskAdapter(store.l3, {
+      execFileFn: vi.fn(async () => {
+        throw new Error("ENOENT: which failed");
+      }),
+    });
+    const missingRes = await missingAdapter.rebuildIndex();
+    expect(missingRes.ok).toBe(false);
+    expect(missingRes.detail).toContain("not found");
+
+    const okExec = vi.fn(async () => ({
+      stdout: JSON.stringify({ ok: true, db: "/tmp/obelisk.sqlite" }),
+      stderr: NOISY_STDERR,
+    }));
+    const okAdapter = new ObeliskAdapter(store.l3, {
+      binPath: "/usr/local/bin/obelisk",
+      execFileFn: okExec,
+    });
+    const okRes = await okAdapter.rebuildIndex();
+    expect(okRes.ok).toBe(true);
+    expect(okRes.detail).toContain("/tmp/obelisk.sqlite");
+    expect(okExec).toHaveBeenCalledWith("/usr/local/bin/obelisk", ["--build"], {
+      timeout: 30_000,
+    });
+
+    const cliErrAdapter = new ObeliskAdapter(store.l3, {
+      binPath: "/usr/local/bin/obelisk",
+      execFileFn: vi.fn(async () => ({
+        stdout: JSON.stringify({ error: "writer_busy" }),
+        stderr: "",
+      })),
+    });
+    const cliErrRes = await cliErrAdapter.rebuildIndex();
+    expect(cliErrRes).toEqual({ ok: false, detail: "writer_busy" });
+
+    const throwAdapter = new ObeliskAdapter(store.l3, {
+      binPath: "/usr/local/bin/obelisk",
+      execFileFn: vi.fn(async () => {
+        throw new Error("ETIMEDOUT");
+      }),
+    });
+    const throwRes = await throwAdapter.rebuildIndex();
+    expect(throwRes).toEqual({ ok: false, detail: "ETIMEDOUT" });
+
+    store.close();
+  });
+
+  it("listSessionsAfter queries sessions with --query, caps transcriptJsonl, cleans up temp files, and falls back to []", async () => {
+    const store = new MemoryStore({
+      dbPath: join(tempDir, "memory.db"),
+      l0Dir: join(tempDir, "l0"),
+    });
+
+    const capturedScripts: string[] = [];
+    const capturedPaths: string[] = [];
+    const hugeTranscript = "x".repeat(5_500);
+
+    const execFileFn = vi.fn(async (_file: string, args: readonly string[]) => {
+      expect(args[0]).toBe("--query");
+      const queryPath = args[1] ?? "";
+      capturedPaths.push(queryPath);
+      capturedScripts.push(readFileSync(queryPath, "utf8"));
+      return {
+        stdout: JSON.stringify([
+          {
+            session: {
+              id: "claude:s-1",
+              title: "Architecture review",
+              project: "personal-agent",
+              source: "claude",
+              started_at: "2026-12-19T08:00:00.000Z",
+              ended_at: "2026-12-19T08:15:00.000Z",
+            },
+            transcriptJsonl: hugeTranscript,
+          },
+          {
+            session: {
+              id: "obelisk:already-prefixed",
+              title: null,
+              project: "notes",
+              source: "codex",
+              started_at: "2026-12-19T09:00:00.000Z",
+              ended_at: "2026-12-19T09:10:00.000Z",
+            },
+            messages: [
+              { role: "user", text: "summarize changes", timestamp: "2026-12-19T09:01:00.000Z" },
+            ],
+          },
+        ]),
+        stderr: NOISY_STDERR,
+      };
+    });
+
+    const adapter = new ObeliskAdapter(store.l3, {
+      binPath: "/usr/local/bin/obelisk",
+      execFileFn,
+    });
+
+    const afterRows = await adapter.listSessionsAfter("2026-12-19T07:00:00.000Z", 5);
+    expect(afterRows).toHaveLength(2);
+    expect(afterRows[0]).toMatchObject({
+      id: "obelisk:claude:s-1",
+      channel: "claude",
+      summary: "Architecture review",
+      createdAt: "2026-12-19T08:00:00.000Z",
+    });
+    expect(afterRows[0]?.transcriptJsonl.length).toBe(4_000);
+    expect(afterRows[1]).toMatchObject({
+      id: "obelisk:already-prefixed",
+      channel: "codex",
+      summary: "notes",
+      createdAt: "2026-12-19T09:00:00.000Z",
+    });
+    expect(afterRows[1]?.transcriptJsonl).toContain("summarize changes");
+    expect(capturedScripts[0]).toContain("started_at > ?");
+    expect(capturedScripts[0]).toContain("2026-12-19T07:00:00.000Z");
+    expect(existsSync(capturedPaths[0] ?? "")).toBe(false);
+
+    await adapter.listSessionsAfter(undefined, 3);
+    expect(capturedScripts[1]).toContain("ORDER BY started_at DESC, id DESC LIMIT ?");
+    expect(capturedScripts[1]).toContain("ORDER BY started_at ASC, id ASC");
+    expect(existsSync(capturedPaths[1] ?? "")).toBe(false);
+
+    const missingAdapter = new ObeliskAdapter(store.l3, {
+      execFileFn: vi.fn(async () => {
+        throw new Error("ENOENT");
+      }),
+    });
+    expect(await missingAdapter.listSessionsAfter()).toEqual([]);
+
+    for (const badStdout of [
+      "not-json",
+      JSON.stringify({ error: "db_locked" }),
+      JSON.stringify({ rows: [] }),
+    ]) {
+      const failingAdapter = new ObeliskAdapter(store.l3, {
+        binPath: "/usr/local/bin/obelisk",
+        execFileFn: vi.fn(async () => ({ stdout: badStdout, stderr: "" })),
+      });
+      expect(await failingAdapter.listSessionsAfter("2026-12-19T00:00:00.000Z", 5)).toEqual([]);
+    }
+
+    store.close();
+  });
 });

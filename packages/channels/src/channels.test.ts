@@ -176,3 +176,127 @@ describe("CliRuntime Phase 1.5 commands", () => {
     }
   });
 });
+
+describe("CUA worker wiring & session dir resolution", () => {
+  it("parses /dispatch cua goals and exposes the Chinese role label", async () => {
+    const { parseDispatchArgs } = await import("./cli.js");
+    const { workerRoleLabel } = await import("./progress-tracker.js");
+
+    const parsed = parseDispatchArgs("cua 打开日历查看今天的日程", "/tmp/work");
+    expect(parsed.ok).toBe(true);
+    if (parsed.ok) {
+      expect(parsed.spec.workerKind).toBe("cua");
+      expect(parsed.spec.goal).toBe("打开日历查看今天的日程");
+      expect(parsed.spec.instructions).toBe("打开日历查看今天的日程");
+      expect(parsed.spec.cwd).toBe("/tmp/work");
+      expect(parsed.spec.taskId.startsWith("cua-")).toBe(true);
+    }
+
+    expect(workerRoleLabel("cua")).toBe("桌面助手");
+  });
+
+  it("resolves live vs isolated test session directories cleanly", async () => {
+    const os = await import("node:os");
+    const path = await import("node:path");
+    const { resolveSessionDirs } = await import("./cli.js");
+
+    const savedRouter = process.env.PA_ROUTER_SESSION_DIR;
+    const savedWorker = process.env.PA_WORKER_SESSION_DIR;
+    delete process.env.PA_ROUTER_SESSION_DIR;
+    delete process.env.PA_WORKER_SESSION_DIR;
+
+    try {
+      const liveDefault = resolveSessionDirs({});
+      expect(liveDefault.routerSessionDir).toBe(
+        path.join(os.homedir(), ".pi", "agent", "sessions", "--nano-router--"),
+      );
+      expect(liveDefault.workerSessionDir).toBe(
+        path.join(os.homedir(), ".pi", "agent", "sessions", "--nano-workers--"),
+      );
+
+      process.env.PA_ROUTER_SESSION_DIR = "/custom/env/router";
+      process.env.PA_WORKER_SESSION_DIR = "/custom/env/workers";
+      const liveEnv = resolveSessionDirs({});
+      expect(liveEnv.routerSessionDir).toBe("/custom/env/router");
+      expect(liveEnv.workerSessionDir).toBe("/custom/env/workers");
+
+      const explicitLive = resolveSessionDirs({
+        routerSessionDir: "/explicit/router",
+        workerSessionDir: "/explicit/workers",
+      });
+      expect(explicitLive.routerSessionDir).toBe("/explicit/router");
+      expect(explicitLive.workerSessionDir).toBe("/explicit/workers");
+
+      const testIsolated = resolveSessionDirs({ dataDir: "/tmp/pa-test-data" });
+      expect(testIsolated.routerSessionDir).toBe(
+        path.join("/tmp/pa-test-data", "sessions", "router"),
+      );
+      expect(testIsolated.workerSessionDir).toBeUndefined();
+
+      const testWithExplicitWorker = resolveSessionDirs({
+        dataDir: "/tmp/pa-test-data",
+        workerSessionDir: "/tmp/pa-test-workers",
+      });
+      expect(testWithExplicitWorker.routerSessionDir).toBe(
+        path.join("/tmp/pa-test-data", "sessions", "router"),
+      );
+      expect(testWithExplicitWorker.workerSessionDir).toBe("/tmp/pa-test-workers");
+    } finally {
+      if (savedRouter === undefined) {
+        delete process.env.PA_ROUTER_SESSION_DIR;
+      } else {
+        process.env.PA_ROUTER_SESSION_DIR = savedRouter;
+      }
+      if (savedWorker === undefined) {
+        delete process.env.PA_WORKER_SESSION_DIR;
+      } else {
+        process.env.PA_WORKER_SESSION_DIR = savedWorker;
+      }
+    }
+  });
+
+  it("registers cua runner and avoids ~/.pi/agent/sessions when daemon has explicit dataDir", async () => {
+    const fs = await import("node:fs");
+    const os = await import("node:os");
+    const path = await import("node:path");
+    const { createDaemonRuntime } = await import("./daemon.js");
+
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pa-daemon-cua-"));
+    const l0Dir = path.join(tmpDir, "l0");
+    fs.mkdirSync(l0Dir, { recursive: true });
+    fs.writeFileSync(path.join(l0Dir, "identity.md"), "# Identity\nNano", "utf8");
+    fs.writeFileSync(path.join(l0Dir, "profile.md"), "# Profile\nmacOS", "utf8");
+    fs.writeFileSync(path.join(l0Dir, "rules.md"), "# Rules\nSafe", "utf8");
+
+    const runtime = await createDaemonRuntime({
+      dataDir: tmpDir,
+      l0Dir,
+      dbPath: path.join(tmpDir, "memory.db"),
+      socketPath: path.join("/tmp", `pa-dcua-${process.pid}-${Date.now().toString(36)}.sock`),
+      startImAdapters: false,
+      enableDreamScheduler: false,
+      enableCronScheduler: false,
+    });
+
+    try {
+      const routerSessionDir = (runtime.router as unknown as { backend?: { sessionDir?: string } })
+        .backend?.sessionDir;
+      expect(routerSessionDir).toBe(path.join(tmpDir, "sessions", "router"));
+      expect(routerSessionDir).not.toContain(path.join(".pi", "agent", "sessions"));
+
+      const record = await runtime.supervisor.dispatch({
+        taskId: "cua-wiring-check",
+        workerKind: "cua",
+        goal: "发送消息给测试联系人",
+        instructions: "发送消息给测试联系人",
+        cwd: tmpDir,
+      });
+      expect(record.workerKind).toBe("cua");
+      runtime.supervisor.cancelTask(record.taskId, "Wiring test cleanup");
+      await runtime.supervisor.waitForTask(record.taskId);
+    } finally {
+      await runtime.stop();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+});

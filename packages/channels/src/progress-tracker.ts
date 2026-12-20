@@ -24,6 +24,7 @@ const WORKER_ROLE_LABELS: Record<WorkerKind, string> = {
   pi: "代码助手",
   headless: "终端任务",
   sedna: "浏览器助手",
+  cua: "桌面助手",
   herdr: "深度助手",
   dreaming: "记忆整理",
 };

@@ -5,6 +5,7 @@ import {
   AuthStorage,
   type ExtensionAPI,
   ModelRegistry,
+  SessionManager,
   type ToolDefinition,
 } from "@mariozechner/pi-coding-agent";
 import { MemoryStore } from "@pa/memory";
@@ -17,11 +18,15 @@ import {
 import { HerdrAdapter, TaskSupervisor, type WorkerContext } from "@pa/supervisor";
 import { describe, expect, it, vi } from "vitest";
 import {
+  CuaWorker,
+  DEFAULT_CUA_GUIDANCE,
   DreamingWorker,
   type ExecFn,
+  evaluateCuaBashToolCall,
   evaluatePiBashToolCall,
   HeadlessWorker,
   HerdrAgentWorker,
+  loadCuaDriverGuidance,
   PA_LEDGER_GUIDANCE,
   type PiSessionRunInput,
   PiWorker,
@@ -1322,6 +1327,9 @@ function createTempMemoryStore(): { store: MemoryStore; tmpDir: string; cleanup:
   const store = new MemoryStore({
     dbPath: path.join(tmpDir, "memory.db"),
     l0Dir: path.join(tmpDir, "l0"),
+    obelisk: {
+      binPath: path.join(tmpDir, "no-obelisk"),
+    },
   });
   return {
     store,
@@ -2841,6 +2849,351 @@ describe("PiWorker P0-3 submit_result & P0-4 self-termination guard", () => {
     } finally {
       piMocks.createAgentSessionImpl = undefined;
       piMocks.stubResourceLoader = false;
+    }
+  });
+
+  it("PiWorker forwards sessionDir to sessionRunner and preserves ledgerSessionId in receipt", async () => {
+    const tmpSessionDir = path.join(os.tmpdir(), `pa-pi-sess-${Date.now()}`);
+    let capturedSessionDir: string | undefined;
+    const worker = new PiWorker({
+      sessionDir: tmpSessionDir,
+      exec: async () => ({ exitCode: 0, stdout: "false\n", stderr: "" }),
+      sessionRunner: async (input) => {
+        capturedSessionDir = input.sessionDir;
+        return {
+          ok: true,
+          summary: "Persisted session ok",
+          outputText: "ok",
+          ledgerSessionId: "sess-persisted-42",
+        };
+      },
+    });
+
+    const { ctx } = makeCtx({ taskId: "pi-session-dir-1", worktreePath: os.tmpdir() });
+    const receipt = await worker.execute(
+      {
+        taskId: "pi-session-dir-1",
+        workerKind: "pi",
+        goal: "Persist session",
+        instructions: "Run with sessionDir",
+      },
+      ctx,
+    );
+
+    expect(capturedSessionDir).toBe(tmpSessionDir);
+    expect(receipt.ledgerSessionId).toBe("sess-persisted-42");
+  });
+
+  it("defaultPiSessionRunner creates sessionDir with SessionManager.create and extracts ledgerSessionId", async () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "pa-pi-runner-sess-"));
+    const sessionDir = path.join(tmpRoot, "nested", "sessions");
+    const createSpy = vi.spyOn(SessionManager, "create");
+    const inMemorySpy = vi.spyOn(SessionManager, "inMemory");
+    piMocks.stubResourceLoader = true;
+
+    try {
+      piMocks.createAgentSessionImpl = async () => ({
+        session: {
+          sessionId: "sid-from-session",
+          sessionFile: path.join(sessionDir, "file-fallback.jsonl"),
+          subscribe: () => () => {},
+          prompt: async () => {},
+          getLastAssistantText: () => "Done",
+          dispose: () => {},
+        },
+      });
+
+      const workerWithDir = new PiWorker({
+        sessionDir,
+        exec: async () => ({ exitCode: 0, stdout: "false\n", stderr: "" }),
+        maxSubmitResultReminders: 0,
+      });
+      const { ctx: ctx1 } = makeCtx({ taskId: "pi-sess-create-1", worktreePath: tmpRoot });
+      const receipt1 = await workerWithDir.execute(
+        {
+          taskId: "pi-sess-create-1",
+          workerKind: "pi",
+          goal: "Persist",
+          instructions: "Check session manager",
+        },
+        ctx1,
+      );
+
+      expect(fs.existsSync(sessionDir)).toBe(true);
+      expect(createSpy).toHaveBeenCalledWith(tmpRoot, sessionDir);
+      expect(inMemorySpy).not.toHaveBeenCalled();
+      expect(receipt1.ledgerSessionId).toBe("sid-from-session");
+
+      createSpy.mockClear();
+      inMemorySpy.mockClear();
+      piMocks.createAgentSessionImpl = async () => ({
+        session: {
+          sessionId: "",
+          sessionFile: path.join(tmpRoot, "from-filename-99.jsonl"),
+          subscribe: () => () => {},
+          prompt: async () => {},
+          getLastAssistantText: () => "Done",
+          dispose: () => {},
+        },
+      });
+
+      const workerInMem = new PiWorker({
+        exec: async () => ({ exitCode: 0, stdout: "false\n", stderr: "" }),
+        maxSubmitResultReminders: 0,
+      });
+      const { ctx: ctx2 } = makeCtx({ taskId: "pi-sess-inmem-1", worktreePath: tmpRoot });
+      const receipt2 = await workerInMem.execute(
+        {
+          taskId: "pi-sess-inmem-1",
+          workerKind: "pi",
+          goal: "Ephemeral",
+          instructions: "No sessionDir",
+        },
+        ctx2,
+      );
+
+      expect(inMemorySpy).toHaveBeenCalledTimes(1);
+      expect(createSpy).not.toHaveBeenCalled();
+      expect(receipt2.ledgerSessionId).toBe("from-filename-99");
+    } finally {
+      createSpy.mockRestore();
+      inMemorySpy.mockRestore();
+      piMocks.createAgentSessionImpl = undefined;
+      piMocks.stubResourceLoader = false;
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("CuaWorker", () => {
+  it("loads bounded cua-driver guidance from skillDir and falls back cleanly when missing", () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pa-cua-skill-"));
+    try {
+      const missingDir = path.join(tmpDir, "does-not-exist");
+      expect(loadCuaDriverGuidance(missingDir)).toBe(DEFAULT_CUA_GUIDANCE);
+      expect(DEFAULT_CUA_GUIDANCE).toContain("snapshot");
+
+      const skillMd = `---\nname: cua-driver\n---\n# Core\n${"S".repeat(5000)}`;
+      const macosMd = `# macOS\n${"M".repeat(4000)}`;
+      fs.writeFileSync(path.join(tmpDir, "SKILL.md"), skillMd, "utf8");
+      fs.writeFileSync(path.join(tmpDir, "MACOS.md"), macosMd, "utf8");
+
+      const loaded = loadCuaDriverGuidance(tmpDir);
+      expect(loaded.length).toBeLessThanOrEqual(6000);
+      expect(loaded).toContain("## SKILL.md");
+      expect(loaded).toContain("## MACOS.md");
+      expect(loaded).not.toContain("name: cua-driver");
+      expect(loaded).toContain("submit_result");
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("evaluateCuaBashToolCall blocks self-termination unconditionally, gates high-risk actions, and allows cua-driver snapshot", async () => {
+    const selfTermNoCallback = await evaluateCuaBashToolCall("kill -9 $PPID");
+    expect(selfTermNoCallback?.block).toBe(true);
+
+    const alwaysApprove = vi.fn(async () => true);
+    const selfTermWithApprove = await evaluateCuaBashToolCall("pkill -f daemon.js", alwaysApprove);
+    expect(selfTermWithApprove?.block).toBe(true);
+    expect(alwaysApprove).not.toHaveBeenCalled();
+
+    const seenActions: Array<{ kind: string; summary: string; detail: string }> = [];
+    const deny = async (action: { kind: string; summary: string; detail: string }) => {
+      seenActions.push(action);
+      return false;
+    };
+
+    const msgBlock = await evaluateCuaBashToolCall("echo 发微信 给张三", deny);
+    expect(msgBlock?.block).toBe(true);
+    expect(seenActions[0]?.kind).toBe("external_send");
+
+    const payBlock = await evaluateCuaBashToolCall("cua-driver click checkout button", deny);
+    expect(payBlock?.block).toBe(true);
+    expect(seenActions[1]?.kind).toBe("external_send");
+
+    const delBlock = await evaluateCuaBashToolCall("rm -rf ~/Documents/important", deny);
+    expect(delBlock?.block).toBe(true);
+    expect(seenActions[2]?.kind).toBe("bash");
+
+    const msgApproved = await evaluateCuaBashToolCall(
+      "send email to bob@example.com",
+      alwaysApprove,
+    );
+    expect(msgApproved).toBeUndefined();
+    expect(alwaysApprove).toHaveBeenCalledWith(
+      expect.objectContaining({
+        kind: "external_send",
+        detail: "send email to bob@example.com",
+      }),
+    );
+
+    const snapshotAllowed = await evaluateCuaBashToolCall("cua-driver snapshot --app Finder");
+    expect(snapshotAllowed).toBeUndefined();
+  });
+
+  it("CuaWorker.execute uses workerKind=cua, forwards guidance/sessionDir/evaluator, requires no worktree, and respects submit_result", async () => {
+    const tmpSkillDir = fs.mkdtempSync(path.join(os.tmpdir(), "pa-cua-exec-"));
+    const sessionDir = path.join(tmpSkillDir, "sessions");
+    fs.writeFileSync(
+      path.join(tmpSkillDir, "SKILL.md"),
+      "Always call cua-driver snapshot before clicking.",
+      "utf8",
+    );
+
+    try {
+      let capturedInput: PiSessionRunInput | undefined;
+      const worker = new CuaWorker({
+        skillDir: tmpSkillDir,
+        sessionDir,
+        sessionRunner: async (input) => {
+          capturedInput = input;
+          const submitTool = input.customTools?.find((t) => t.name === "submit_result");
+          await submitTool?.execute(
+            "tc-cua-1",
+            {
+              status: "completed",
+              summary: "Captured Finder snapshot",
+              verificationPassed: true,
+              verificationEvidence: "cua-driver snapshot returned window tree",
+            },
+            undefined,
+            undefined,
+            {} as never,
+          );
+          return {
+            ok: true,
+            summary: "fallback",
+            outputText: "ok",
+            ledgerSessionId: "cua-sess-7",
+          };
+        },
+      });
+
+      expect(worker.workerKind).toBe("cua");
+      const { ctx } = makeCtx({ taskId: "cua-task-1" });
+      const receipt = await worker.execute(
+        {
+          taskId: "cua-task-1",
+          workerKind: "cua",
+          goal: "Inspect Finder window",
+          instructions: "Run cua-driver snapshot on Finder",
+        },
+        ctx,
+      );
+
+      expect(capturedInput?.systemPromptGuidance).toContain("cua-driver snapshot");
+      expect(capturedInput?.sessionDir).toBe(sessionDir);
+      expect(capturedInput?.bashToolEvaluator).toBe(evaluateCuaBashToolCall);
+      expect(receipt.workerKind).toBe("cua");
+      expect(receipt.status).toBe("completed");
+      expect(receipt.summary).toBe("Captured Finder snapshot");
+      expect(receipt.fileTrails).toEqual([]);
+      expect(receipt.ledgerSessionId).toBe("cua-sess-7");
+    } finally {
+      fs.rmSync(tmpSkillDir, { recursive: true, force: true });
+    }
+  });
+
+  it("CuaWorker.execute blocks high-risk goal/instructions when approval is denied", async () => {
+    const sessionRunner = vi.fn();
+    const worker = new CuaWorker({ sessionRunner });
+    const { ctx, blocks, triggerResume } = makeCtx({ taskId: "cua-deny-1" });
+
+    const execPromise = worker.execute(
+      {
+        taskId: "cua-deny-1",
+        workerKind: "cua",
+        goal: "帮我发微信给老板请假",
+        instructions: "打开微信发送消息",
+      },
+      ctx,
+    );
+
+    await vi.waitFor(() => {
+      expect(blocks.length).toBeGreaterThan(0);
+    });
+    expect(blocks[0]?.blockKind).toBe("approval_required");
+    triggerResume({ approved: false });
+
+    const receipt = await execPromise;
+    expect(receipt.workerKind).toBe("cua");
+    expect(receipt.status).toBe("failed");
+    expect(sessionRunner).not.toHaveBeenCalled();
+  });
+});
+
+describe("DreamingWorker obelisk sync", () => {
+  it("calls obelisk.rebuildIndex (best-effort) and passes listSessionsAfter into memory.dream.run", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pa-dream-obelisk-"));
+    const memory = new MemoryStore({
+      dbPath: path.join(tmpDir, "memory.db"),
+      l0Dir: path.join(tmpDir, "l0"),
+    });
+    try {
+      const rebuildSpy = vi
+        .spyOn(memory.obelisk, "rebuildIndex")
+        .mockRejectedValue(new Error("obelisk unavailable"));
+      const watermarkSpy = vi
+        .spyOn(memory.dream, "getObeliskWatermark")
+        .mockReturnValue("2026-12-18T00:00:00.000Z");
+      const mockExternalSessions = [
+        {
+          id: "obelisk-ext-1",
+          channel: "obelisk",
+          summary: "External obelisk session",
+          transcriptJsonl: '{"role":"user","text":"hello"}',
+          createdAt: "2026-12-19T08:00:00.000Z",
+        },
+      ];
+      const listSpy = vi
+        .spyOn(memory.obelisk, "listSessionsAfter")
+        .mockResolvedValue(mockExternalSessions);
+      const runSpy = vi.spyOn(memory.dream, "run").mockResolvedValue({
+        id: "dream-run-obelisk-1",
+        runDate: "2026-12-19",
+        triggerMode: "manual",
+        status: "completed",
+        startedAt: "2026-12-19T09:00:00.000Z",
+        finishedAt: "2026-12-19T09:00:05.000Z",
+        zoneBBytes: 120,
+        diffSummary: "synced 1 obelisk session",
+      });
+
+      const worker = new DreamingWorker({
+        memory,
+        generator: async () => ({
+          upsertSlots: [],
+          deleteSlots: [],
+          upsertTopics: [],
+          archiveTopics: [],
+          pruneNarrativeIds: [],
+          l0Proposals: [],
+        }),
+      });
+      const { ctx } = makeCtx({ taskId: "dream-obelisk-task-1" });
+      const receipt = await worker.execute(
+        {
+          taskId: "dream-obelisk-task-1",
+          workerKind: "dreaming",
+          goal: "Nightly dream",
+          instructions: "Consolidate memory including obelisk sessions",
+        },
+        ctx,
+      );
+
+      expect(rebuildSpy).toHaveBeenCalledTimes(1);
+      expect(watermarkSpy).toHaveBeenCalledTimes(1);
+      expect(listSpy).toHaveBeenCalledWith("2026-12-18T00:00:00.000Z");
+      expect(runSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          externalSessions: mockExternalSessions,
+        }),
+      );
+      expect(receipt.status).toBe("completed");
+    } finally {
+      memory.close();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
 });

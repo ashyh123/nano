@@ -8,8 +8,11 @@ import type { L3Ledger, L3Session } from "./l3-ledger.js";
 
 const execFileAsync = promisify(execFile);
 const DEFAULT_TIMEOUT_MS = 5_000;
+const DEFAULT_LIST_TIMEOUT_MS = 15_000;
+const REBUILD_TIMEOUT_MS = 30_000;
 const DEFAULT_MAX_BUFFER_BYTES = 10 * 1024 * 1024;
 const SNIPPET_MAX_CHARS = 160;
+const SESSION_TRANSCRIPT_MAX_CHARS = 4_000;
 
 export type ExecFileRunner = (
   file: string,
@@ -52,6 +55,11 @@ export interface ObeliskDrilldownResult {
   source: ObeliskSource;
   session: L3Session | null;
   provenance: MemoryProvenance[];
+}
+
+export interface ObeliskRebuildResult {
+  ok: boolean;
+  detail: string;
 }
 
 function defaultExecFileRunner(
@@ -221,6 +229,101 @@ function buildDrilldownQueryScript(sessionId: string): string {
   ].join("\n");
 }
 
+function buildListSessionsAfterQueryScript(afterIso: string | undefined, limit: number): string {
+  const safeLimit = Math.max(1, Math.floor(limit));
+  const sessionSelect = afterIso
+    ? [
+        "const rows = sql(",
+        '  "SELECT id, title, project, source, started_at, ended_at FROM sessions WHERE started_at > ? ORDER BY started_at ASC, id ASC LIMIT ?",',
+        `  ${JSON.stringify(afterIso)},`,
+        `  ${safeLimit},`,
+        ");",
+      ].join("\n")
+    : [
+        "const rows = sql(",
+        '  "SELECT id, title, project, source, started_at, ended_at FROM (SELECT id, title, project, source, started_at, ended_at FROM sessions WHERE started_at IS NOT NULL ORDER BY started_at DESC, id DESC LIMIT ?) ORDER BY started_at ASC, id ASC",',
+        `  ${safeLimit},`,
+        ");",
+      ].join("\n");
+
+  return [
+    `const maxChars = ${SESSION_TRANSCRIPT_MAX_CHARS};`,
+    sessionSelect,
+    "return rows.map((row) => {",
+    "  const msgs = sql(",
+    "    \"SELECT role, text, timestamp FROM messages WHERE session_id = ? AND COALESCE(is_meta, 0) = 0 AND COALESCE(visibility, 'visible') = 'visible' AND text IS NOT NULL AND text != '' ORDER BY timestamp ASC, uuid ASC LIMIT 40\",",
+    "    row.id,",
+    "  );",
+    "  const lines = [];",
+    "  let used = 0;",
+    "  for (const m of msgs) {",
+    "    let text = String(m.text ?? '');",
+    "    let line = JSON.stringify({ role: m.role ?? null, text, timestamp: m.timestamp ?? null });",
+    "    const sep = lines.length > 0 ? 1 : 0;",
+    "    if (used + sep + line.length > maxChars) {",
+    "      if (lines.length === 0) {",
+    "        const overhead = line.length - text.length;",
+    "        const budget = Math.max(0, maxChars - overhead);",
+    "        text = text.slice(0, budget);",
+    "        line = JSON.stringify({ role: m.role ?? null, text, timestamp: m.timestamp ?? null }).slice(0, maxChars);",
+    "        lines.push(line);",
+    "      }",
+    "      break;",
+    "    }",
+    "    lines.push(line);",
+    "    used += sep + line.length;",
+    "  }",
+    "  return { session: row, transcriptJsonl: lines.join('\\n') };",
+    "});",
+    "",
+  ].join("\n");
+}
+
+function normalizeObeliskSessionList(raw: unknown): L3Session[] {
+  if (!Array.isArray(raw)) {
+    return [];
+  }
+  const results: L3Session[] = [];
+  for (const item of raw) {
+    if (!isRecord(item) || isCliErrorPayload(item)) {
+      continue;
+    }
+    const sess = isRecord(item.session) ? item.session : item;
+    const rawId = nonEmptyString(sess.id);
+    if (!rawId) {
+      continue;
+    }
+    const id = rawId.startsWith("obelisk:") ? rawId : `obelisk:${rawId}`;
+
+    let transcriptJsonl = "";
+    if (typeof item.transcriptJsonl === "string") {
+      transcriptJsonl = item.transcriptJsonl;
+    } else if (Array.isArray(item.messages)) {
+      transcriptJsonl = item.messages.map((msg) => JSON.stringify(msg)).join("\n");
+    } else if (typeof sess.transcriptJsonl === "string") {
+      transcriptJsonl = sess.transcriptJsonl;
+    }
+    if (transcriptJsonl.length > SESSION_TRANSCRIPT_MAX_CHARS) {
+      transcriptJsonl = transcriptJsonl.slice(0, SESSION_TRANSCRIPT_MAX_CHARS);
+    }
+
+    results.push({
+      id,
+      channel: nonEmptyString(sess.source) ?? nonEmptyString(sess.channel),
+      summary:
+        nonEmptyString(sess.title) ?? nonEmptyString(sess.summary) ?? nonEmptyString(sess.project),
+      transcriptJsonl,
+      createdAt:
+        nonEmptyString(sess.started_at) ??
+        nonEmptyString(sess.ended_at) ??
+        nonEmptyString(sess.createdAt) ??
+        nonEmptyString(sess.created_at) ??
+        new Date().toISOString(),
+    });
+  }
+  return results;
+}
+
 function formatProvenanceLabel(title: string, snippet: string): string {
   return (snippet ? `${title}: ${snippet}` : title).slice(0, 80);
 }
@@ -233,6 +336,7 @@ function formatProvenanceLabel(title: string, snippet: string): string {
 export class ObeliskAdapter {
   private readonly configuredBinPath?: string;
   private readonly timeoutMs: number;
+  private readonly listTimeoutMs: number;
   private readonly execFileFn: ExecFileRunner;
   private resolvedBinPath: string | null = null;
 
@@ -242,6 +346,7 @@ export class ObeliskAdapter {
   ) {
     this.configuredBinPath = options?.binPath ?? process.env.OBELISK_BIN;
     this.timeoutMs = options?.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+    this.listTimeoutMs = options?.timeoutMs ?? DEFAULT_LIST_TIMEOUT_MS;
     this.execFileFn = options?.execFileFn ?? defaultExecFileRunner;
   }
 
@@ -408,5 +513,97 @@ export class ObeliskAdapter {
           ]
         : [],
     };
+  }
+
+  async rebuildIndex(): Promise<ObeliskRebuildResult> {
+    const binPath = await this.resolveBinPath();
+    if (!binPath) {
+      return {
+        ok: false,
+        detail: "obelisk binary not found",
+      };
+    }
+
+    try {
+      const { stdout } = await this.execFileFn(binPath, ["--build"], {
+        timeout: REBUILD_TIMEOUT_MS,
+      });
+      const trimmed = stdout.trim();
+      if (trimmed.length > 0) {
+        try {
+          const parsed: unknown = JSON.parse(trimmed);
+          if (isCliErrorPayload(parsed)) {
+            return {
+              ok: false,
+              detail: String((parsed as { error: unknown }).error),
+            };
+          }
+          if (isRecord(parsed) && parsed.ok === false) {
+            return {
+              ok: false,
+              detail:
+                typeof parsed.error === "string"
+                  ? parsed.error
+                  : typeof parsed.detail === "string"
+                    ? parsed.detail
+                    : trimmed,
+            };
+          }
+          if (isRecord(parsed) && typeof parsed.db === "string") {
+            return {
+              ok: true,
+              detail: `rebuilt ${parsed.db}`,
+            };
+          }
+        } catch {
+          // Non-JSON stdout with exit code 0: treat stdout as detail
+        }
+      }
+      return {
+        ok: true,
+        detail: trimmed || "obelisk index rebuilt",
+      };
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      return {
+        ok: false,
+        detail: message,
+      };
+    }
+  }
+
+  async listSessionsAfter(afterIso?: string, limit: number = 30): Promise<L3Session[]> {
+    const binPath = await this.resolveBinPath();
+    if (!binPath) {
+      return [];
+    }
+
+    const safeLimit = Math.max(1, Math.floor(limit));
+    let queryDir: string | null = null;
+    try {
+      queryDir = await mkdtemp(join(tmpdir(), "pa-obelisk-query-"));
+      const queryPath = join(queryDir, "list-sessions.js");
+      const trimmedAfter = afterIso && afterIso.length > 0 ? afterIso : undefined;
+      await writeFile(
+        queryPath,
+        buildListSessionsAfterQueryScript(trimmedAfter, safeLimit),
+        "utf8",
+      );
+
+      const { stdout } = await this.execFileFn(binPath, ["--query", queryPath], {
+        timeout: this.listTimeoutMs,
+      });
+      const parsed: unknown = JSON.parse(stdout);
+      if (isCliErrorPayload(parsed)) {
+        return [];
+      }
+      return normalizeObeliskSessionList(parsed).slice(0, safeLimit);
+    } catch {
+      return [];
+    } finally {
+      if (queryDir) {
+        await rm(queryDir, { recursive: true, force: true }).catch(() => undefined);
+      }
+    }
   }
 }

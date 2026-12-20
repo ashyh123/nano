@@ -43,6 +43,7 @@ export const DEFAULT_DREAM_FAILURE_COOLDOWN_MS = 15 * 60_000;
 const META_WATERMARK_SESSION_ID = "watermark_session_id";
 const META_WATERMARK_SESSION_AT = "watermark_session_at";
 const META_WATERMARK_NARRATIVE_AT = "watermark_narrative_at";
+const META_WATERMARK_OBELISK_AT = "watermark_obelisk_at";
 const META_MISSED_RUN_DATE = "missed_run_date";
 
 export function formatLocalDate(date: Date): string {
@@ -69,6 +70,7 @@ export interface DreamRunOptions {
   force?: boolean;
   now?: Date;
   runDateOverride?: string;
+  externalSessions?: L3Session[];
   generator: DreamPatchGenerator;
 }
 
@@ -286,6 +288,10 @@ export class DreamConsolidator {
     }));
   }
 
+  getObeliskWatermark(): string | null {
+    return this.getMeta(META_WATERMARK_OBELISK_AT);
+  }
+
   hasNewData(): boolean {
     const sessionAt = this.getMeta(META_WATERMARK_SESSION_AT);
     const sessionId = this.getMeta(META_WATERMARK_SESSION_ID);
@@ -356,6 +362,7 @@ export class DreamConsolidator {
     const prevSessionId = this.getMeta(META_WATERMARK_SESSION_ID);
     const prevSessionAt = this.getMeta(META_WATERMARK_SESSION_AT);
     const prevNarrativeAt = this.getMeta(META_WATERMARK_NARRATIVE_AT);
+    const prevObeliskAt = this.getMeta(META_WATERMARK_OBELISK_AT);
 
     if (
       options.triggerMode === "scheduled" &&
@@ -375,7 +382,27 @@ export class DreamConsolidator {
       });
     }
 
-    const deltaSessions = this.listDeltaSessions(prevSessionAt, prevSessionId);
+    const localDeltaSessions = this.listDeltaSessions(prevSessionAt, prevSessionId);
+    const externalSessions = options.externalSessions ?? [];
+    const localIds = new Set(localDeltaSessions.map((s) => s.id));
+    const mergedById = new Map<string, L3Session>();
+    for (const session of localDeltaSessions) {
+      mergedById.set(session.id, session);
+    }
+    for (const session of externalSessions) {
+      if (!mergedById.has(session.id)) {
+        mergedById.set(session.id, session);
+      }
+    }
+    const deltaSessions = [...mergedById.values()]
+      .sort((a, b) => {
+        if (a.createdAt !== b.createdAt) {
+          return a.createdAt < b.createdAt ? -1 : 1;
+        }
+        return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+      })
+      .slice(0, 50);
+
     const deltaNarratives = this.l1.narratives.listSince(prevNarrativeAt ?? undefined, 100);
     const hasDelta = deltaSessions.length > 0 || deltaNarratives.length > 0;
 
@@ -435,11 +462,29 @@ export class DreamConsolidator {
       });
     }
 
-    const nextSession = deltaSessions[deltaSessions.length - 1];
+    let nextLocalSession: L3Session | undefined;
+    for (const session of deltaSessions) {
+      if (localIds.has(session.id)) {
+        nextLocalSession = session;
+      }
+    }
     const nextNarrative = deltaNarratives[deltaNarratives.length - 1];
-    const nextSessionId = nextSession?.id ?? prevSessionId;
-    const nextSessionAt = nextSession?.createdAt ?? prevSessionAt;
+    const nextSessionId = nextLocalSession?.id ?? prevSessionId;
+    const nextSessionAt = nextLocalSession?.createdAt ?? prevSessionAt;
     const nextNarrativeAt = nextNarrative?.createdAt ?? prevNarrativeAt;
+
+    let nextObeliskAt = prevObeliskAt;
+    if (externalSessions.length > 0) {
+      let maxExternalAt: string | null = null;
+      for (const session of externalSessions) {
+        if (maxExternalAt === null || session.createdAt > maxExternalAt) {
+          maxExternalAt = session.createdAt;
+        }
+      }
+      if (maxExternalAt !== null && (prevObeliskAt === null || maxExternalAt > prevObeliskAt)) {
+        nextObeliskAt = maxExternalAt;
+      }
+    }
 
     try {
       let zoneBBytes = 0;
@@ -552,6 +597,9 @@ export class DreamConsolidator {
         }
         if (nextNarrativeAt) {
           this.setMeta(META_WATERMARK_NARRATIVE_AT, nextNarrativeAt, finishedAt);
+        }
+        if (nextObeliskAt && nextObeliskAt !== prevObeliskAt) {
+          this.setMeta(META_WATERMARK_OBELISK_AT, nextObeliskAt, finishedAt);
         }
         this.deleteMeta(META_MISSED_RUN_DATE);
       });

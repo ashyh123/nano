@@ -1,3 +1,5 @@
+import fs from "node:fs";
+import path from "node:path";
 import { type Static, Type } from "@mariozechner/pi-ai";
 import {
   createAgentSession,
@@ -161,13 +163,20 @@ export const PA_LEDGER_GUIDANCE = [
   "Before finishing, call the `submit_result` tool with accurate `status`, `summary`, `verificationPassed`, and `verificationEvidence` (plus optional `artifacts` and `nextActions`).",
 ].join("\n");
 
+export type PiBashToolEvaluator = (
+  command: string,
+  onApprovalRequired?: PiSessionRunInput["onApprovalRequired"],
+) => Promise<{ block: true; reason: string } | undefined>;
+
 export interface PiSessionRunInput {
   taskId: string;
   cwd: string;
   prompt: string;
   systemPromptGuidance: string;
+  sessionDir?: string;
   customTools?: ToolDefinition[];
   signal?: AbortSignal;
+  bashToolEvaluator?: PiBashToolEvaluator;
   onApprovalRequired?: (action: ApprovalAction) => Promise<boolean>;
   onSteeringSubscribe?: (handler: (msg: WorkerMessage) => Promise<void> | void) => void;
   onOutputChunk?: (chunk: string) => void;
@@ -223,8 +232,25 @@ export interface PiWorkerOptions {
   exec?: ExecFn;
   customTools?: ToolDefinition[];
   approvalConfig?: ApprovalPolicyConfig;
+  sessionDir?: string;
   maxSubmitResultReminders?: number;
   softRequestBudget?: number;
+}
+
+function extractLedgerSessionId(session: {
+  sessionId?: string;
+  sessionFile?: string;
+}): string | undefined {
+  if (typeof session.sessionId === "string" && session.sessionId.trim().length > 0) {
+    return session.sessionId.trim();
+  }
+  if (typeof session.sessionFile === "string" && session.sessionFile.trim().length > 0) {
+    const base = path.basename(session.sessionFile.trim(), ".jsonl");
+    if (base.length > 0) {
+      return base;
+    }
+  }
+  return undefined;
 }
 
 function getAbortReasonMessage(signal: AbortSignal, fallback: string): string {
@@ -251,10 +277,11 @@ export async function defaultPiSessionRunner(
     };
   }
 
+  const evaluateBash = input.bashToolEvaluator ?? evaluatePiBashToolCall;
   const approvalExtension: ExtensionFactory = (pi) => {
     pi.on("tool_call", async (event) => {
       if (isToolCallEventType("bash", event)) {
-        return await evaluatePiBashToolCall(event.input.command, input.onApprovalRequired);
+        return await evaluateBash(event.input.command, input.onApprovalRequired);
       }
       return undefined;
     });
@@ -267,12 +294,21 @@ export async function defaultPiSessionRunner(
   });
   await resourceLoader.reload();
 
+  let sessionManager: SessionManager;
+  if (input.sessionDir) {
+    fs.mkdirSync(input.sessionDir, { recursive: true });
+    sessionManager = SessionManager.create(input.cwd, input.sessionDir);
+  } else {
+    sessionManager = SessionManager.inMemory();
+  }
+
   const { session } = await createAgentSession({
     cwd: input.cwd,
     resourceLoader,
-    sessionManager: SessionManager.inMemory(),
+    sessionManager,
     ...(input.customTools ? { customTools: input.customTools } : {}),
   });
+  const ledgerSessionId = extractLedgerSessionId(session);
 
   let disposed = false;
   let promptActive = false;
@@ -358,6 +394,7 @@ export async function defaultPiSessionRunner(
         outputText: "",
         stderr: msg,
         verificationEvidence: msg,
+        ...(ledgerSessionId ? { ledgerSessionId } : {}),
       };
     }
     if (input.signal) {
@@ -400,6 +437,7 @@ export async function defaultPiSessionRunner(
         outputText: "",
         stderr: msg,
         verificationEvidence: msg,
+        ...(ledgerSessionId ? { ledgerSessionId } : {}),
       };
     }
     const outputText = session.getLastAssistantText() ?? "";
@@ -408,6 +446,7 @@ export async function defaultPiSessionRunner(
       summary: outputText.slice(0, 240) || `Pi session completed for ${input.taskId}`,
       outputText,
       verificationEvidence: outputText || "Pi agent session completed without error",
+      ...(ledgerSessionId ? { ledgerSessionId } : {}),
     };
   } catch (err) {
     if (input.signal?.aborted) {
@@ -418,6 +457,7 @@ export async function defaultPiSessionRunner(
         outputText: "",
         stderr: msg,
         verificationEvidence: msg,
+        ...(ledgerSessionId ? { ledgerSessionId } : {}),
       };
     }
     const msg = err instanceof Error ? err.message : String(err);
@@ -427,6 +467,7 @@ export async function defaultPiSessionRunner(
       outputText: "",
       stderr: msg,
       verificationEvidence: msg,
+      ...(ledgerSessionId ? { ledgerSessionId } : {}),
     };
   } finally {
     promptActive = false;
@@ -514,6 +555,7 @@ export class PiWorker implements WorkerRunner {
   private readonly exec: ExecFn;
   private readonly customTools?: ToolDefinition[];
   private readonly approvalConfig?: ApprovalPolicyConfig;
+  private readonly sessionDir?: string;
   private readonly maxSubmitResultReminders?: number;
   private readonly softRequestBudget?: number;
 
@@ -522,6 +564,7 @@ export class PiWorker implements WorkerRunner {
     this.exec = options.exec ?? defaultExec;
     this.customTools = options.customTools;
     this.approvalConfig = options.approvalConfig;
+    this.sessionDir = options.sessionDir;
     this.maxSubmitResultReminders = options.maxSubmitResultReminders;
     this.softRequestBudget = options.softRequestBudget;
   }
@@ -586,6 +629,7 @@ export class PiWorker implements WorkerRunner {
       cwd,
       prompt,
       systemPromptGuidance: PA_LEDGER_GUIDANCE,
+      ...(this.sessionDir ? { sessionDir: this.sessionDir } : {}),
       customTools,
       signal: ctx.signal,
       onApprovalRequired: async (action) => {
