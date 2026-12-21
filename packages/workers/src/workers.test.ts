@@ -606,6 +606,7 @@ describe("PiWorker", () => {
       "--",
       "--permission-mode",
       "autonomous",
+      "--sandbox",
     ]);
     expect(startCalls[2]).toEqual([
       "agent",
@@ -623,6 +624,150 @@ describe("PiWorker", () => {
       "--sandbox",
       "workspace-write",
     ]);
+  });
+
+  it("HerdrAgentWorker defaults to agy, resolves auto via ctx.resolvedHerdrAgent, and passes overflow fields into receipts", async () => {
+    const startCalls: string[][] = [];
+    let available = true;
+    let promptError: Error | undefined;
+    const herdr = new HerdrAdapter({
+      env: {},
+      exec: async (_file, args) => {
+        if (args[0] === "status") {
+          return { stdout: JSON.stringify({ server: { running: available } }), stderr: "" };
+        }
+        if (args[0] === "workspace" && args[1] === "create") {
+          return {
+            stdout: JSON.stringify({ result: { root_pane: { pane_id: "w5:p1" } } }),
+            stderr: "",
+          };
+        }
+        if (args[0] === "agent" && args[1] === "start") {
+          startCalls.push(args);
+          return { stdout: "ok", stderr: "" };
+        }
+        if (args[0] === "agent" && args[1] === "prompt") {
+          if (promptError) throw promptError;
+          return { stdout: "done", stderr: "" };
+        }
+        return { stdout: "", stderr: "" };
+      },
+    });
+    const exec: ExecFn = async () => ({ exitCode: 0, stdout: "false\n", stderr: "" });
+    const worker = new HerdrAgentWorker({ herdr, exec, progressPollMs: 0 });
+
+    // Default agent is agy when spec.herdrAgent is omitted
+    const defaultReceipt = await worker.execute(
+      {
+        taskId: "default-agy-1",
+        workerKind: "herdr",
+        goal: "Check default",
+        instructions: "Do work",
+      },
+      makeCtx({ taskId: "default-agy-1", worktreePath: "/tmp/wt-default" }).ctx,
+    );
+    expect(defaultReceipt.status).toBe("completed");
+    expect(defaultReceipt.herdrAgent).toBe("agy");
+    expect(defaultReceipt.herdrOverflowFrom).toBeUndefined();
+    expect(defaultReceipt.herdrOverflowReason).toBeUndefined();
+    expect(startCalls[0]).toEqual([
+      "agent",
+      "start",
+      "pa-agy-default-agy-1",
+      "--kind",
+      "agy",
+      "--pane",
+      "w5:p1",
+      "--timeout",
+      "30000",
+      "--",
+      "--dangerously-skip-permissions",
+    ]);
+
+    // "auto" without resolvedHerdrAgent also falls back to default agy
+    const autoFallbackReceipt = await worker.execute(
+      {
+        taskId: "auto-fallback-1",
+        workerKind: "herdr",
+        herdrAgent: "auto",
+        goal: "Check auto fallback",
+        instructions: "Do work",
+      },
+      makeCtx({ taskId: "auto-fallback-1", worktreePath: "/tmp/wt-auto-fb" }).ctx,
+    );
+    expect(autoFallbackReceipt.herdrAgent).toBe("agy");
+    expect(startCalls[1]?.[4]).toBe("agy");
+
+    // "auto" with resolvedHerdrAgent and overflow metadata propagates to completed receipt
+    const overflowCtx = {
+      ...makeCtx({ taskId: "auto-overflow-1", worktreePath: "/tmp/wt-overflow" }).ctx,
+      resolvedHerdrAgent: "devin" as const,
+      herdrOverflowFrom: "agy" as const,
+      herdrOverflowReason: "busy" as const,
+    };
+    const overflowReceipt = await worker.execute(
+      {
+        taskId: "auto-overflow-1",
+        workerKind: "herdr",
+        herdrAgent: "auto",
+        goal: "Handle overflow",
+        instructions: "Do work",
+      },
+      overflowCtx,
+    );
+    expect(overflowReceipt.status).toBe("completed");
+    expect(overflowReceipt.herdrAgent).toBe("devin");
+    expect(overflowReceipt.herdrOverflowFrom).toBe("agy");
+    expect(overflowReceipt.herdrOverflowReason).toBe("busy");
+    expect(startCalls[2]?.[4]).toBe("devin");
+    expect(startCalls[2]).toContain("--sandbox");
+
+    // Failure path (thrown error) propagates herdrAgent and overflow metadata
+    promptError = new Error("boom");
+    const failedExecCtx = {
+      ...makeCtx({ taskId: "auto-fail-1", worktreePath: "/tmp/wt-fail" }).ctx,
+      resolvedHerdrAgent: "codex" as const,
+      herdrOverflowFrom: "agy" as const,
+      herdrOverflowReason: "cooldown" as const,
+    };
+    const failedExecReceipt = await worker.execute(
+      {
+        taskId: "auto-fail-1",
+        workerKind: "herdr",
+        herdrAgent: "auto",
+        goal: "Fail in prompt",
+        instructions: "Do work",
+      },
+      failedExecCtx,
+    );
+    expect(failedExecReceipt.status).toBe("failed");
+    expect(failedExecReceipt.herdrAgent).toBe("codex");
+    expect(failedExecReceipt.herdrOverflowFrom).toBe("agy");
+    expect(failedExecReceipt.herdrOverflowReason).toBe("cooldown");
+
+    // Failure path (herdr unavailable) propagates herdrAgent and overflow metadata
+    available = false;
+    promptError = undefined;
+    const unavailCtx = {
+      ...makeCtx({ taskId: "auto-unavail-1", worktreePath: "/tmp/wt-unavail" }).ctx,
+      resolvedHerdrAgent: "gemini" as const,
+      herdrOverflowFrom: "agy" as const,
+      herdrOverflowReason: "busy" as const,
+    };
+    const unavailReceipt = await worker.execute(
+      {
+        taskId: "auto-unavail-1",
+        workerKind: "herdr",
+        herdrAgent: "auto",
+        goal: "Unavailable herdr",
+        instructions: "Do work",
+      },
+      unavailCtx,
+    );
+    expect(unavailReceipt.status).toBe("failed");
+    expect(unavailReceipt.herdrAgent).toBe("gemini");
+    expect(unavailReceipt.herdrOverflowFrom).toBe("agy");
+    expect(unavailReceipt.herdrOverflowReason).toBe("busy");
   });
 
   it("HerdrAgentWorker dispatches gemini/codex/devin, handles blocked state, and collects fileTrails", async () => {

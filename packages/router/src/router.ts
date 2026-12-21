@@ -35,6 +35,7 @@ import {
   type CompletionReport,
   type DreamRunRecord,
   type HerdrAgentKind,
+  type HerdrAgentSelection,
   type LayeredCard,
   LayeredCardSchema,
   type MemoryProvenance,
@@ -51,7 +52,12 @@ import {
   type WorkerKind,
   type WorkerTaskSpec,
 } from "@pa/protocol";
-import { detectDaemonSelfTermination, type TaskRecord, type TaskSupervisor } from "@pa/supervisor";
+import {
+  DEFAULT_HERDR_POOL_ORDER,
+  detectDaemonSelfTermination,
+  type TaskRecord,
+  type TaskSupervisor,
+} from "@pa/supervisor";
 import { CalmGuard } from "./calm-guard.js";
 
 export const ENV_LLM_API_KEYS = [
@@ -63,14 +69,15 @@ export const ENV_LLM_API_KEYS = [
 ] as const;
 
 export const DEFAULT_ROUTER_RUNTIME_SKELETON = `## Router Runtime Guide (Zone C)
-Nano Thin Router. Fast Triage: answer Q&A, lookups, status directly.
+Nano Thin Router. Fast Triage: answer Q&A/status directly.
 
 ### Worker Routing (dispatch_worker)
-- pi: coding/research worktree (natural language).
+Priority: direct -> headless (shell/build) -> sedna (browser) -> cua (macOS GUI) -> herdr (auto: agy->codex->devin) / pi (worktree).
 - headless: literal shell command only (e.g. git status).
 - sedna: browser; handOff on login/2FA/CAPTCHA.
 - cua: macOS GUI (WeChat, Calendar, Finder, Settings).
-- herdr: agy (gemini)/codex/devin panes.
+- herdr: default auto (agy->codex->devin; agy=gemini); pin only if asked.
+- pi: coding/research isolated worktree (natural language).
 - dreaming: nightly Zone B consolidation (dream_status).
 
 ### Tool Routing
@@ -353,7 +360,7 @@ export interface HandleWorkerCompletionOptions {
 export interface DispatchWorkerTaskParams {
   taskId?: string;
   workerKind: WorkerKind;
-  herdrAgent?: HerdrAgentKind;
+  herdrAgent?: HerdrAgentSelection;
   goal: string;
   instructions: string;
   cwd?: string;
@@ -396,6 +403,7 @@ export interface ThinRouterDispatchBatchResult {
 
 export interface RecordSupervisorExitOptions {
   workerKind?: WorkerKind;
+  herdrAgent?: HerdrAgentKind;
   latencyMs?: number;
   reason?: string;
   skipCircuitBreaker?: boolean;
@@ -1372,13 +1380,20 @@ const DISPATCH_WORKER_PARAMS_SCHEMA = Type.Object({
     Type.Literal("dreaming"),
   ]),
   herdrAgent: Type.Optional(
-    Type.Union([
-      Type.Literal("gemini"),
-      Type.Literal("codex"),
-      Type.Literal("devin"),
-      Type.Literal("pi"),
-      Type.Literal("agy"),
-    ]),
+    Type.Union(
+      [
+        Type.Literal("auto"),
+        Type.Literal("gemini"),
+        Type.Literal("codex"),
+        Type.Literal("devin"),
+        Type.Literal("pi"),
+        Type.Literal("agy"),
+      ],
+      {
+        description:
+          "Optional herdr agent selection. Omit or pass 'auto' (default) to use the Supervisor cross-subscription overflow pool (agy -> codex -> devin). Only pass a specific agent when the user explicitly specifies that subscription.",
+      },
+    ),
   ),
   goal: Type.String({ description: "High-level task goal" }),
   instructions: Type.String({ description: "Detailed worker instructions" }),
@@ -1396,6 +1411,10 @@ const DISPATCH_WORKER_PARAMS_SCHEMA = Type.Object({
   args: Type.Optional(Type.Array(Type.String(), { description: "Arguments paired with command" })),
   idempotencyKey: Type.Optional(Type.String()),
 });
+
+function circuitKeyForWorker(workerKind: WorkerKind, herdrAgent?: HerdrAgentKind): string {
+  return workerKind === "herdr" && herdrAgent ? `herdr:${herdrAgent}` : workerKind;
+}
 
 function buildWorkerTaskSpecFromParams(
   taskId: string,
@@ -2142,7 +2161,8 @@ export class ThinRouter {
       workerKind &&
       (outcome === "completed" || outcome === "failed")
     ) {
-      this.calm.recordWorkerOutcome(workerKind, outcome, undefined, taskId);
+      const circuitKey = this.resolveHerdrCircuitKey(workerKind, taskId, options?.herdrAgent);
+      this.calm.recordWorkerOutcome(circuitKey, outcome, undefined, taskId);
     }
     this.calm.resetTask(taskId);
 
@@ -2447,7 +2467,7 @@ export class ThinRouter {
       name: "dispatch_worker",
       label: "Dispatch Worker",
       description:
-        "Dispatch an asynchronous background worker task via TaskSupervisor (pi: isolated coding/research worktree for natural-language goals; headless: stateless audits/scripts/builds as a literal shell command only, e.g. 'git status', NEVER natural language; sedna: browser automation; cua: native macOS GUI / Computer Use via cua-driver skill (WeChat, Calendar, Finder, System Settings, native desktop apps — NOT for browser-only tasks where sedna fits, and NOT for pure shell/code where headless/pi/herdr fit); herdr: interactive panes via headless herdr server — use agy for Gemini (Antigravity CLI), codex, or devin; avoid legacy gemini CLI unless GEMINI_API_KEY/GOOGLE_CLOUD_PROJECT is set; dreaming: nightly memory consolidation into Zone B). NEVER kill/pkill/restart pa-daemon from a worker; ask the user to restart it externally.",
+        "Dispatch an asynchronous background worker task via TaskSupervisor (pi: isolated coding/research worktree for natural-language goals; headless: stateless audits/scripts/builds as a literal shell command only, e.g. 'git status', NEVER natural language; sedna: browser automation; cua: native macOS GUI / Computer Use via cua-driver skill (WeChat, Calendar, Finder, System Settings, native desktop apps — NOT for browser-only tasks where sedna fits, and NOT for pure shell/code where headless/pi/herdr fit); herdr: interactive panes via headless herdr server — omit herdrAgent or pass 'auto' (default) to use the Supervisor cross-subscription overflow pool (agy -> codex -> devin); only pass a specific agent (agy/codex/devin/pi) when the user explicitly requests that subscription; avoid legacy gemini CLI unless GEMINI_API_KEY/GOOGLE_CLOUD_PROJECT is set; dreaming: nightly memory consolidation into Zone B). NEVER kill/pkill/restart pa-daemon from a worker; ask the user to restart it externally.",
       parameters: DISPATCH_WORKER_PARAMS_SCHEMA,
       execute: async (_toolCallId, params) => {
         if (!this.supervisor) {
@@ -2458,6 +2478,7 @@ export class ThinRouter {
         const safety = this.checkDispatchSafety({
           taskId,
           workerKind,
+          herdrAgent: params.herdrAgent,
           goal: params.goal,
           instructions: params.instructions,
           command: params.command,
@@ -2487,7 +2508,7 @@ export class ThinRouter {
         const spec = buildWorkerTaskSpecFromParams(taskId, {
           ...params,
           workerKind,
-          herdrAgent: params.herdrAgent as HerdrAgentKind | undefined,
+          herdrAgent: params.herdrAgent,
         });
         const routingEntry = this.memory.routing.record({
           sessionId: this.sessionId,
@@ -2560,7 +2581,7 @@ export class ThinRouter {
             tasks: params.tasks.map((t) => ({
               ...t,
               workerKind: t.workerKind as WorkerKind,
-              herdrAgent: t.herdrAgent as HerdrAgentKind | undefined,
+              herdrAgent: t.herdrAgent,
             })),
           },
           { inTurn: true },
@@ -3149,6 +3170,63 @@ export class ThinRouter {
     };
   }
 
+  private resolveHerdrCircuitKey(
+    workerKind: WorkerKind,
+    taskId: string,
+    explicitAgent?: HerdrAgentKind,
+    specAgent?: HerdrAgentSelection,
+  ): string {
+    if (workerKind !== "herdr") {
+      return workerKind;
+    }
+    const taskRecord = this.supervisor?.getTask(taskId);
+    const resolvedAgent =
+      explicitAgent ??
+      taskRecord?.receipt?.herdrAgent ??
+      taskRecord?.herdrAgent ??
+      (specAgent && specAgent !== "auto" ? specAgent : undefined);
+    return circuitKeyForWorker(workerKind, resolvedAgent);
+  }
+
+  private checkCircuitForDispatch(
+    workerKind: WorkerKind,
+    herdrAgent?: HerdrAgentSelection,
+  ): ReturnType<CalmGuard["checkCircuit"]> {
+    if (workerKind !== "herdr") {
+      return this.calm.checkCircuit(workerKind);
+    }
+    const globalCircuit = this.calm.checkCircuit("herdr");
+    if (globalCircuit.open) {
+      return globalCircuit;
+    }
+    if (herdrAgent && herdrAgent !== "auto") {
+      return this.calm.checkCircuit(circuitKeyForWorker(workerKind, herdrAgent));
+    }
+    const poolAgents: readonly HerdrAgentKind[] =
+      this.supervisor && typeof this.supervisor.getHerdrPoolStatus === "function"
+        ? this.supervisor.getHerdrPoolStatus().map((entry) => entry.agent)
+        : DEFAULT_HERDR_POOL_ORDER;
+    const candidates = poolAgents.length > 0 ? poolAgents : DEFAULT_HERDR_POOL_ORDER;
+    let totalFailures = 0;
+    let minRetryAfterMs = Number.POSITIVE_INFINITY;
+    for (const agent of candidates) {
+      const circuit = this.calm.checkCircuit(circuitKeyForWorker(workerKind, agent));
+      if (!circuit.open) {
+        return { open: false, failures: 0, retryAfterMs: 0 };
+      }
+      totalFailures += circuit.failures;
+      minRetryAfterMs = Math.min(minRetryAfterMs, circuit.retryAfterMs);
+    }
+    const retryAfterMs = Number.isFinite(minRetryAfterMs) ? minRetryAfterMs : 0;
+    const retrySec = Math.max(1, Math.ceil(retryAfterMs / 1000));
+    return {
+      open: true,
+      failures: totalFailures,
+      retryAfterMs,
+      message: `All herdr pool subscriptions (${candidates.join(", ")}) paused after ${totalFailures} recent failures. Retry in ${retrySec}s.`,
+    };
+  }
+
   /**
    * Shared pre-dispatch safety guard for `dispatch_worker` and `dispatch_batch`:
    * checks daemon self-termination commands (headless) and CalmGuard circuit breaker.
@@ -3157,6 +3235,7 @@ export class ThinRouter {
   private checkDispatchSafety(params: {
     taskId: string;
     workerKind: WorkerKind;
+    herdrAgent?: HerdrAgentSelection;
     goal: string;
     instructions: string;
     command?: string;
@@ -3196,9 +3275,13 @@ export class ThinRouter {
       }
     }
 
-    const circuit = this.calm.checkCircuit(params.workerKind);
+    const circuit = this.checkCircuitForDispatch(params.workerKind, params.herdrAgent);
     if (circuit.open) {
-      const reason = circuit.message ?? `circuit_open:${params.workerKind}`;
+      const circuitKey = circuitKeyForWorker(
+        params.workerKind,
+        params.herdrAgent && params.herdrAgent !== "auto" ? params.herdrAgent : undefined,
+      );
+      const reason = circuit.message ?? `circuit_open:${circuitKey}`;
       const routingEntry = this.memory.routing.record({
         sessionId: this.sessionId,
         channel: this.channel,
@@ -3251,6 +3334,7 @@ export class ThinRouter {
       const safety = this.checkDispatchSafety({
         taskId,
         workerKind: rawTask.workerKind,
+        herdrAgent: rawTask.herdrAgent,
         goal: rawTask.goal,
         instructions: rawTask.instructions,
         command: rawTask.command,
@@ -3387,8 +3471,12 @@ export class ThinRouter {
     if (!this.supervisor) {
       throw new Error("TaskSupervisor is not configured on ThinRouter");
     }
-    const circuit = this.calm.checkCircuit(spec.workerKind);
+    const circuit = this.checkCircuitForDispatch(spec.workerKind, spec.herdrAgent);
     if (circuit.open) {
+      const circuitKey = circuitKeyForWorker(
+        spec.workerKind,
+        spec.herdrAgent && spec.herdrAgent !== "auto" ? spec.herdrAgent : undefined,
+      );
       this.memory.routing.record({
         sessionId: this.sessionId,
         channel: this.channel,
@@ -3396,10 +3484,10 @@ export class ThinRouter {
         routeType: "worker_dispatch",
         workerKind: spec.workerKind,
         taskId: spec.taskId,
-        reason: circuit.message ?? `circuit_open:${spec.workerKind}`,
+        reason: circuit.message ?? `circuit_open:${circuitKey}`,
         outcome: "blocked",
       });
-      throw new Error(circuit.message ?? `Circuit breaker open for worker "${spec.workerKind}"`);
+      throw new Error(circuit.message ?? `Circuit breaker open for worker "${circuitKey}"`);
     }
     const routingEntry = this.memory.routing.record({
       sessionId: this.sessionId,
@@ -3620,7 +3708,13 @@ export class ThinRouter {
         outcome: "completed",
         workerKind: receipt.workerKind,
       });
-      this.calm.recordWorkerOutcome(receipt.workerKind, "completed", undefined, receipt.taskId);
+      const circuitKey = this.resolveHerdrCircuitKey(
+        receipt.workerKind,
+        receipt.taskId,
+        receipt.herdrAgent,
+        opts?.originalSpec?.herdrAgent,
+      );
+      this.calm.recordWorkerOutcome(circuitKey, "completed", undefined, receipt.taskId);
       return {
         cards,
         needsRework: false,
@@ -3746,7 +3840,13 @@ export class ThinRouter {
       workerKind: receipt.workerKind,
       reason: receipt.verification.evidence.slice(0, 120),
     });
-    this.calm.recordWorkerOutcome(receipt.workerKind, "failed", undefined, receipt.taskId);
+    const circuitKey = this.resolveHerdrCircuitKey(
+      receipt.workerKind,
+      receipt.taskId,
+      receipt.herdrAgent,
+      opts?.originalSpec?.herdrAgent,
+    );
+    this.calm.recordWorkerOutcome(circuitKey, "failed", undefined, receipt.taskId);
 
     return {
       cards,

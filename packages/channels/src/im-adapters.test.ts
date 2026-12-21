@@ -7,6 +7,7 @@ import type { BlockEvent, ExitEvent, LayeredCard, ProgressEvent, StateEvent } fr
 import type { RouterModelBackend } from "@pa/router";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ChannelInboundMessage } from "./adapter.js";
+import { buildWorkerCompletionUpdate, parseDispatchArgs } from "./cli.js";
 import { createDaemonRuntime } from "./daemon.js";
 import {
   FeishuAdapter,
@@ -2714,5 +2715,221 @@ describe("TaskProgressTracker", () => {
     expect(updated[2]?.card.actions).toBeUndefined();
 
     tracker.close();
+  });
+
+  it("renders transparent herdr subscription and overflow reason on single and wave cards, with receipt fallback", async () => {
+    expect(workerRoleLabel("herdr")).toBe("深度助手");
+    expect(workerRoleLabel("herdr", { herdrAgent: "agy" })).toBe("深度助手 · agy");
+    expect(
+      workerRoleLabel("herdr", {
+        herdrAgent: "codex",
+        herdrOverflowFrom: "agy",
+        herdrOverflowReason: "busy",
+      }),
+    ).toBe("深度助手 · codex（agy 忙碌自动溢出）");
+    expect(
+      workerRoleLabel("herdr", {
+        herdrAgent: "devin",
+        herdrOverflowFrom: "agy",
+        herdrOverflowReason: "cooldown",
+      }),
+    ).toBe("深度助手 · devin（agy 冷却自动溢出）");
+
+    const sent: LayeredCard[] = [];
+    const updated: Array<{ messageId: string; card: LayeredCard }> = [];
+    let seq = 0;
+
+    const tracker = new TaskProgressTracker({
+      throttleMs: 5000,
+      sendCard: async (card) => {
+        sent.push(card);
+        seq += 1;
+        return `om_herdr_${seq}`;
+      },
+      updateCard: async (messageId, card) => {
+        updated.push({ messageId, card });
+      },
+    });
+
+    const waitTicks = async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    };
+
+    // 1. Normal agy subscription on state + progress
+    tracker.onState(
+      makeState({ taskId: "hr-agy", workerKind: "herdr", herdrAgent: "agy" }),
+      "深度重构调度器",
+    );
+    tracker.onProgress(
+      makeProgress({ taskId: "hr-agy", workerKind: "herdr", herdrAgent: "agy", text: "analyzing" }),
+    );
+    await waitTicks();
+    expect(sent[0]?.title).toBe("进行中 · 深度助手 · agy");
+    expect(sent[0]?.body).toContain("#hr-agy · 深度助手 · agy · 进行中");
+
+    // 2. Busy overflow to codex from agy
+    tracker.onState(
+      makeState({
+        taskId: "hr-busy",
+        workerKind: "herdr",
+        herdrAgent: "codex",
+        herdrOverflowFrom: "agy",
+        herdrOverflowReason: "busy",
+      }),
+      "并行实现功能 A",
+    );
+    tracker.onProgress(
+      makeProgress({ taskId: "hr-busy", workerKind: "herdr", text: "running codex" }),
+    );
+    await waitTicks();
+    expect(sent[1]?.title).toBe("进行中 · 深度助手 · codex（agy 忙碌自动溢出）");
+    expect(sent[1]?.body).toContain("#hr-busy · 深度助手 · codex（agy 忙碌自动溢出） · 进行中");
+
+    // 3. Cooldown overflow to devin carried only via exit.receipt (fallback)
+    tracker.onState(makeState({ taskId: "hr-cd", workerKind: "herdr" }), "并行实现功能 B");
+    tracker.onProgress(makeProgress({ taskId: "hr-cd", workerKind: "herdr", text: "starting" }));
+    await waitTicks();
+    expect(sent[2]?.title).toBe("进行中 · 深度助手");
+
+    tracker.onExit(
+      makeExit({
+        taskId: "hr-cd",
+        workerKind: "herdr",
+        receipt: {
+          taskId: "hr-cd",
+          workerKind: "herdr",
+          status: "completed",
+          summary: "done on devin",
+          artifacts: [],
+          verification: { passed: true, evidence: "ok" },
+          fileTrails: [],
+          nextActions: [],
+          herdrAgent: "devin",
+          herdrOverflowFrom: "agy",
+          herdrOverflowReason: "cooldown",
+        },
+      }),
+    );
+    await waitTicks();
+    expect(updated[0]?.messageId).toBe("om_herdr_3");
+    expect(updated[0]?.card.title).toBe("已完成 · 深度助手 · devin（agy 冷却自动溢出）");
+    expect(updated[0]?.card.body).toContain(
+      "#hr-cd · 深度助手 · devin（agy 冷却自动溢出） · 已完成",
+    );
+
+    // 4. Wave card subtask lines concisely show agy / codex overflow / devin cooldown
+    tracker.registerWave("wave-herdr-1", {
+      goal: "跨订阅并行任务",
+      taskIds: ["wh-1", "wh-2", "wh-3"],
+      wakeMode: "all",
+    });
+    tracker.onState(
+      makeState({ taskId: "wh-1", waveId: "wave-herdr-1", workerKind: "herdr", herdrAgent: "agy" }),
+      "子任务 1",
+    );
+    tracker.onState(
+      makeState({
+        taskId: "wh-2",
+        waveId: "wave-herdr-1",
+        workerKind: "herdr",
+        herdrAgent: "codex",
+        herdrOverflowFrom: "agy",
+        herdrOverflowReason: "busy",
+      }),
+      "子任务 2",
+    );
+    tracker.onState(
+      makeState({
+        taskId: "wh-3",
+        waveId: "wave-herdr-1",
+        workerKind: "herdr",
+        herdrAgent: "devin",
+        herdrOverflowFrom: "agy",
+        herdrOverflowReason: "cooldown",
+      }),
+      "子任务 3",
+    );
+    tracker.onProgress(
+      makeProgress({ taskId: "wh-1", waveId: "wave-herdr-1", workerKind: "herdr", text: "运行中" }),
+    );
+    await waitTicks();
+    expect(sent[3]?.body).toContain("深度助手·agy");
+    expect(sent[3]?.body).toContain("深度助手·codex(agy忙碌溢出)");
+    expect(sent[3]?.body).toContain("深度助手·devin(agy冷却溢出)");
+
+    // 5. buildWorkerCompletionUpdate forwards receipt herdr metadata with fallback
+    const update = buildWorkerCompletionUpdate(
+      makeExit({
+        taskId: "hr-cb",
+        workerKind: "herdr",
+        herdrAgent: "agy",
+        receipt: {
+          taskId: "hr-cb",
+          workerKind: "herdr",
+          status: "completed",
+          summary: "ok",
+          artifacts: [],
+          verification: { passed: true, evidence: "ok" },
+          fileTrails: [],
+          nextActions: [],
+          herdrAgent: "codex",
+          herdrOverflowFrom: "agy",
+          herdrOverflowReason: "busy",
+        },
+      }),
+      "completed",
+      "ok",
+      "实现回调透传",
+    ) as {
+      herdrAgent?: string;
+      herdrOverflowFrom?: string;
+      herdrOverflowReason?: string;
+    };
+    expect(update.herdrAgent).toBe("codex");
+    expect(update.herdrOverflowFrom).toBe("agy");
+    expect(update.herdrOverflowReason).toBe("busy");
+
+    tracker.close();
+  });
+
+  it("parses /dispatch herdr auto and defaults omitted agent to auto", () => {
+    const explicitAuto = parseDispatchArgs("herdr auto 重构状态管理", "/tmp/work");
+    expect(explicitAuto.ok).toBe(true);
+    if (explicitAuto.ok) {
+      expect(explicitAuto.spec.workerKind).toBe("herdr");
+      expect(explicitAuto.spec.herdrAgent).toBe("auto");
+      expect(explicitAuto.spec.goal).toBe("重构状态管理");
+    }
+
+    const omittedAgent = parseDispatchArgs("herdr 修复边界异常", "/tmp/work");
+    expect(omittedAgent.ok).toBe(true);
+    if (omittedAgent.ok) {
+      expect(omittedAgent.spec.workerKind).toBe("herdr");
+      expect(omittedAgent.spec.herdrAgent).toBe("auto");
+      expect(omittedAgent.spec.goal).toBe("修复边界异常");
+    }
+
+    const explicitCodex = parseDispatchArgs("herdr codex 优化查询性能", "/tmp/work");
+    expect(explicitCodex.ok).toBe(true);
+    if (explicitCodex.ok) {
+      expect(explicitCodex.spec.workerKind).toBe("herdr");
+      expect(explicitCodex.spec.herdrAgent).toBe("codex");
+      expect(explicitCodex.spec.goal).toBe("优化查询性能");
+    }
+
+    const missingGoalAuto = parseDispatchArgs("herdr auto", "/tmp/work");
+    expect(missingGoalAuto.ok).toBe(false);
+    if (!missingGoalAuto.ok) {
+      expect(missingGoalAuto.message).toContain("[auto|agy|codex|devin|gemini|pi]");
+    }
+
+    const missingGoalAgy = parseDispatchArgs("herdr agy", "/tmp/work");
+    expect(missingGoalAgy.ok).toBe(false);
+    if (!missingGoalAgy.ok) {
+      expect(missingGoalAgy.message).toContain("[auto|agy|codex|devin|gemini|pi]");
+    }
   });
 });

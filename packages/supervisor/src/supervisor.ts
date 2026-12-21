@@ -8,6 +8,8 @@ import {
   type DurableTaskStatus,
   type DurableWaveRecord,
   type ExitEvent,
+  type HerdrAgentKind,
+  type HerdrOverflowReason,
   type ProgressEvent,
   type ProgressKind,
   type StateEvent,
@@ -80,6 +82,9 @@ export interface WorkerContext {
   worktreeBranch?: string;
   worktreeBaseRef?: string;
   sednaSessionId?: string;
+  resolvedHerdrAgent?: HerdrAgentKind;
+  herdrOverflowFrom?: HerdrAgentKind;
+  herdrOverflowReason?: HerdrOverflowReason;
 }
 
 export interface WorkerRunner {
@@ -104,6 +109,9 @@ export interface TaskRecord {
   worktreeBaseRef?: string;
   worktreeMergedCommit?: string;
   sednaSessionId?: string;
+  herdrAgent?: HerdrAgentKind;
+  herdrOverflowFrom?: HerdrAgentKind;
+  herdrOverflowReason?: HerdrOverflowReason;
   waveId?: string;
   wakeMode?: WaveWakeMode;
   waveIndex?: number;
@@ -120,6 +128,23 @@ export interface ConcurrencyOptions {
   perWorkerKind?: Partial<Record<WorkerKind, number>>;
 }
 
+export interface HerdrPoolOptions {
+  order?: HerdrAgentKind[];
+  perAgentConcurrency?: Partial<Record<HerdrAgentKind, number>>;
+  failureThreshold?: number;
+  failureWindowMs?: number;
+  cooldownMs?: number;
+  isAgentHealthy?: (agent: HerdrAgentKind) => boolean;
+}
+
+export interface HerdrPoolAgentStatus {
+  agent: HerdrAgentKind;
+  active: number;
+  limit: number;
+  coolingDown: boolean;
+  cooldownRemainingMs: number;
+}
+
 export const DEFAULT_MAX_GLOBAL_CONCURRENCY = 4;
 export const DEFAULT_PER_WORKER_KIND_CONCURRENCY: Readonly<Record<WorkerKind, number>> = {
   cua: 1,
@@ -129,6 +154,16 @@ export const DEFAULT_PER_WORKER_KIND_CONCURRENCY: Readonly<Record<WorkerKind, nu
   sedna: 2,
   dreaming: 1,
 };
+
+export const DEFAULT_HERDR_POOL_ORDER: readonly HerdrAgentKind[] = ["agy", "codex", "devin"];
+export const DEFAULT_HERDR_POOL_CONCURRENCY: Readonly<Partial<Record<HerdrAgentKind, number>>> = {
+  agy: 2,
+  codex: 2,
+  devin: 1,
+};
+export const DEFAULT_HERDR_POOL_FAILURE_THRESHOLD = 2;
+export const DEFAULT_HERDR_POOL_FAILURE_WINDOW_MS = 300_000;
+export const DEFAULT_HERDR_POOL_COOLDOWN_MS = 60_000;
 
 export interface DispatchBatchInput {
   waveId?: string;
@@ -166,6 +201,7 @@ export interface TaskSupervisorOptions {
   worktreeAutoMerge?: boolean;
   worktreeMergeStrategy?: WorktreeMergeStrategy;
   concurrency?: ConcurrencyOptions;
+  herdrPool?: HerdrPoolOptions;
   pendingVerifyTimeoutMs?: number;
   onRecoveredResume?: (record: TaskRecord, payload: unknown) => Promise<void> | void;
 }
@@ -202,6 +238,9 @@ interface InternalTaskState {
   resumeRejecter?: (err: Error) => void;
   isRecoveredBlocked?: boolean;
   worktree?: HerdrWorktreeResult;
+  resolvedHerdrAgent?: HerdrAgentKind;
+  herdrOverflowFrom?: HerdrAgentKind;
+  herdrOverflowReason?: HerdrOverflowReason;
   completionPromise?: Promise<TaskRecord>;
   completionResolver?: (record: TaskRecord) => void;
   events: WorkerInspectEvent[];
@@ -230,6 +269,33 @@ interface PendingVerifyEntry {
 }
 
 const DEFAULT_PENDING_VERIFY_TIMEOUT_MS = 5000;
+const HERDR_RATE_LIMIT_RE = /429|rate[ -]?limit|quota|too many requests/i;
+const ALL_HERDR_AGENTS: readonly HerdrAgentKind[] = ["agy", "codex", "devin", "gemini", "pi"];
+const HERDR_POOL_ENV_KEYS: Readonly<Partial<Record<HerdrAgentKind, string>>> = {
+  agy: "PA_HERDR_POOL_AGY",
+  codex: "PA_HERDR_POOL_CODEX",
+  devin: "PA_HERDR_POOL_DEVIN",
+};
+
+interface ResolvedHerdrPoolConfig {
+  order: HerdrAgentKind[];
+  perAgentConcurrency: Record<HerdrAgentKind, number>;
+  failureThreshold: number;
+  failureWindowMs: number;
+  cooldownMs: number;
+  isAgentHealthy?: (agent: HerdrAgentKind) => boolean;
+}
+
+interface HerdrAgentHealthState {
+  failures: number[];
+  cooldownUntil: number;
+}
+
+interface HerdrSlotSelection {
+  agent: HerdrAgentKind;
+  overflowFrom?: HerdrAgentKind;
+  overflowReason?: HerdrOverflowReason;
+}
 
 const MAX_IN_MEMORY_HISTORY = 50;
 const MAX_INSPECT_ITEMS = 10;
@@ -362,6 +428,43 @@ function resolvePerWorkerKindConcurrency(
   return resolved;
 }
 
+function resolveHerdrPoolConfig(options?: HerdrPoolOptions): ResolvedHerdrPoolConfig {
+  const order =
+    options?.order && options.order.length > 0
+      ? Array.from(new Set(options.order))
+      : [...DEFAULT_HERDR_POOL_ORDER];
+
+  const perAgentConcurrency: Record<HerdrAgentKind, number> = {
+    agy: DEFAULT_HERDR_POOL_CONCURRENCY.agy ?? 2,
+    codex: DEFAULT_HERDR_POOL_CONCURRENCY.codex ?? 2,
+    devin: DEFAULT_HERDR_POOL_CONCURRENCY.devin ?? 1,
+    gemini: DEFAULT_HERDR_POOL_CONCURRENCY.gemini ?? 1,
+    pi: DEFAULT_HERDR_POOL_CONCURRENCY.pi ?? 1,
+  };
+
+  for (const agent of ALL_HERDR_AGENTS) {
+    const envKey = HERDR_POOL_ENV_KEYS[agent];
+    const fromEnv = envKey ? parsePositiveInt(process.env[envKey]) : undefined;
+    const fromOpt = parsePositiveInt(options?.perAgentConcurrency?.[agent]);
+    if (fromOpt !== undefined) {
+      perAgentConcurrency[agent] = fromOpt;
+    } else if (fromEnv !== undefined) {
+      perAgentConcurrency[agent] = fromEnv;
+    }
+  }
+
+  return {
+    order,
+    perAgentConcurrency,
+    failureThreshold:
+      parsePositiveInt(options?.failureThreshold) ?? DEFAULT_HERDR_POOL_FAILURE_THRESHOLD,
+    failureWindowMs:
+      parsePositiveInt(options?.failureWindowMs) ?? DEFAULT_HERDR_POOL_FAILURE_WINDOW_MS,
+    cooldownMs: parsePositiveInt(options?.cooldownMs) ?? DEFAULT_HERDR_POOL_COOLDOWN_MS,
+    isAgentHealthy: options?.isAgentHealthy,
+  };
+}
+
 function resolveDefaultMergeStrategy(explicit?: WorktreeMergeStrategy): WorktreeMergeStrategy {
   if (explicit) {
     return explicit;
@@ -435,6 +538,7 @@ function durableRecordToTaskRecord(durable: DurableTaskRecord): TaskRecord {
     worktreeBaseRef: durable.worktreeBaseRef,
     worktreeMergedCommit: durable.worktreeMergedCommit,
     sednaSessionId: durable.sednaSessionId,
+    ...(durable.herdrAgent ? { herdrAgent: durable.herdrAgent } : {}),
     waveId: durable.waveId,
     wakeMode: durable.wakeMode,
     waveIndex: durable.waveIndex,
@@ -473,6 +577,7 @@ export class TaskSupervisor {
   private readonly defaultMergeStrategy: WorktreeMergeStrategy;
   private readonly maxGlobalConcurrency: number;
   private readonly perWorkerKindConcurrency: Record<WorkerKind, number>;
+  private readonly herdrPool: ResolvedHerdrPoolConfig;
   private readonly pendingVerifyTimeoutMs: number;
   private readonly onRecoveredResume?: (
     record: TaskRecord,
@@ -484,6 +589,9 @@ export class TaskSupervisor {
   private readonly pendingQueue: PendingQueueEntry[] = [];
   private readonly pendingResumeQueue: PendingResumeEntry[] = [];
   private readonly activeSlots = new Map<string, WorkerKind>();
+  private readonly activeHerdrAgentSlots = new Map<string, HerdrAgentKind>();
+  private readonly herdrAgentHealth = new Map<HerdrAgentKind, HerdrAgentHealthState>();
+  private herdrPoolCooldownTimer?: NodeJS.Timeout;
   private readonly pendingVerifyTimers = new Map<string, PendingVerifyEntry>();
   private readonly cancellingWaves = new Set<string>();
   private readonly repoLocks = new Map<string, Promise<void>>();
@@ -508,9 +616,20 @@ export class TaskSupervisor {
       options.worktreeAutoMerge ?? process.env.PA_WORKTREE_AUTO_MERGE === "1";
     this.defaultMergeStrategy = resolveDefaultMergeStrategy(options.worktreeMergeStrategy);
     this.maxGlobalConcurrency = resolveMaxGlobalConcurrency(options.concurrency?.maxGlobal);
+    this.herdrPool = resolveHerdrPoolConfig(options.herdrPool);
     this.perWorkerKindConcurrency = resolvePerWorkerKindConcurrency(
       options.concurrency?.perWorkerKind,
     );
+    if (parsePositiveInt(options.concurrency?.perWorkerKind?.herdr) === undefined) {
+      const poolLimitSum = this.herdrPool.order.reduce(
+        (sum, agent) => sum + this.getHerdrAgentLimit(agent),
+        0,
+      );
+      this.perWorkerKindConcurrency.herdr = Math.max(
+        DEFAULT_PER_WORKER_KIND_CONCURRENCY.herdr,
+        poolLimitSum,
+      );
+    }
     this.pendingVerifyTimeoutMs =
       parsePositiveInt(options.pendingVerifyTimeoutMs) ?? DEFAULT_PENDING_VERIFY_TIMEOUT_MS;
     this.onRecoveredResume = options.onRecoveredResume;
@@ -526,6 +645,7 @@ export class TaskSupervisor {
 
   async stop(): Promise<void> {
     this.stopping = true;
+    this.clearHerdrCooldownTimer();
     for (const entry of this.pendingVerifyTimers.values()) {
       clearTimeout(entry.timer);
     }
@@ -1720,7 +1840,7 @@ export class TaskSupervisor {
     this.tasks.set(spec.taskId, state);
     this.persistTask(record, {
       idempotencyKey,
-      herdrAgent: spec.herdrAgent,
+      herdrAgent: spec.herdrAgent && spec.herdrAgent !== "auto" ? spec.herdrAgent : undefined,
       repoRoot: spec.repoRoot,
       waveId: spec.waveId,
       wakeMode: spec.wakeMode,
@@ -1734,6 +1854,200 @@ export class TaskSupervisor {
     this.pendingQueue.push({ spec, runner, state });
     this.drainQueue();
     return { ...state.record };
+  }
+
+  getHerdrPoolStatus(): HerdrPoolAgentStatus[] {
+    const now = Date.now();
+    return this.herdrPool.order.map((agent) => {
+      const cooldownRemainingMs = this.getHerdrCooldownRemainingMs(agent, now);
+      return {
+        agent,
+        active: this.countActiveHerdrSlotsForAgent(agent),
+        limit: this.getHerdrAgentLimit(agent),
+        coolingDown: cooldownRemainingMs > 0,
+        cooldownRemainingMs,
+      };
+    });
+  }
+
+  private getHerdrAgentLimit(agent: HerdrAgentKind): number {
+    return this.herdrPool.perAgentConcurrency[agent] ?? 1;
+  }
+
+  private countActiveHerdrSlotsForAgent(agent: HerdrAgentKind): number {
+    let count = 0;
+    for (const activeAgent of this.activeHerdrAgentSlots.values()) {
+      if (activeAgent === agent) {
+        count += 1;
+      }
+    }
+    return count;
+  }
+
+  private getHerdrAgentHealth(agent: HerdrAgentKind): HerdrAgentHealthState {
+    let state = this.herdrAgentHealth.get(agent);
+    if (!state) {
+      state = { failures: [], cooldownUntil: 0 };
+      this.herdrAgentHealth.set(agent, state);
+    }
+    return state;
+  }
+
+  private isHerdrAgentCoolingDown(agent: HerdrAgentKind, now = Date.now()): boolean {
+    const health = this.getHerdrAgentHealth(agent);
+    if (health.cooldownUntil > now) {
+      return true;
+    }
+    if (health.cooldownUntil > 0) {
+      health.cooldownUntil = 0;
+      const cutoff = now - this.herdrPool.failureWindowMs;
+      health.failures = health.failures.filter((ts) => ts >= cutoff);
+    }
+    return false;
+  }
+
+  private getHerdrCooldownRemainingMs(agent: HerdrAgentKind, now = Date.now()): number {
+    if (!this.isHerdrAgentCoolingDown(agent, now)) {
+      return 0;
+    }
+    return Math.max(0, this.getHerdrAgentHealth(agent).cooldownUntil - now);
+  }
+
+  private isHerdrAgentHealthy(agent: HerdrAgentKind, now = Date.now()): boolean {
+    if (this.isHerdrAgentCoolingDown(agent, now)) {
+      return false;
+    }
+    if (this.herdrPool.isAgentHealthy) {
+      return this.herdrPool.isAgentHealthy(agent);
+    }
+    return true;
+  }
+
+  private recordHerdrAgentSuccess(agent: HerdrAgentKind): void {
+    const health = this.getHerdrAgentHealth(agent);
+    health.failures = [];
+    health.cooldownUntil = 0;
+  }
+
+  private recordHerdrAgentFailure(
+    agent: HerdrAgentKind,
+    errorText: string,
+    now = Date.now(),
+  ): void {
+    const health = this.getHerdrAgentHealth(agent);
+    if (HERDR_RATE_LIMIT_RE.test(errorText)) {
+      health.failures = [now];
+      health.cooldownUntil = now + this.herdrPool.cooldownMs;
+      return;
+    }
+    const cutoff = now - this.herdrPool.failureWindowMs;
+    health.failures = health.failures.filter((ts) => ts >= cutoff);
+    health.failures.push(now);
+    if (health.failures.length >= this.herdrPool.failureThreshold) {
+      health.cooldownUntil = now + this.herdrPool.cooldownMs;
+    }
+  }
+
+  private selectHerdrSlot(spec: WorkerTaskSpec, now = Date.now()): HerdrSlotSelection | undefined {
+    if (spec.herdrAgent && spec.herdrAgent !== "auto") {
+      const explicitAgent = spec.herdrAgent;
+      if (
+        this.countActiveHerdrSlotsForAgent(explicitAgent) < this.getHerdrAgentLimit(explicitAgent)
+      ) {
+        return { agent: explicitAgent };
+      }
+      return undefined;
+    }
+
+    const primary = this.herdrPool.order[0];
+    for (const agent of this.herdrPool.order) {
+      if (!this.isHerdrAgentHealthy(agent, now)) {
+        continue;
+      }
+      if (this.countActiveHerdrSlotsForAgent(agent) >= this.getHerdrAgentLimit(agent)) {
+        continue;
+      }
+      if (primary && agent !== primary) {
+        return {
+          agent,
+          overflowFrom: primary,
+          overflowReason: this.isHerdrAgentCoolingDown(primary, now) ? "cooldown" : "busy",
+        };
+      }
+      return { agent };
+    }
+    return undefined;
+  }
+
+  private clearHerdrCooldownTimer(): void {
+    if (this.herdrPoolCooldownTimer) {
+      clearTimeout(this.herdrPoolCooldownTimer);
+      this.herdrPoolCooldownTimer = undefined;
+    }
+  }
+
+  private scheduleHerdrCooldownTimerIfNeeded(): void {
+    if (this.stopping || this.activeSlots.size >= this.maxGlobalConcurrency) {
+      this.clearHerdrCooldownTimer();
+      return;
+    }
+
+    const hasWaitingAutoHerdr = this.pendingQueue.some(
+      (entry) =>
+        entry.spec.workerKind === "herdr" &&
+        (entry.spec.herdrAgent === undefined || entry.spec.herdrAgent === "auto"),
+    );
+    if (!hasWaitingAutoHerdr) {
+      this.clearHerdrCooldownTimer();
+      return;
+    }
+
+    const now = Date.now();
+    let earliestUntil = Number.POSITIVE_INFINITY;
+    for (const agent of this.herdrPool.order) {
+      if (this.countActiveHerdrSlotsForAgent(agent) > 0) {
+        this.clearHerdrCooldownTimer();
+        return;
+      }
+      if (!this.isHerdrAgentCoolingDown(agent, now)) {
+        this.clearHerdrCooldownTimer();
+        return;
+      }
+      const until = this.getHerdrAgentHealth(agent).cooldownUntil;
+      if (until < earliestUntil) {
+        earliestUntil = until;
+      }
+    }
+
+    if (!Number.isFinite(earliestUntil)) {
+      this.clearHerdrCooldownTimer();
+      return;
+    }
+
+    const delayMs = Math.max(1, earliestUntil - now);
+    this.clearHerdrCooldownTimer();
+    const timer = setTimeout(() => {
+      if (this.herdrPoolCooldownTimer !== timer) {
+        return;
+      }
+      this.herdrPoolCooldownTimer = undefined;
+      this.drainQueue();
+    }, delayMs);
+    timer.unref?.();
+    this.herdrPoolCooldownTimer = timer;
+  }
+
+  private canReacquireSlotForResume(state: InternalTaskState): boolean {
+    if (!this.canAcquireSlot(state.record.workerKind)) {
+      return false;
+    }
+    if (state.record.workerKind === "herdr" && state.resolvedHerdrAgent) {
+      return (
+        this.countActiveHerdrSlotsForAgent(state.resolvedHerdrAgent) <
+        this.getHerdrAgentLimit(state.resolvedHerdrAgent)
+      );
+    }
+    return true;
   }
 
   private countActiveSlotsForKind(workerKind: WorkerKind): number {
@@ -1754,12 +2068,16 @@ export class TaskSupervisor {
     return this.countActiveSlotsForKind(workerKind) < kindLimit;
   }
 
-  private acquireSlot(taskId: string, workerKind: WorkerKind): void {
+  private acquireSlot(taskId: string, workerKind: WorkerKind, herdrAgent?: HerdrAgentKind): void {
     this.activeSlots.set(taskId, workerKind);
+    if (workerKind === "herdr" && herdrAgent) {
+      this.activeHerdrAgentSlots.set(taskId, herdrAgent);
+    }
   }
 
   private releaseSlot(taskId: string): void {
     this.activeSlots.delete(taskId);
+    this.activeHerdrAgentSlots.delete(taskId);
   }
 
   private drainQueue(): void {
@@ -1777,7 +2095,7 @@ export class TaskSupervisor {
         resumeIdx += 1;
         continue;
       }
-      if (!this.canAcquireSlot(entry.state.record.workerKind)) {
+      if (!this.canReacquireSlotForResume(entry.state)) {
         resumeIdx += 1;
         continue;
       }
@@ -1792,7 +2110,11 @@ export class TaskSupervisor {
         entry.reject?.(reason);
         continue;
       }
-      this.acquireSlot(entry.state.record.taskId, entry.state.record.workerKind);
+      this.acquireSlot(
+        entry.state.record.taskId,
+        entry.state.record.workerKind,
+        entry.state.resolvedHerdrAgent,
+      );
       this.completeResume(entry.state, entry.payload, entry.resolve);
     }
 
@@ -1810,10 +2132,32 @@ export class TaskSupervisor {
         idx += 1;
         continue;
       }
-      this.pendingQueue.splice(idx, 1);
-      this.acquireSlot(entry.state.record.taskId, entry.spec.workerKind);
+      if (entry.spec.workerKind === "herdr") {
+        const selection = this.selectHerdrSlot(entry.spec);
+        if (!selection) {
+          idx += 1;
+          continue;
+        }
+        this.pendingQueue.splice(idx, 1);
+        entry.state.resolvedHerdrAgent = selection.agent;
+        entry.state.herdrOverflowFrom = selection.overflowFrom;
+        entry.state.herdrOverflowReason = selection.overflowReason;
+        entry.state.record.herdrAgent = selection.agent;
+        if (selection.overflowFrom) {
+          entry.state.record.herdrOverflowFrom = selection.overflowFrom;
+        }
+        if (selection.overflowReason) {
+          entry.state.record.herdrOverflowReason = selection.overflowReason;
+        }
+        this.acquireSlot(entry.state.record.taskId, entry.spec.workerKind, selection.agent);
+      } else {
+        this.pendingQueue.splice(idx, 1);
+        this.acquireSlot(entry.state.record.taskId, entry.spec.workerKind);
+      }
       void this.runTask(entry.spec, entry.runner, entry.state);
     }
+
+    this.scheduleHerdrCooldownTimerIfNeeded();
   }
 
   private loadWave(waveId: string): DurableWaveRecord | undefined {
@@ -2000,22 +2344,26 @@ export class TaskSupervisor {
     }
     if (!state.isRecoveredBlocked && state.record.workerKind !== "cua") {
       if (!this.activeSlots.has(taskId)) {
-        if (!this.canAcquireSlot(state.record.workerKind)) {
+        if (!this.canReacquireSlotForResume(state)) {
           state.record.status = "queued";
           state.record.blockKind = undefined;
           state.record.blockReason = undefined;
           state.record.updatedAt = new Date().toISOString();
           this.persistTask(state.record);
+          const slotLabel =
+            state.record.workerKind === "herdr" && state.resolvedHerdrAgent
+              ? `herdr:${state.resolvedHerdrAgent}`
+              : state.record.workerKind;
           this.emitStateEvent(
             taskId,
             state.record.workerKind,
             "queued",
-            `Queued resume for task ${taskId} waiting for ${state.record.workerKind} slot`,
+            `Queued resume for task ${taskId} waiting for ${slotLabel} slot`,
           );
           this.pendingResumeQueue.push({ state, payload, resolve, reject });
           return;
         }
-        this.acquireSlot(taskId, state.record.workerKind);
+        this.acquireSlot(taskId, state.record.workerKind, state.resolvedHerdrAgent);
       }
     }
     this.completeResume(state, payload, resolve);
@@ -2252,7 +2600,9 @@ export class TaskSupervisor {
     const startedAt = Date.now();
     state.record.status = "running";
     state.record.updatedAt = new Date().toISOString();
-    this.persistTask(state.record);
+    this.persistTask(state.record, {
+      ...(state.resolvedHerdrAgent ? { herdrAgent: state.resolvedHerdrAgent } : {}),
+    });
     this.emitStateEvent(spec.taskId, spec.workerKind, "starting", `Starting ${spec.goal}`);
 
     const ctx: WorkerContext = {
@@ -2362,6 +2712,9 @@ export class TaskSupervisor {
       worktreeBranch: state.record.worktreeBranch,
       worktreeBaseRef: state.record.worktreeBaseRef,
       sednaSessionId: state.record.sednaSessionId,
+      ...(state.resolvedHerdrAgent ? { resolvedHerdrAgent: state.resolvedHerdrAgent } : {}),
+      ...(state.herdrOverflowFrom ? { herdrOverflowFrom: state.herdrOverflowFrom } : {}),
+      ...(state.herdrOverflowReason ? { herdrOverflowReason: state.herdrOverflowReason } : {}),
     };
 
     try {
@@ -2393,8 +2746,34 @@ export class TaskSupervisor {
       }
 
       const rawReceipt = await runner.execute(spec, ctx);
-      const receipt = WorkerDoneReceiptSchema.parse(rawReceipt);
+      const parsedReceipt = WorkerDoneReceiptSchema.parse(rawReceipt);
+      const herdrMeta = this.getHerdrEventMeta(spec.taskId);
+      const receipt: WorkerDoneReceipt = {
+        ...parsedReceipt,
+        ...(parsedReceipt.herdrAgent === undefined && herdrMeta.herdrAgent !== undefined
+          ? { herdrAgent: herdrMeta.herdrAgent }
+          : {}),
+        ...(parsedReceipt.herdrOverflowFrom === undefined &&
+        herdrMeta.herdrOverflowFrom !== undefined
+          ? { herdrOverflowFrom: herdrMeta.herdrOverflowFrom }
+          : {}),
+        ...(parsedReceipt.herdrOverflowReason === undefined &&
+        herdrMeta.herdrOverflowReason !== undefined
+          ? { herdrOverflowReason: herdrMeta.herdrOverflowReason }
+          : {}),
+      };
       const exitCode = receipt.status === "failed" ? 1 : 0;
+
+      if (spec.workerKind === "herdr" && state.resolvedHerdrAgent) {
+        if (receipt.status === "failed") {
+          this.recordHerdrAgentFailure(
+            state.resolvedHerdrAgent,
+            receipt.verification.evidence || receipt.summary,
+          );
+        } else if (receipt.status === "completed") {
+          this.recordHerdrAgentSuccess(state.resolvedHerdrAgent);
+        }
+      }
 
       if (this.ledger) {
         for (const trail of receipt.fileTrails) {
@@ -2459,6 +2838,10 @@ export class TaskSupervisor {
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       const cancelled = state.controller.signal.aborted;
+
+      if (!cancelled && spec.workerKind === "herdr" && state.resolvedHerdrAgent) {
+        this.recordHerdrAgentFailure(state.resolvedHerdrAgent, message);
+      }
 
       if (this.ledger && !cancelled) {
         this.ledger.appendFailure({
@@ -2600,9 +2983,48 @@ export class TaskSupervisor {
     this.durableStore?.upsertTask(record, extra);
   }
 
+  private getHerdrEventMeta(taskId: string): {
+    herdrAgent?: HerdrAgentKind;
+    herdrOverflowFrom?: HerdrAgentKind;
+    herdrOverflowReason?: HerdrOverflowReason;
+  } {
+    const state = this.tasks.get(taskId);
+    if (state?.record.workerKind !== "herdr") {
+      return {};
+    }
+    const meta: {
+      herdrAgent?: HerdrAgentKind;
+      herdrOverflowFrom?: HerdrAgentKind;
+      herdrOverflowReason?: HerdrOverflowReason;
+    } = {};
+    if (state.resolvedHerdrAgent) {
+      meta.herdrAgent = state.resolvedHerdrAgent;
+    }
+    if (state.herdrOverflowFrom) {
+      meta.herdrOverflowFrom = state.herdrOverflowFrom;
+    }
+    if (state.herdrOverflowReason) {
+      meta.herdrOverflowReason = state.herdrOverflowReason;
+    }
+    return meta;
+  }
+
   private emitExitEvent(event: ExitEvent): void {
     const waveId = event.waveId ?? this.tasks.get(event.taskId)?.record.waveId;
-    const enriched: ExitEvent = waveId && !event.waveId ? { ...event, waveId } : event;
+    const herdrMeta = this.getHerdrEventMeta(event.taskId);
+    const enriched: ExitEvent = {
+      ...event,
+      ...(waveId && !event.waveId ? { waveId } : {}),
+      ...(event.herdrAgent === undefined && herdrMeta.herdrAgent !== undefined
+        ? { herdrAgent: herdrMeta.herdrAgent }
+        : {}),
+      ...(event.herdrOverflowFrom === undefined && herdrMeta.herdrOverflowFrom !== undefined
+        ? { herdrOverflowFrom: herdrMeta.herdrOverflowFrom }
+        : {}),
+      ...(event.herdrOverflowReason === undefined && herdrMeta.herdrOverflowReason !== undefined
+        ? { herdrOverflowReason: herdrMeta.herdrOverflowReason }
+        : {}),
+    };
     this.bus.emit(enriched);
     this.durableStore?.appendEvent(enriched.taskId, enriched.type, enriched);
     this.pushInspectEvent(
@@ -2630,6 +3052,7 @@ export class TaskSupervisor {
       return;
     }
     const waveId = this.tasks.get(taskId)?.record.waveId;
+    const herdrMeta = this.getHerdrEventMeta(taskId);
     const event: ProgressEvent = {
       type: "progress",
       taskId,
@@ -2637,6 +3060,7 @@ export class TaskSupervisor {
       kind,
       text: truncated,
       ...(waveId ? { waveId } : {}),
+      ...herdrMeta,
       timestamp: new Date().toISOString(),
     };
     this.bus.emit(event);
@@ -2649,6 +3073,7 @@ export class TaskSupervisor {
     summary: string,
   ): void {
     const waveId = this.tasks.get(taskId)?.record.waveId;
+    const herdrMeta = this.getHerdrEventMeta(taskId);
     const event: StateEvent = {
       type: "state",
       taskId,
@@ -2656,6 +3081,7 @@ export class TaskSupervisor {
       phase,
       summary,
       ...(waveId ? { waveId } : {}),
+      ...herdrMeta,
       timestamp: new Date().toISOString(),
     };
     this.bus.emit(event);

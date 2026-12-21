@@ -1,6 +1,12 @@
 import { z } from "zod";
 import { WaveStatusSchema } from "./daemon.js";
-import { WaveWakeModeSchema, WorkerDoneReceiptSchema, WorkerKindSchema } from "./receipts.js";
+import {
+  HerdrAgentKindSchema,
+  HerdrOverflowReasonSchema,
+  WaveWakeModeSchema,
+  WorkerDoneReceiptSchema,
+  WorkerKindSchema,
+} from "./receipts.js";
 
 export const StateEventSchema = z.object({
   type: z.literal("state"),
@@ -9,6 +15,9 @@ export const StateEventSchema = z.object({
   phase: z.enum(["queued", "starting", "running", "verifying", "resumed"]),
   summary: z.string().min(1),
   waveId: z.string().optional(),
+  herdrAgent: HerdrAgentKindSchema.optional(),
+  herdrOverflowFrom: HerdrAgentKindSchema.optional(),
+  herdrOverflowReason: HerdrOverflowReasonSchema.optional(),
   timestamp: z.string().min(1),
 });
 export type StateEvent = z.infer<typeof StateEventSchema>;
@@ -82,6 +91,9 @@ export const ProgressEventSchema = z.object({
   kind: ProgressKindSchema,
   text: z.string().min(1),
   waveId: z.string().optional(),
+  herdrAgent: HerdrAgentKindSchema.optional(),
+  herdrOverflowFrom: HerdrAgentKindSchema.optional(),
+  herdrOverflowReason: HerdrOverflowReasonSchema.optional(),
   timestamp: z.string().min(1),
 });
 export type ProgressEvent = z.infer<typeof ProgressEventSchema>;
@@ -95,6 +107,9 @@ export const ExitEventSchema = z.object({
   stderr: z.string().optional(),
   durationMs: z.number().nonnegative(),
   waveId: z.string().optional(),
+  herdrAgent: HerdrAgentKindSchema.optional(),
+  herdrOverflowFrom: HerdrAgentKindSchema.optional(),
+  herdrOverflowReason: HerdrOverflowReasonSchema.optional(),
   timestamp: z.string().min(1),
 });
 export type ExitEvent = z.infer<typeof ExitEventSchema>;

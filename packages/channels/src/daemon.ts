@@ -13,6 +13,8 @@ import {
 import {
   type CronJob,
   type DreamRunRecord,
+  type HerdrAgentKind,
+  type HerdrOverflowReason,
   type LayeredCard,
   LayeredCardSchema,
   type ReceiptWorktreeSummary,
@@ -456,9 +458,41 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
     consumedTaskIds?: string[];
     waveMeta?: WaveCompletionMeta;
   }
+  type HerdrRoleMeta = {
+    herdrAgent?: HerdrAgentKind;
+    herdrOverflowFrom?: HerdrAgentKind;
+    herdrOverflowReason?: HerdrOverflowReason;
+  };
   type WorkerCompletionUpdateWithWave = WorkerCompletionUpdate & {
     waveIndex?: number;
     worktree?: ReceiptWorktreeSummary;
+  } & HerdrRoleMeta;
+  const enrichHerdrEvent = <T extends { taskId: string; workerKind: string } & HerdrRoleMeta>(
+    event: T,
+    taskRecord?: HerdrRoleMeta,
+  ): T => {
+    if (event.workerKind !== "herdr" || !taskRecord) {
+      return event;
+    }
+    if (
+      (event.herdrAgent !== undefined || taskRecord.herdrAgent === undefined) &&
+      (event.herdrOverflowFrom !== undefined || taskRecord.herdrOverflowFrom === undefined) &&
+      (event.herdrOverflowReason !== undefined || taskRecord.herdrOverflowReason === undefined)
+    ) {
+      return event;
+    }
+    return {
+      ...event,
+      ...(event.herdrAgent === undefined && taskRecord.herdrAgent !== undefined
+        ? { herdrAgent: taskRecord.herdrAgent }
+        : {}),
+      ...(event.herdrOverflowFrom === undefined && taskRecord.herdrOverflowFrom !== undefined
+        ? { herdrOverflowFrom: taskRecord.herdrOverflowFrom }
+        : {}),
+      ...(event.herdrOverflowReason === undefined && taskRecord.herdrOverflowReason !== undefined
+        ? { herdrOverflowReason: taskRecord.herdrOverflowReason }
+        : {}),
+    };
   };
   type ThinRouterOptionsWithWave = ConstructorParameters<typeof ThinRouter>[0] & {
     onWaveDispatched?: (info: WaveDispatchedInfo) => void;
@@ -1523,7 +1557,7 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
       await sendReply(
         makeSystemCard(
           "No LLM API Key Configured",
-          "Set an LLM API key for natural-language Router triage. Available commands: /slots, /recap, /new, /compact, /prompt-budget, /obelisk <query>, /approve <id>, /deny <id>, /resume <id> [answer...], /msg <id> <text>, /inspect <id>, /tasks, /cancel-wave <waveId>, /worktrees [prune [--force]], /merge <taskId> [--strategy=squash|ff-only|merge], /discard <taskId>, /routes [limit], /dream [status|diff|rollback|now|proposals|approve|reject], /cron [list|add|del], /dispatch <pi|headless|sedna|cua|herdr|dreaming> [agent|force] <goal>.",
+          "Set an LLM API key for natural-language Router triage. Available commands: /slots, /recap, /new, /compact, /prompt-budget, /obelisk <query>, /approve <id>, /deny <id>, /resume <id> [answer...], /msg <id> <text>, /inspect <id>, /tasks, /cancel-wave <waveId>, /worktrees [prune [--force]], /merge <taskId> [--strategy=squash|ff-only|merge], /discard <taskId>, /routes [limit], /dream [status|diff|rollback|now|proposals|approve|reject], /cron [list|add|del], /dispatch <pi|headless|sedna|cua|herdr|dreaming> [auto|agy|codex|devin|gemini|pi|force] <goal>.",
         ),
       );
       return;
@@ -1712,6 +1746,11 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
                 : task?.status === "interrupted"
                   ? "interrupted"
                   : "failed";
+        const fallbackHerdrAgent = task?.receipt?.herdrAgent ?? task?.herdrAgent;
+        const fallbackHerdrOverflowFrom =
+          task?.receipt?.herdrOverflowFrom ?? task?.herdrOverflowFrom;
+        const fallbackHerdrOverflowReason =
+          task?.receipt?.herdrOverflowReason ?? task?.herdrOverflowReason;
         const fallbackUpdate: WorkerCompletionUpdateWithWave = {
           taskId,
           workerKind: task?.workerKind ?? "headless",
@@ -1728,6 +1767,11 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
             : {}),
           ...(task?.receipt?.fileTrails ? { fileTrails: task.receipt.fileTrails } : {}),
           ...(task?.receipt?.worktree ? { worktree: task.receipt.worktree } : {}),
+          ...(fallbackHerdrAgent ? { herdrAgent: fallbackHerdrAgent } : {}),
+          ...(fallbackHerdrOverflowFrom ? { herdrOverflowFrom: fallbackHerdrOverflowFrom } : {}),
+          ...(fallbackHerdrOverflowReason
+            ? { herdrOverflowReason: fallbackHerdrOverflowReason }
+            : {}),
         };
         return fallbackUpdate;
       });
@@ -1778,12 +1822,15 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
     }
     if (event.type === "progress") {
       if (event.workerKind !== "dreaming") {
-        progressTracker?.onProgress(event);
+        const taskRecord =
+          event.workerKind === "herdr" ? supervisor.getTask(event.taskId) : undefined;
+        progressTracker?.onProgress(enrichHerdrEvent(event, taskRecord));
       }
       return;
     }
     if (event.type === "state" && event.workerKind !== "dreaming") {
-      progressTracker?.onState(event, supervisor.getTask(event.taskId)?.goal);
+      const taskRecord = supervisor.getTask(event.taskId);
+      progressTracker?.onState(enrichHerdrEvent(event, taskRecord), taskRecord?.goal);
     }
     if (event.type === "block") {
       if (event.workerKind !== "dreaming") {
@@ -1832,20 +1879,36 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
         outcome === "completed" &&
         event.durationMs < 1500 &&
         !hadLiveCard;
-      const buildWaveUpdate = (): WorkerCompletionUpdateWithWave => {
-        const base = buildWorkerCompletionUpdate(
-          event,
+      const enrichedExitEvent = enrichHerdrEvent(event, taskRecord);
+      const taskHerdrMeta: HerdrRoleMeta | undefined =
+        event.workerKind === "herdr" && taskRecord
+          ? {
+              ...(taskRecord.herdrAgent ? { herdrAgent: taskRecord.herdrAgent } : {}),
+              ...(taskRecord.herdrOverflowFrom
+                ? { herdrOverflowFrom: taskRecord.herdrOverflowFrom }
+                : {}),
+              ...(taskRecord.herdrOverflowReason
+                ? { herdrOverflowReason: taskRecord.herdrOverflowReason }
+                : {}),
+            }
+          : undefined;
+      const buildExitCompletionUpdate = (): WorkerCompletionUpdate =>
+        buildWorkerCompletionUpdate(
+          enrichedExitEvent,
           outcome,
           exitReason,
           taskGoal,
-        ) as WorkerCompletionUpdateWithWave;
+          taskHerdrMeta,
+        );
+      const buildWaveUpdate = (): WorkerCompletionUpdateWithWave => {
+        const base = buildExitCompletionUpdate() as WorkerCompletionUpdateWithWave;
         if (waveIndex !== undefined) {
           base.waveIndex = waveIndex;
         }
         return base;
       };
       if (event.workerKind !== "dreaming") {
-        progressTracker?.onExit(event, exitReason, event.receipt?.worktree);
+        progressTracker?.onExit(enrichedExitEvent, exitReason, event.receipt?.worktree);
       }
       router.recordSupervisorExit(event.taskId, outcome, {
         workerKind: event.workerKind,
@@ -1969,9 +2032,7 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
               return;
             }
             if (callbackEnabled) {
-              enqueueExitCompletion(
-                buildWorkerCompletionUpdate(event, outcome, exitReason, taskGoal),
-              );
+              enqueueExitCompletion(buildExitCompletionUpdate());
               return;
             }
             for (const card of res.cards) {
@@ -1998,9 +2059,7 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
               return;
             }
             if (callbackEnabled) {
-              enqueueExitCompletion(
-                buildWorkerCompletionUpdate(event, outcome, exitReason, taskGoal),
-              );
+              enqueueExitCompletion(buildExitCompletionUpdate());
             }
           });
         return;
@@ -2012,7 +2071,7 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
         return;
       }
       if (callbackEnabled) {
-        enqueueExitCompletion(buildWorkerCompletionUpdate(event, outcome, exitReason, taskGoal));
+        enqueueExitCompletion(buildExitCompletionUpdate());
         return;
       }
       const exitCards = router.socketEventToCards(event);

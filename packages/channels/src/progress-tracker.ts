@@ -3,6 +3,8 @@ import {
   type BlockEvent,
   type CardAction,
   type ExitEvent,
+  type HerdrAgentKind,
+  type HerdrOverflowReason,
   type LayeredCard,
   LayeredCardSchema,
   type ProgressEvent,
@@ -72,7 +74,13 @@ const WAVE_PHASE_LABELS: Record<WaveSubtaskPhase, string> = {
   completed: "已完成",
 };
 
-interface TrackedWaveSubtask {
+export interface HerdrRoleMeta {
+  herdrAgent?: HerdrAgentKind;
+  herdrOverflowFrom?: HerdrAgentKind;
+  herdrOverflowReason?: HerdrOverflowReason;
+}
+
+interface TrackedWaveSubtask extends HerdrRoleMeta {
   taskId: string;
   order: number;
   workerKind?: WorkerKind;
@@ -116,7 +124,7 @@ export interface RegisterWaveInput {
   wakeMode?: WaveWakeMode;
 }
 
-interface TrackedTaskState {
+interface TrackedTaskState extends HerdrRoleMeta {
   taskId: string;
   workerKind: WorkerKind;
   goal?: string;
@@ -206,11 +214,65 @@ function appendBoundedTail(existing: string, incoming: string, maxBytes: number)
   return truncateTailUtf8(combined, maxBytes);
 }
 
+function applyHerdrMeta(target: HerdrRoleMeta, source?: HerdrRoleMeta): boolean {
+  if (!source) {
+    return false;
+  }
+  let changed = false;
+  if (source.herdrAgent !== undefined && source.herdrAgent !== target.herdrAgent) {
+    target.herdrAgent = source.herdrAgent;
+    changed = true;
+  }
+  if (
+    source.herdrOverflowFrom !== undefined &&
+    source.herdrOverflowFrom !== target.herdrOverflowFrom
+  ) {
+    target.herdrOverflowFrom = source.herdrOverflowFrom;
+    changed = true;
+  }
+  if (
+    source.herdrOverflowReason !== undefined &&
+    source.herdrOverflowReason !== target.herdrOverflowReason
+  ) {
+    target.herdrOverflowReason = source.herdrOverflowReason;
+    changed = true;
+  }
+  return changed;
+}
+
 /**
- * Maps a `WorkerKind` to its natural Chinese role name for live-presence card headers.
+ * Maps a `WorkerKind` (and optional Herdr subscription/overflow metadata) to its
+ * natural Chinese role name for live-presence card headers and metadata lines.
  */
-export function workerRoleLabel(workerKind: WorkerKind): string {
-  return WORKER_ROLE_LABELS[workerKind];
+export function workerRoleLabel(workerKind: WorkerKind, herdrMeta?: HerdrRoleMeta): string {
+  const base = WORKER_ROLE_LABELS[workerKind];
+  if (workerKind !== "herdr" || !herdrMeta?.herdrAgent) {
+    return base;
+  }
+  if (herdrMeta.herdrOverflowFrom && herdrMeta.herdrOverflowReason === "busy") {
+    return `${base} · ${herdrMeta.herdrAgent}（${herdrMeta.herdrOverflowFrom} 忙碌自动溢出）`;
+  }
+  if (herdrMeta.herdrOverflowFrom && herdrMeta.herdrOverflowReason === "cooldown") {
+    return `${base} · ${herdrMeta.herdrAgent}（${herdrMeta.herdrOverflowFrom} 冷却自动溢出）`;
+  }
+  return `${base} · ${herdrMeta.herdrAgent}`;
+}
+
+function formatWaveSubtaskRoleTag(task: TrackedWaveSubtask): string {
+  if (!task.workerKind) {
+    return "";
+  }
+  const base = WORKER_ROLE_LABELS[task.workerKind];
+  if (task.workerKind !== "herdr" || !task.herdrAgent) {
+    return `${base} `;
+  }
+  if (task.herdrOverflowFrom && task.herdrOverflowReason === "busy") {
+    return `${base}·${task.herdrAgent}(${task.herdrOverflowFrom}忙碌溢出) `;
+  }
+  if (task.herdrOverflowFrom && task.herdrOverflowReason === "cooldown") {
+    return `${base}·${task.herdrAgent}(${task.herdrOverflowFrom}冷却溢出) `;
+  }
+  return `${base}·${task.herdrAgent} `;
 }
 
 /**
@@ -262,7 +324,7 @@ function formatCardBody(entry: TrackedTaskState): string {
   if (entry.taskId.trim().length > 0) {
     metaParts.push(`#${entry.taskId}`);
   }
-  const roleLabel = workerRoleLabel(entry.workerKind);
+  const roleLabel = workerRoleLabel(entry.workerKind, entry);
   if (roleLabel) {
     metaParts.push(roleLabel);
   }
@@ -352,7 +414,7 @@ function buildWorktreeActions(
 }
 
 function buildProgressCard(entry: TrackedTaskState): LayeredCard {
-  const role = workerRoleLabel(entry.workerKind);
+  const role = workerRoleLabel(entry.workerKind, entry);
   const title = `${PHASE_STATUS_LABELS[entry.phase]} · ${role}`;
   const body = formatCardBody(entry) || title;
   return LayeredCardSchema.parse({
@@ -484,7 +546,7 @@ function formatWaveBody(wave: TrackedWaveState): string {
     const rawNote = task.statusNote ? compactSingleLine(cleanStatusNote(task.statusNote)) : "";
     const fallbackGoal = task.goal ? compactSingleLine(task.goal) : "";
     const detail = noteMaxBytes > 0 ? truncateHeadUtf8(rawNote || fallbackGoal, noteMaxBytes) : "";
-    const roleTag = task.workerKind ? `${workerRoleLabel(task.workerKind)} ` : "";
+    const roleTag = formatWaveSubtaskRoleTag(task);
     return detail.length > 0
       ? `${icon} \`${task.taskId}\` ${roleTag}${phaseLabel}：${detail}`
       : `${icon} \`${task.taskId}\` ${roleTag}${phaseLabel}`;
@@ -651,6 +713,7 @@ export class TaskProgressTracker {
       }
       const subtask = this.getOrCreateWaveSubtask(wave, event.taskId, event.workerKind);
       subtask.workerKind = event.workerKind;
+      applyHerdrMeta(subtask, event);
       if (goal && goal.trim().length > 0) {
         subtask.goal = goal.trim();
       }
@@ -673,6 +736,7 @@ export class TaskProgressTracker {
     }
     const entry = this.getOrCreate(event.taskId, event.workerKind);
     entry.workerKind = event.workerKind;
+    applyHerdrMeta(entry, event);
     if (goal && goal.trim().length > 0) {
       entry.goal = goal.trim();
     }
@@ -696,6 +760,7 @@ export class TaskProgressTracker {
       }
       const subtask = this.getOrCreateWaveSubtask(wave, event.taskId, event.workerKind);
       subtask.workerKind = event.workerKind;
+      applyHerdrMeta(subtask, event);
       if (subtask.phase === "blocked") {
         subtask.statusNote = undefined;
       }
@@ -716,6 +781,7 @@ export class TaskProgressTracker {
       return;
     }
     entry.workerKind = event.workerKind;
+    applyHerdrMeta(entry, event);
     if (entry.phase === "blocked") {
       entry.statusNote = undefined;
     }
@@ -806,6 +872,8 @@ export class TaskProgressTracker {
       }
       const subtask = this.getOrCreateWaveSubtask(wave, event.taskId, event.workerKind);
       subtask.workerKind = event.workerKind;
+      applyHerdrMeta(subtask, event);
+      applyHerdrMeta(subtask, event.receipt);
       subtask.finishedAt = subtask.finishedAt ?? Date.now();
       if (event.receipt?.status === "blocked") {
         subtask.phase = "blocked";
@@ -833,6 +901,8 @@ export class TaskProgressTracker {
       return;
     }
     entry.workerKind = event.workerKind;
+    applyHerdrMeta(entry, event);
+    applyHerdrMeta(entry, event.receipt);
     entry.closed = true;
     entry.finishedAt = entry.finishedAt ?? Date.now();
     this.clearTimer(entry);

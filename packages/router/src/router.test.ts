@@ -3047,5 +3047,264 @@ describe("worktree tools & pending_merge actions", () => {
     expect(DEFAULT_ROUTER_RUNTIME_SKELETON).toContain("list_worker_worktrees");
     expect(DEFAULT_ROUTER_RUNTIME_SKELETON).toContain("merge_worker_worktree");
     expect(DEFAULT_ROUTER_RUNTIME_SKELETON).toContain("discard_worker_worktree");
+    expect(DEFAULT_ROUTER_RUNTIME_SKELETON).toContain("auto");
+    expect(DEFAULT_ROUTER_RUNTIME_SKELETON).toContain("agy->codex->devin");
+  });
+});
+
+describe("herdr auto routing & per-subscription circuit isolation", () => {
+  let tmpDir: string;
+  let memory: MemoryStore;
+  let supervisor: TaskSupervisor;
+  let socketPath: string;
+
+  beforeEach(async () => {
+    tmpDir = createTempDir("pa-router-herdr-");
+    const l0Dir = path.join(tmpDir, "l0");
+    fs.mkdirSync(l0Dir, { recursive: true });
+    fs.writeFileSync(path.join(l0Dir, "identity.md"), "# Identity\nPersonal Agent Router", "utf8");
+    memory = new MemoryStore({
+      dbPath: path.join(tmpDir, "memory.db"),
+      l0Dir,
+    });
+    socketPath = path.join("/tmp", `pa-rtr-h-${process.pid}-${Date.now().toString(36)}.sock`);
+    supervisor = new TaskSupervisor({ socketPath });
+    await supervisor.start();
+  });
+
+  afterEach(async () => {
+    await supervisor.stop();
+    memory.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+    if (fs.existsSync(socketPath)) {
+      fs.rmSync(socketPath, { force: true });
+    }
+  });
+
+  it("passes herdrAgent 'auto' to supervisor.dispatch and documents overflow pool priority", async () => {
+    const dispatchedSpecs: Array<{ taskId: string; herdrAgent?: string }> = [];
+    supervisor.registerRunner("herdr", {
+      async execute(spec) {
+        dispatchedSpecs.push({ taskId: spec.taskId, herdrAgent: spec.herdrAgent });
+        return {
+          taskId: spec.taskId,
+          workerKind: "herdr",
+          herdrAgent: spec.herdrAgent && spec.herdrAgent !== "auto" ? spec.herdrAgent : "agy",
+          status: "completed",
+          summary: "done",
+          artifacts: [],
+          verification: { passed: true, evidence: "ok" },
+          fileTrails: [],
+          nextActions: [],
+        };
+      },
+    });
+
+    const router = new ThinRouter({ memory, supervisor });
+    const dispatchTool = router.createRouterTools().find((t) => t.name === "dispatch_worker");
+    expect(dispatchTool).toBeDefined();
+    expect(dispatchTool?.description).toContain("auto");
+    expect(dispatchTool?.description).toContain("agy -> codex -> devin");
+
+    await dispatchTool?.execute(
+      "call-herdr-auto",
+      {
+        taskId: "task-herdr-auto-1",
+        workerKind: "herdr",
+        herdrAgent: "auto",
+        goal: "Refactor parser",
+        instructions: "Fix edge case in parser",
+      },
+      undefined,
+      undefined,
+      {} as never,
+    );
+    await supervisor.waitForTask("task-herdr-auto-1");
+    expect(dispatchedSpecs).toContainEqual({
+      taskId: "task-herdr-auto-1",
+      herdrAgent: "auto",
+    });
+
+    await router.dispatchBatch({
+      waveId: "wave-herdr-auto",
+      tasks: [
+        {
+          taskId: "task-herdr-batch-auto",
+          workerKind: "herdr",
+          herdrAgent: "auto",
+          goal: "Batch auto",
+          instructions: "Run batch task",
+        },
+      ],
+    });
+    await supervisor.waitForTask("task-herdr-batch-auto");
+    expect(dispatchedSpecs).toContainEqual({
+      taskId: "task-herdr-batch-auto",
+      herdrAgent: "auto",
+    });
+  });
+
+  it("isolates CalmGuard circuit breakers per herdr subscription without blocking codex or auto", async () => {
+    supervisor.registerRunner("herdr", {
+      async execute(spec) {
+        return {
+          taskId: spec.taskId,
+          workerKind: "herdr",
+          herdrAgent: spec.herdrAgent && spec.herdrAgent !== "auto" ? spec.herdrAgent : "codex",
+          status: "completed",
+          summary: "ok",
+          artifacts: [],
+          verification: { passed: true, evidence: "ok" },
+          fileTrails: [],
+          nextActions: [],
+        };
+      },
+    });
+
+    const calmGuard = new CalmGuard({ failureThreshold: 2, cooldownMs: 60_000 });
+    const router = new ThinRouter({ memory, supervisor, calmGuard });
+    const dispatchTool = router.createRouterTools().find((t) => t.name === "dispatch_worker");
+    expect(dispatchTool).toBeDefined();
+
+    // Failure 1 via recordSupervisorExit with explicit herdrAgent
+    router.recordSupervisorExit("task-agy-fail-1", "failed", {
+      workerKind: "herdr",
+      herdrAgent: "agy",
+      reason: "agy quota exhausted",
+    });
+    // Failure 2 via verifyReceiptWithRework (maxAutoReworks: 0) with receipt.herdrAgent
+    await router.verifyReceiptWithRework(
+      {
+        taskId: "task-agy-fail-2",
+        workerKind: "herdr",
+        herdrAgent: "agy",
+        status: "failed",
+        summary: "agy failed",
+        artifacts: [],
+        verification: { passed: false, evidence: "timeout" },
+        fileTrails: [],
+        nextActions: [],
+      },
+      { maxAutoReworks: 0 },
+    );
+
+    expect(calmGuard.checkCircuit("herdr:agy").open).toBe(true);
+    expect(calmGuard.checkCircuit("herdr").open).toBe(false);
+    expect(calmGuard.checkCircuit("herdr:codex").open).toBe(false);
+
+    // Explicit herdr:agy dispatch is blocked
+    const agyRes = await dispatchTool?.execute(
+      "call-agy-blocked",
+      {
+        taskId: "task-agy-blocked",
+        workerKind: "herdr",
+        herdrAgent: "agy",
+        goal: "Use agy directly",
+        instructions: "Should trip circuit",
+      },
+      undefined,
+      undefined,
+      {} as never,
+    );
+    const agyText = agyRes?.content[0]?.type === "text" ? agyRes.content[0].text : "";
+    expect(agyText).toContain("CIRCUIT_OPEN");
+    expect(agyText).toContain("herdr:agy");
+
+    await expect(
+      router.dispatchTask({
+        taskId: "task-agy-direct-blocked",
+        workerKind: "herdr",
+        herdrAgent: "agy",
+        goal: "Direct agy",
+        instructions: "Should throw circuit open",
+      }),
+    ).rejects.toThrow(/herdr:agy/);
+
+    // Explicit herdr:codex dispatch still passes
+    await router.dispatchTask({
+      taskId: "task-codex-ok",
+      workerKind: "herdr",
+      herdrAgent: "codex",
+      goal: "Use codex directly",
+      instructions: "Should succeed",
+    });
+    expect((await supervisor.waitForTask("task-codex-ok")).status).toBe("completed");
+
+    // herdr:auto and omitted herdrAgent still pass through to supervisor pool
+    await router.dispatchTask({
+      taskId: "task-auto-ok",
+      workerKind: "herdr",
+      herdrAgent: "auto",
+      goal: "Use overflow pool",
+      instructions: "Should route to healthy subscription",
+    });
+    expect((await supervisor.waitForTask("task-auto-ok")).status).toBe("completed");
+
+    const omitRes = await dispatchTool?.execute(
+      "call-omit-ok",
+      {
+        taskId: "task-omit-ok",
+        workerKind: "herdr",
+        goal: "Omit herdrAgent",
+        instructions: "Should route via pool",
+      },
+      undefined,
+      undefined,
+      {} as never,
+    );
+    const omitText = omitRes?.content[0]?.type === "text" ? omitRes.content[0].text : "";
+    expect(omitText).not.toContain("CIRCUIT_OPEN");
+    expect((await supervisor.waitForTask("task-omit-ok")).status).toBe("completed");
+
+    // Record failure fallback resolves herdrAgent from supervisor TaskRecord when omitted
+    router.recordSupervisorExit("task-codex-ok", "failed", {
+      workerKind: "herdr",
+      reason: "codex crashed once",
+    });
+    expect(calmGuard.checkCircuit("herdr:codex").failures).toBe(1);
+    expect(calmGuard.checkCircuit("herdr").failures).toBe(0);
+
+    // When all pool subscriptions are circuit-broken, auto is rejected calmly
+    calmGuard.recordWorkerOutcome("herdr:codex", "failed", undefined, "codex-fail-2");
+    calmGuard.recordWorkerOutcome("herdr:devin", "failed", undefined, "devin-fail-1");
+    calmGuard.recordWorkerOutcome("herdr:devin", "failed", undefined, "devin-fail-2");
+    const allOpenRes = await dispatchTool?.execute(
+      "call-auto-all-open",
+      {
+        taskId: "task-auto-all-open",
+        workerKind: "herdr",
+        herdrAgent: "auto",
+        goal: "Pool exhausted",
+        instructions: "All subscriptions paused",
+      },
+      undefined,
+      undefined,
+      {} as never,
+    );
+    const allOpenText = allOpenRes?.content[0]?.type === "text" ? allOpenRes.content[0].text : "";
+    expect(allOpenText).toContain("CIRCUIT_OPEN");
+
+    // Legacy global "herdr" circuit remains compatible
+    calmGuard.resetAll();
+    calmGuard.recordWorkerOutcome("herdr", "failed", undefined, "global-1");
+    calmGuard.recordWorkerOutcome("herdr", "failed", undefined, "global-2");
+    await expect(
+      router.dispatchTask({
+        taskId: "task-codex-global-blocked",
+        workerKind: "herdr",
+        herdrAgent: "codex",
+        goal: "Blocked by legacy global herdr",
+        instructions: "Should fail fast",
+      }),
+    ).rejects.toThrow(/paused/i);
+    await expect(
+      router.dispatchTask({
+        taskId: "task-auto-global-blocked",
+        workerKind: "herdr",
+        herdrAgent: "auto",
+        goal: "Blocked by legacy global herdr",
+        instructions: "Should fail fast",
+      }),
+    ).rejects.toThrow(/paused/i);
   });
 });

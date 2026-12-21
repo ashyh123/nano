@@ -6,6 +6,12 @@ export type WorkerKind = z.infer<typeof WorkerKindSchema>;
 export const HerdrAgentKindSchema = z.enum(["gemini", "codex", "devin", "pi", "agy"]);
 export type HerdrAgentKind = z.infer<typeof HerdrAgentKindSchema>;
 
+export const HerdrOverflowReasonSchema = z.enum(["busy", "cooldown"]);
+export type HerdrOverflowReason = z.infer<typeof HerdrOverflowReasonSchema>;
+
+export const HerdrAgentSelectionSchema = z.union([HerdrAgentKindSchema, z.literal("auto")]);
+export type HerdrAgentSelection = z.infer<typeof HerdrAgentSelectionSchema>;
+
 export const WorktreeStateSchema = z.enum([
   "active",
   "pending_merge",
@@ -25,7 +31,7 @@ export type WaveWakeMode = z.infer<typeof WaveWakeModeSchema>;
 export const WorkerTaskSpecSchema = z.object({
   taskId: z.string().min(1),
   workerKind: WorkerKindSchema,
-  herdrAgent: HerdrAgentKindSchema.optional(),
+  herdrAgent: HerdrAgentSelectionSchema.optional(),
   goal: z.string().min(1),
   instructions: z.string().min(1),
   cwd: z.string().optional(),
@@ -107,5 +113,8 @@ export const WorkerDoneReceiptSchema = z.object({
   nextActions: z.array(z.string()).default([]),
   report: CompletionReportSchema.optional(),
   worktree: ReceiptWorktreeSummarySchema.optional(),
+  herdrAgent: HerdrAgentKindSchema.optional(),
+  herdrOverflowFrom: HerdrAgentKindSchema.optional(),
+  herdrOverflowReason: HerdrOverflowReasonSchema.optional(),
 });
 export type WorkerDoneReceipt = z.infer<typeof WorkerDoneReceiptSchema>;

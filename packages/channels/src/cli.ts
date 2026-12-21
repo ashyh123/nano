@@ -18,6 +18,8 @@ import {
   type DurableWaveRecord,
   type ExitEvent,
   type HerdrAgentKind,
+  type HerdrAgentSelection,
+  type HerdrOverflowReason,
   type LayeredCard,
   LayeredCardSchema,
   type MemoryProvenance,
@@ -177,21 +179,35 @@ export function computeExitReason(event: ExitEvent): string {
     : summaryPart || evidencePart || event.stderr?.trim() || `exitCode=${event.exitCode}`;
 }
 
+type HerdrExecutionMeta = {
+  herdrAgent?: HerdrAgentKind;
+  herdrOverflowFrom?: HerdrAgentKind;
+  herdrOverflowReason?: HerdrOverflowReason;
+};
+
 type WorkerCompletionUpdateWithWorktree = WorkerCompletionUpdate & {
   worktree?: ReceiptWorktreeSummary;
-};
+} & HerdrExecutionMeta;
 
 export function buildWorkerCompletionUpdate(
   event: ExitEvent,
   outcome: SupervisorExitOutcome,
   exitReason: string,
   goal?: string,
+  herdrMeta?: HerdrExecutionMeta,
 ): WorkerCompletionUpdate {
   const artifacts = event.receipt?.artifacts.map((artifact) =>
     artifact.description.trim()
       ? `${artifact.location} — ${artifact.description.trim()}`
       : artifact.location,
   );
+  const herdrAgent = event.receipt?.herdrAgent ?? event.herdrAgent ?? herdrMeta?.herdrAgent;
+  const herdrOverflowFrom =
+    event.receipt?.herdrOverflowFrom ?? event.herdrOverflowFrom ?? herdrMeta?.herdrOverflowFrom;
+  const herdrOverflowReason =
+    event.receipt?.herdrOverflowReason ??
+    event.herdrOverflowReason ??
+    herdrMeta?.herdrOverflowReason;
   const update: WorkerCompletionUpdateWithWorktree = {
     taskId: event.taskId,
     workerKind: event.workerKind,
@@ -210,6 +226,9 @@ export function buildWorkerCompletionUpdate(
       : {}),
     ...(event.receipt?.report ? { report: event.receipt.report } : {}),
     ...(event.receipt?.worktree ? { worktree: event.receipt.worktree } : {}),
+    ...(herdrAgent ? { herdrAgent } : {}),
+    ...(herdrOverflowFrom ? { herdrOverflowFrom } : {}),
+    ...(herdrOverflowReason ? { herdrOverflowReason } : {}),
   };
   return update;
 }
@@ -921,30 +940,34 @@ export function parseDispatchArgs(
     return {
       ok: false,
       title: "Usage",
-      message: "/dispatch <pi|headless|sedna|cua|herdr|dreaming> [gemini|codex|devin|force] <goal>",
+      message:
+        "/dispatch <pi|headless|sedna|cua|herdr|dreaming> [auto|agy|codex|devin|gemini|pi|force] <goal>",
     };
   }
 
   let goal = rest.slice(spaceIdx + 1).trim();
-  let herdrAgent: HerdrAgentKind | undefined;
+  let herdrAgent: HerdrAgentSelection | undefined;
   if (kind === "herdr") {
     const nextSpace = goal.indexOf(" ");
     const maybeAgent = nextSpace === -1 ? goal : goal.slice(0, nextSpace);
     if (
-      maybeAgent === "gemini" ||
+      maybeAgent === "auto" ||
+      maybeAgent === "agy" ||
       maybeAgent === "codex" ||
       maybeAgent === "devin" ||
-      maybeAgent === "pi" ||
-      maybeAgent === "agy"
+      maybeAgent === "gemini" ||
+      maybeAgent === "pi"
     ) {
       herdrAgent = maybeAgent;
       goal = nextSpace === -1 ? "" : goal.slice(nextSpace + 1).trim();
+    } else {
+      herdrAgent = "auto";
     }
     if (!goal) {
       return {
         ok: false,
         title: "Usage",
-        message: "/dispatch herdr <gemini|codex|devin> <goal>",
+        message: "/dispatch herdr [auto|agy|codex|devin|gemini|pi] <goal>",
       };
     }
   }
@@ -2457,7 +2480,7 @@ export async function createCliRuntime(options: CliChannelOptions = {}): Promise
       await channel.sendCard(
         makeSystemCard(
           "No LLM API Key Configured",
-          "Set DEEPSEEK_API_KEY, ANTHROPIC_API_KEY, OPENAI_API_KEY, GEMINI_API_KEY, or OPENROUTER_API_KEY for natural-language Router triage.\nYou can still use /slots, /recap, /tasks, /cancel-wave <waveId>, /worktrees [prune [--force]], /merge <taskId> [--strategy=squash|ff-only|merge], /discard <taskId>, /routes [limit], /dream, /cron, /prompt-budget, /obelisk <query>, /resume <taskId> [answer...], /msg <id> <text>, /inspect <id>, /sedna, /ledger <query>, /dispatch <pi|headless|sedna|cua|herdr|dreaming> [agent|force] <goal>, and /quit.",
+          "Set DEEPSEEK_API_KEY, ANTHROPIC_API_KEY, OPENAI_API_KEY, GEMINI_API_KEY, or OPENROUTER_API_KEY for natural-language Router triage.\nYou can still use /slots, /recap, /tasks, /cancel-wave <waveId>, /worktrees [prune [--force]], /merge <taskId> [--strategy=squash|ff-only|merge], /discard <taskId>, /routes [limit], /dream, /cron, /prompt-budget, /obelisk <query>, /resume <taskId> [answer...], /msg <id> <text>, /inspect <id>, /sedna, /ledger <query>, /dispatch <pi|headless|sedna|cua|herdr|dreaming> [auto|agy|codex|devin|gemini|pi|force] <goal>, and /quit.",
         ),
       );
       return true;
@@ -2511,14 +2534,14 @@ export async function runCli(options: CliChannelOptions = {}): Promise<void> {
     await runtime.channel.sendCard(
       makeSystemCard(
         "Personal Agent CLI (Offline Triage Mode)",
-        "No LLM API key detected (DEEPSEEK_API_KEY / ANTHROPIC_API_KEY / OPENAI_API_KEY / GEMINI_API_KEY / OPENROUTER_API_KEY).\nCommands available: /slots, /recap, /tasks, /cancel-wave <waveId>, /worktrees [prune [--force]], /merge <taskId> [--strategy=squash|ff-only|merge], /discard <taskId>, /routes [limit], /new, /compact, /dream [status|diff|rollback|now|proposals|approve|reject], /cron [list|add|del], /prompt-budget, /obelisk <query>, /approve <id>, /deny <id>, /resume <id> [answer...], /msg <id> <text>, /inspect <id>, /herdr, /sedna, /ledger <query>, /dispatch <pi|headless|sedna|cua|herdr|dreaming> [agent|force] <goal>, /quit.",
+        "No LLM API key detected (DEEPSEEK_API_KEY / ANTHROPIC_API_KEY / OPENAI_API_KEY / GEMINI_API_KEY / OPENROUTER_API_KEY).\nCommands available: /slots, /recap, /tasks, /cancel-wave <waveId>, /worktrees [prune [--force]], /merge <taskId> [--strategy=squash|ff-only|merge], /discard <taskId>, /routes [limit], /new, /compact, /dream [status|diff|rollback|now|proposals|approve|reject], /cron [list|add|del], /prompt-budget, /obelisk <query>, /approve <id>, /deny <id>, /resume <id> [answer...], /msg <id> <text>, /inspect <id>, /herdr, /sedna, /ledger <query>, /dispatch <pi|headless|sedna|cua|herdr|dreaming> [auto|agy|codex|devin|gemini|pi|force] <goal>, /quit.",
       ),
     );
   } else {
     await runtime.channel.sendCard(
       makeSystemCard(
         "Personal Agent CLI Ready",
-        "Commands: /slots, /recap, /tasks, /cancel-wave <waveId>, /worktrees [prune [--force]], /merge <taskId> [--strategy=squash|ff-only|merge], /discard <taskId>, /routes [limit], /new, /compact, /dream [status|diff|rollback|now|proposals|approve|reject], /cron [list|add|del], /prompt-budget, /obelisk <query>, /approve <id>, /deny <id>, /resume <id> [answer...], /msg <id> <text>, /inspect <id>, /herdr, /sedna, /ledger <query>, /dispatch <pi|headless|sedna|cua|herdr|dreaming> [agent|force] <goal>, /quit.",
+        "Commands: /slots, /recap, /tasks, /cancel-wave <waveId>, /worktrees [prune [--force]], /merge <taskId> [--strategy=squash|ff-only|merge], /discard <taskId>, /routes [limit], /new, /compact, /dream [status|diff|rollback|now|proposals|approve|reject], /cron [list|add|del], /prompt-budget, /obelisk <query>, /approve <id>, /deny <id>, /resume <id> [answer...], /msg <id> <text>, /inspect <id>, /herdr, /sedna, /ledger <query>, /dispatch <pi|headless|sedna|cua|herdr|dreaming> [auto|agy|codex|devin|gemini|pi|force] <goal>, /quit.",
       ),
     );
   }

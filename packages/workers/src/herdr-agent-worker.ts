@@ -18,9 +18,15 @@ const DEFAULT_PROGRESS_POLL_MS = 2_000;
 
 export const DEFAULT_HERDR_AGENT_ARGS: Partial<Record<HerdrAgentKind, string[]>> = {
   agy: ["--dangerously-skip-permissions"],
-  devin: ["--permission-mode", "autonomous"],
+  devin: ["--permission-mode", "autonomous", "--sandbox"],
   codex: ["--ask-for-approval", "never", "--sandbox", "workspace-write"],
   gemini: ["--skip-trust", "--approval-mode", "yolo"],
+};
+
+type HerdrContextExt = WorkerContext & {
+  resolvedHerdrAgent?: HerdrAgentKind;
+  herdrOverflowFrom?: HerdrAgentKind;
+  herdrOverflowReason?: "busy" | "cooldown";
 };
 
 export interface HerdrAgentWorkerOptions {
@@ -84,12 +90,20 @@ export class HerdrAgentWorker implements WorkerRunner {
   constructor(options: HerdrAgentWorkerOptions = {}) {
     this.herdr = options.herdr ?? new HerdrAdapter();
     this.exec = options.exec ?? defaultExec;
-    this.defaultAgent = options.defaultAgent ?? "codex";
+    this.defaultAgent = options.defaultAgent ?? "agy";
     this.progressPollMs = options.progressPollMs ?? DEFAULT_PROGRESS_POLL_MS;
   }
 
   async execute(spec: WorkerTaskSpec, ctx: WorkerContext): Promise<WorkerDoneReceipt> {
-    const agentKind: HerdrAgentKind = spec.herdrAgent ?? this.defaultAgent;
+    const ctxExt: HerdrContextExt = ctx;
+    const agentKind: HerdrAgentKind =
+      ctxExt.resolvedHerdrAgent ??
+      (spec.herdrAgent && spec.herdrAgent !== "auto" ? spec.herdrAgent : this.defaultAgent);
+    const herdrReceiptFields = {
+      herdrAgent: agentKind,
+      ...(ctxExt.herdrOverflowFrom ? { herdrOverflowFrom: ctxExt.herdrOverflowFrom } : {}),
+      ...(ctxExt.herdrOverflowReason ? { herdrOverflowReason: ctxExt.herdrOverflowReason } : {}),
+    };
     const { worktreePath, worktreeBranch, worktreeBaseRef } = getWorktreeContextFields(ctx);
     const workdir = worktreePath ?? spec.cwd ?? process.cwd();
     const agentName = sanitizeAgentName(spec.taskId, agentKind);
@@ -110,6 +124,7 @@ export class HerdrAgentWorker implements WorkerRunner {
             "HerdrAdapter.isAvailable() returned false. Start the headless server via `herdr server` (or launch `herdr`).",
         },
         fileTrails: [],
+        ...herdrReceiptFields,
         nextActions: [`Start Herdr via \`herdr server\`, then retry dispatching \`${agentKind}\`.`],
       });
     }
@@ -229,6 +244,7 @@ export class HerdrAgentWorker implements WorkerRunner {
         },
         fileTrails,
         ...(worktreeSummary ? { worktree: worktreeSummary } : {}),
+        ...herdrReceiptFields,
         nextActions: [],
       });
     } catch (err) {
@@ -252,6 +268,7 @@ export class HerdrAgentWorker implements WorkerRunner {
         },
         fileTrails,
         ...(worktreeSummary ? { worktree: worktreeSummary } : {}),
+        ...herdrReceiptFields,
         nextActions: [`Check Herdr pane ${paneId || "(unallocated)"} and retry.`],
       });
     } finally {

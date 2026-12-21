@@ -6,6 +6,9 @@ import {
   DurableTaskRecordSchema,
   DurableWaveRecordSchema,
   ExitEventSchema,
+  HerdrAgentKindSchema,
+  HerdrAgentSelectionSchema,
+  HerdrOverflowReasonSchema,
   L2RollingRecapSchema,
   LayeredCardSchema,
   MemoryWriteBudgetConfigSchema,
@@ -710,6 +713,176 @@ describe("@pa/protocol", () => {
       WaveSettledEventSchema.parse({
         ...settled,
         durationMs: -1,
+      }),
+    ).toThrow();
+  });
+
+  it("validates herdr agent selection and overflow fields on specs, receipts, and socket events", () => {
+    const timestamp = "2026-12-21T05:00:00.000Z";
+
+    expect(HerdrAgentKindSchema.options).toEqual(["gemini", "codex", "devin", "pi", "agy"]);
+    expect(HerdrOverflowReasonSchema.options).toEqual(["busy", "cooldown"]);
+
+    for (const kind of [...HerdrAgentKindSchema.options, "auto" as const]) {
+      expect(HerdrAgentSelectionSchema.parse(kind)).toBe(kind);
+    }
+    expect(() => HerdrAgentSelectionSchema.parse("claude")).toThrow();
+    expect(() => HerdrAgentSelectionSchema.parse("")).toThrow();
+    expect(() => HerdrOverflowReasonSchema.parse("offline")).toThrow();
+
+    const autoSpec = WorkerTaskSpecSchema.parse({
+      taskId: "task-herdr-auto",
+      workerKind: "herdr",
+      herdrAgent: "auto",
+      goal: "Run via auto overflow",
+      instructions: "Pick available agent",
+    });
+    expect(autoSpec.herdrAgent).toBe("auto");
+
+    const explicitSpec = WorkerTaskSpecSchema.parse({
+      ...autoSpec,
+      herdrAgent: "codex",
+    });
+    expect(explicitSpec.herdrAgent).toBe("codex");
+
+    expect(() =>
+      WorkerTaskSpecSchema.parse({
+        ...autoSpec,
+        herdrAgent: "unknown",
+      }),
+    ).toThrow();
+
+    const receipt = WorkerDoneReceiptSchema.parse({
+      taskId: "task-herdr-auto",
+      workerKind: "herdr",
+      status: "completed",
+      summary: "Overflowed from gemini to codex",
+      verification: { passed: true, evidence: "ok" },
+      herdrAgent: "codex",
+      herdrOverflowFrom: "gemini",
+      herdrOverflowReason: "busy",
+    });
+    expect(receipt.herdrAgent).toBe("codex");
+    expect(receipt.herdrOverflowFrom).toBe("gemini");
+    expect(receipt.herdrOverflowReason).toBe("busy");
+
+    const receiptWithoutOverflow = WorkerDoneReceiptSchema.parse({
+      taskId: "task-herdr-plain",
+      workerKind: "herdr",
+      status: "completed",
+      summary: "Ran directly",
+      verification: { passed: true, evidence: "ok" },
+    });
+    expect(receiptWithoutOverflow.herdrAgent).toBeUndefined();
+    expect(receiptWithoutOverflow.herdrOverflowFrom).toBeUndefined();
+    expect(receiptWithoutOverflow.herdrOverflowReason).toBeUndefined();
+
+    expect(() =>
+      WorkerDoneReceiptSchema.parse({
+        ...receipt,
+        herdrAgent: "auto",
+      }),
+    ).toThrow();
+    expect(() =>
+      WorkerDoneReceiptSchema.parse({
+        ...receipt,
+        herdrOverflowFrom: "auto",
+      }),
+    ).toThrow();
+    expect(() =>
+      WorkerDoneReceiptSchema.parse({
+        ...receipt,
+        herdrOverflowReason: "rate_limited",
+      }),
+    ).toThrow();
+
+    const overflowFields = {
+      herdrAgent: "agy" as const,
+      herdrOverflowFrom: "gemini" as const,
+      herdrOverflowReason: "cooldown" as const,
+    };
+
+    const stateEvent = SocketEventSchema.parse({
+      type: "state",
+      taskId: "task-herdr-auto",
+      workerKind: "herdr",
+      phase: "starting",
+      summary: "Starting overflowed worker",
+      ...overflowFields,
+      timestamp,
+    });
+    expect(stateEvent.type).toBe("state");
+    if (stateEvent.type === "state") {
+      expect(stateEvent.herdrAgent).toBe("agy");
+      expect(stateEvent.herdrOverflowFrom).toBe("gemini");
+      expect(stateEvent.herdrOverflowReason).toBe("cooldown");
+    }
+
+    const progressEvent = SocketEventSchema.parse({
+      type: "progress",
+      taskId: "task-herdr-auto",
+      workerKind: "herdr",
+      kind: "status",
+      text: "Running on overflow agent",
+      ...overflowFields,
+      timestamp,
+    });
+    expect(progressEvent.type).toBe("progress");
+    if (progressEvent.type === "progress") {
+      expect(progressEvent.herdrAgent).toBe("agy");
+      expect(progressEvent.herdrOverflowFrom).toBe("gemini");
+      expect(progressEvent.herdrOverflowReason).toBe("cooldown");
+    }
+
+    const exitEvent = SocketEventSchema.parse({
+      type: "exit",
+      taskId: "task-herdr-auto",
+      workerKind: "herdr",
+      exitCode: 0,
+      receipt,
+      durationMs: 1500,
+      ...overflowFields,
+      timestamp,
+    });
+    expect(exitEvent.type).toBe("exit");
+    if (exitEvent.type === "exit") {
+      expect(exitEvent.herdrAgent).toBe("agy");
+      expect(exitEvent.herdrOverflowFrom).toBe("gemini");
+      expect(exitEvent.herdrOverflowReason).toBe("cooldown");
+      expect(exitEvent.receipt?.herdrOverflowReason).toBe("busy");
+    }
+
+    expect(() =>
+      StateEventSchema.parse({
+        type: "state",
+        taskId: "task-herdr-auto",
+        workerKind: "herdr",
+        phase: "starting",
+        summary: "Invalid agent",
+        herdrAgent: "auto",
+        timestamp,
+      }),
+    ).toThrow();
+    expect(() =>
+      ProgressEventSchema.parse({
+        type: "progress",
+        taskId: "task-herdr-auto",
+        workerKind: "herdr",
+        kind: "status",
+        text: "Invalid origin",
+        herdrOverflowFrom: "auto",
+        timestamp,
+      }),
+    ).toThrow();
+    expect(() =>
+      ExitEventSchema.parse({
+        type: "exit",
+        taskId: "task-herdr-auto",
+        workerKind: "herdr",
+        exitCode: 1,
+        durationMs: 500,
+        herdrOverflowReason: "timeout",
+        timestamp,
       }),
     ).toThrow();
   });
