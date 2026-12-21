@@ -388,12 +388,12 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
       const orphans = worktrees.filter((wt) => wt.state === "orphan");
       if (orphans.length > 0) {
         log(
-          `[pa-daemon] warning: found ${orphans.length} orphan worktree(s) in ${repoRoot}: ${orphans.map((o) => o.worktreePath).join(", ")} (run /worktrees prune to clean up)`,
+          `warning: found ${orphans.length} orphan worktree(s) in ${repoRoot}: ${orphans.map((o) => o.worktreePath).join(", ")} (run /worktrees prune to clean up)`,
         );
       }
     } catch (err) {
       log(
-        `[pa-daemon] warning: failed to inspect worktrees in ${repoRoot}: ${err instanceof Error ? err.message : String(err)}`,
+        `warning: failed to inspect worktrees in ${repoRoot}: ${err instanceof Error ? err.message : String(err)}`,
       );
     }
   }
@@ -433,9 +433,7 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
         mediaDir: path.join(dataDir, "feishu-media"),
         wsClientFactory: feishuOpts.wsClientFactory,
         onError: (ctx, err) => {
-          log(
-            `[pa-daemon] feishu error (${ctx}): ${err instanceof Error ? err.message : String(err)}`,
-          );
+          log(`feishu error (${ctx}): ${err instanceof Error ? err.message : String(err)}`);
         },
         logger: log,
       })
@@ -570,9 +568,7 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
             await feishu.updateCard(messageId, card);
           },
           onError: (err) => {
-            log(
-              `[pa-daemon] progress tracker error: ${err instanceof Error ? err.message : String(err)}`,
-            );
+            log(`progress tracker error: ${err instanceof Error ? err.message : String(err)}`);
           },
         })
       : null;
@@ -662,9 +658,11 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
         recordWaveTaskHistory(info.waveId, taskId);
       }
       if (activeInboundContext) {
-        waveReplyTargets.set(info.waveId, activeInboundContext.reply);
-        if (activeInboundContext.feishuReceiveId) {
-          waveFeishuTargets.set(info.waveId, activeInboundContext.feishuReceiveId);
+        if (!settledWaveIds.has(info.waveId)) {
+          waveReplyTargets.set(info.waveId, activeInboundContext.reply);
+          if (activeInboundContext.feishuReceiveId) {
+            waveFeishuTargets.set(info.waveId, activeInboundContext.feishuReceiveId);
+          }
         }
         for (const taskId of info.taskIds) {
           activeInboundContext.boundTaskIds.add(taskId);
@@ -695,7 +693,7 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
         if (activeInboundContext.feishuReceiveId) {
           taskFeishuTargets.set(record.taskId, activeInboundContext.feishuReceiveId);
         }
-        if (waveId) {
+        if (waveId && !settledWaveIds.has(waveId)) {
           waveReplyTargets.set(waveId, activeInboundContext.reply);
           if (activeInboundContext.feishuReceiveId) {
             waveFeishuTargets.set(waveId, activeInboundContext.feishuReceiveId);
@@ -732,7 +730,7 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
           await sendFn(fallbackCard);
         } catch (sendErr) {
           log(
-            `[pa-daemon] worker completion fallback send error: ${sendErr instanceof Error ? sendErr.message : String(sendErr)}`,
+            `worker completion fallback send error: ${sendErr instanceof Error ? sendErr.message : String(sendErr)}`,
           );
         }
       }
@@ -755,14 +753,12 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
           await sendFn(card);
         } catch (sendErr) {
           log(
-            `[pa-daemon] worker completion send error: ${sendErr instanceof Error ? sendErr.message : String(sendErr)}`,
+            `worker completion send error: ${sendErr instanceof Error ? sendErr.message : String(sendErr)}`,
           );
         }
       }
     } catch (err) {
-      log(
-        `[pa-daemon] handleWorkerCompletion error: ${err instanceof Error ? err.message : String(err)}`,
-      );
+      log(`handleWorkerCompletion error: ${err instanceof Error ? err.message : String(err)}`);
       await sendFallback();
     }
   }
@@ -956,9 +952,7 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
     dreamScheduler.start();
     if (options.dreamGenerator || hasConfiguredLlmKey()) {
       startupCatchUpPromise = dreamScheduler.runStartupCatchUp().catch((err) => {
-        log(
-          `[pa-daemon] startup dream catch-up error: ${err instanceof Error ? err.message : String(err)}`,
-        );
+        log(`startup dream catch-up error: ${err instanceof Error ? err.message : String(err)}`);
         return null;
       });
     }
@@ -1547,7 +1541,7 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
       );
       for (const taskId of result.dispatchedTaskIds) {
         const waveId = supervisor.getTask(taskId)?.waveId;
-        if (waveId && !waveReplyTargets.has(waveId)) {
+        if (waveId && !waveReplyTargets.has(waveId) && !settledWaveIds.has(waveId)) {
           waveReplyTargets.set(waveId, reply);
           if (feishuReceiveId) {
             waveFeishuTargets.set(waveId, feishuReceiveId);
@@ -1594,9 +1588,7 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
           try {
             await feishu.sendCard(card, replyTarget);
           } catch (err) {
-            log(
-              `[pa-daemon] feishu sendCard error: ${err instanceof Error ? err.message : String(err)}`,
-            );
+            log(`feishu sendCard error: ${err instanceof Error ? err.message : String(err)}`);
           }
         },
         replyTarget ? { feishuReceiveId: replyTarget } : undefined,
@@ -1779,9 +1771,7 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
         });
         options.onCard?.(summaryCard);
         void replyTarget(summaryCard).catch((err) => {
-          log(
-            `[pa-daemon] wave summary send error: ${err instanceof Error ? err.message : String(err)}`,
-          );
+          log(`wave summary send error: ${err instanceof Error ? err.message : String(err)}`);
         });
       }
       return;
@@ -1806,9 +1796,7 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
       void router
         .tryAutoAnswerNeedInput(event)
         .catch((err) => {
-          log(
-            `[pa-daemon] tryAutoAnswerNeedInput error: ${err instanceof Error ? err.message : String(err)}`,
-          );
+          log(`tryAutoAnswerNeedInput error: ${err instanceof Error ? err.message : String(err)}`);
         })
         .finally(() => {
           const current = activeNeedInputTaskIds.get(event.taskId) ?? 1;
@@ -2002,7 +1990,7 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
           .catch((err) => {
             taskFeishuTargets.delete(event.taskId);
             log(
-              `[pa-daemon] verifyReceiptWithRework error: ${err instanceof Error ? err.message : String(err)}`,
+              `verifyReceiptWithRework error: ${err instanceof Error ? err.message : String(err)}`,
             );
             if (isWaveAll && waveId) {
               taskReplyTargets.delete(event.taskId);

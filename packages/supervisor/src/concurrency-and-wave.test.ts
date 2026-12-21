@@ -343,6 +343,155 @@ describe("TaskSupervisor concurrency & non-HOL scheduling", () => {
     }
   });
 
+  it("re-acquires slots on non-cua resume, prioritizes pendingResumeQueue over pendingQueue, and cleans up cancelled queued resumes", async () => {
+    const socketPath = nextTempSocketPath();
+    cleanupPaths.push(socketPath);
+
+    const gates = new Map<string, ReturnType<typeof makeDeferred>>();
+    const resumeOrder: string[] = [];
+    let activeSedna = 0;
+    let peakSedna = 0;
+
+    const supervisor = new TaskSupervisor({
+      socketPath,
+      concurrency: { maxGlobal: 2, perWorkerKind: { sedna: 1, headless: 1 } },
+    });
+
+    supervisor.registerRunner("sedna", {
+      async execute(spec, ctx) {
+        activeSedna += 1;
+        peakSedna = Math.max(peakSedna, activeSedna);
+        try {
+          if (spec.taskId === "rs-1" || spec.taskId === "rc-1") {
+            ctx.emitBlock({
+              blockKind: "sedna_handoff",
+              reason: "2FA needed",
+              resumeHint: "resume",
+            });
+            activeSedna -= 1;
+            try {
+              await ctx.waitForResume();
+            } finally {
+              activeSedna += 1;
+            }
+            peakSedna = Math.max(peakSedna, activeSedna);
+            resumeOrder.push(spec.taskId);
+            const gate = makeDeferred();
+            gates.set(`${spec.taskId}-post`, gate);
+            await gate.promise;
+            return okReceipt(spec.taskId, "sedna");
+          }
+          resumeOrder.push(spec.taskId);
+          const gate = makeDeferred();
+          gates.set(spec.taskId, gate);
+          await gate.promise;
+          return okReceipt(spec.taskId, "sedna");
+        } finally {
+          activeSedna -= 1;
+        }
+      },
+    });
+
+    supervisor.registerRunner("headless", {
+      async execute(spec) {
+        return okReceipt(spec.taskId, "headless");
+      },
+    });
+
+    await supervisor.start();
+    try {
+      // rs-1 blocks and releases its sedna slot
+      await supervisor.dispatch({
+        taskId: "rs-1",
+        workerKind: "sedna",
+        goal: "blocked task",
+        instructions: "r",
+      });
+      await viWaitFor(() => supervisor.getTask("rs-1")?.status === "blocked");
+
+      // rs-2 takes the sole sedna slot; rs-3 waits in pendingQueue
+      await supervisor.dispatch({
+        taskId: "rs-2",
+        workerKind: "sedna",
+        goal: "holder",
+        instructions: "r",
+      });
+      await viWaitFor(() => gates.has("rs-2"));
+      await supervisor.dispatch({
+        taskId: "rs-3",
+        workerKind: "sedna",
+        goal: "queued new",
+        instructions: "r",
+      });
+      expect(supervisor.getTask("rs-3")?.status).toBe("queued");
+
+      // Resuming rs-1 while sedna slot is full queues it instead of breaching perWorkerKind=1
+      supervisor.resumeTask("rs-1", { approved: true });
+      expect(supervisor.getTask("rs-1")?.status).toBe("queued");
+      await new Promise((r) => setTimeout(r, 20));
+      expect(resumeOrder).toEqual(["rs-2"]);
+      expect(peakSedna).toBe(1);
+
+      // Headless task still runs immediately because maxGlobal=2 has spare capacity
+      await supervisor.dispatch({
+        taskId: "h-free",
+        workerKind: "headless",
+        goal: "free slot",
+        instructions: "r",
+      });
+      expect((await supervisor.waitForTask("h-free")).status).toBe("completed");
+      expect(resumeOrder).toEqual(["rs-2"]);
+
+      // Releasing rs-2 drains rs-1 (pendingResumeQueue) BEFORE rs-3 (pendingQueue)
+      gates.get("rs-2")?.resolve();
+      await viWaitFor(() => gates.has("rs-1-post"));
+      expect(resumeOrder).toEqual(["rs-2", "rs-1"]);
+      expect(supervisor.getTask("rs-3")?.status).toBe("queued");
+      expect(peakSedna).toBe(1);
+
+      gates.get("rs-1-post")?.resolve();
+      await viWaitFor(() => gates.has("rs-3"));
+      expect(resumeOrder).toEqual(["rs-2", "rs-1", "rs-3"]);
+      expect(peakSedna).toBe(1);
+      gates.get("rs-3")?.resolve();
+      await Promise.all([
+        supervisor.waitForTask("rs-1"),
+        supervisor.waitForTask("rs-2"),
+        supervisor.waitForTask("rs-3"),
+      ]);
+
+      // cancelTask cleans up a task waiting in pendingResumeQueue
+      await supervisor.dispatch({
+        taskId: "rc-1",
+        workerKind: "sedna",
+        goal: "cancel queued resume",
+        instructions: "r",
+      });
+      await viWaitFor(() => supervisor.getTask("rc-1")?.status === "blocked");
+      await supervisor.dispatch({
+        taskId: "rc-2",
+        workerKind: "sedna",
+        goal: "hold slot for cancel test",
+        instructions: "r",
+      });
+      await viWaitFor(() => gates.has("rc-2"));
+
+      supervisor.resumeTask("rc-1", { approved: true });
+      expect(supervisor.getTask("rc-1")?.status).toBe("queued");
+      supervisor.cancelTask("rc-1", "no longer needed");
+
+      const cancelledRec = await supervisor.waitForTask("rc-1");
+      expect(cancelledRec.status).toBe("cancelled");
+      expect(gates.has("rc-1-post")).toBe(false);
+
+      gates.get("rc-2")?.resolve();
+      expect((await supervisor.waitForTask("rc-2")).status).toBe("completed");
+      expect(gates.has("rc-1-post")).toBe(false);
+    } finally {
+      await supervisor.stop();
+    }
+  });
+
   it("defers worktree creation until slot acquisition so cancelling queued task creates zero worktrees", async () => {
     const socketPath = nextTempSocketPath();
     cleanupPaths.push(socketPath);
@@ -638,7 +787,114 @@ describe("TaskSupervisor wave batching & settlement", () => {
         () => events.some((e) => e.type === "wave_settled" && e.waveId === "wave-rw-timeout"),
         1000,
       );
-      expect(supervisor.getWave("wave-rw-timeout")?.status).toBe("completed");
+      expect(supervisor.getWave("wave-rw-timeout")?.status).toBe("partial_failed");
+      const timeoutSettled = events.find(
+        (e): e is WaveSettledEvent => e.type === "wave_settled" && e.waveId === "wave-rw-timeout",
+      );
+      expect(timeoutSettled?.completedCount).toBe(0);
+      expect(timeoutSettled?.failedCount).toBe(1);
+    } finally {
+      await client.close();
+      await supervisor.stop();
+    }
+  });
+
+  it("settles wave immediately when ackTaskSettled replaces with an already-finished rework task and counts verification failures as failedCount", async () => {
+    const socketPath = nextTempSocketPath();
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pa-rw-fast-"));
+    const storePath = path.join(tmpDir, "supervisor.db");
+    cleanupPaths.push(socketPath, tmpDir);
+
+    const supervisor = new TaskSupervisor({
+      socketPath,
+      storePath,
+      pendingVerifyTimeoutMs: 5000,
+    });
+    supervisor.registerRunner("headless", {
+      async execute(spec) {
+        if (spec.taskId === "fast-old" || spec.taskId === "vf-fail") {
+          return okReceipt(spec.taskId, "headless", {
+            status: "completed",
+            verification: { passed: false, evidence: "verify failed" },
+          });
+        }
+        return okReceipt(spec.taskId, "headless", {
+          status: "completed",
+          verification: { passed: true, evidence: "ok" },
+        });
+      },
+    });
+
+    await supervisor.start();
+    const client = new SocketBusClient(socketPath);
+    const events: SocketEvent[] = [];
+    client.onEvent((ev) => events.push(ev));
+    await client.connect();
+
+    try {
+      // Bug 1: rework task finishes BEFORE ackTaskSettled replaces oldTaskId
+      await supervisor.dispatchBatch({
+        waveId: "wave-fast-rw",
+        wakeMode: "all",
+        tasks: [
+          { taskId: "fast-old", workerKind: "headless", goal: "attempt 1", instructions: "r" },
+        ],
+      });
+      await viWaitFor(() => events.some((e) => e.type === "exit" && e.taskId === "fast-old"));
+
+      await supervisor.dispatch({
+        taskId: "fast-new",
+        workerKind: "headless",
+        goal: "attempt 2",
+        instructions: "r",
+        waveId: "wave-fast-rw",
+        wakeMode: "all",
+        waveIndex: 0,
+        waveTotal: 1,
+      });
+      await supervisor.waitForTask("fast-new");
+      expect(supervisor.getWave("wave-fast-rw")?.status).toBe("active");
+
+      const acked = supervisor.ackTaskSettled("fast-old", { replacedByTaskId: "fast-new" });
+      expect(acked?.status).toBe("completed");
+      expect(acked?.taskIds).toEqual(["fast-new"]);
+      await viWaitFor(() =>
+        events.some((e) => e.type === "wave_settled" && e.waveId === "wave-fast-rw"),
+      );
+      const fastSettled = events.find(
+        (e): e is WaveSettledEvent => e.type === "wave_settled" && e.waveId === "wave-fast-rw",
+      );
+      expect(fastSettled?.status).toBe("completed");
+      expect(fastSettled?.completedCount).toBe(1);
+      expect(fastSettled?.failedCount).toBe(0);
+
+      // Bug 2: verification.passed === false counts as failedCount on settlement
+      await supervisor.dispatchBatch({
+        waveId: "wave-verify-fail",
+        wakeMode: "all",
+        tasks: [
+          { taskId: "vf-ok", workerKind: "headless", goal: "ok", instructions: "r" },
+          { taskId: "vf-fail", workerKind: "headless", goal: "verify fail", instructions: "r" },
+        ],
+      });
+      await viWaitFor(
+        () =>
+          events.some((e) => e.type === "exit" && e.taskId === "vf-ok") &&
+          events.some((e) => e.type === "exit" && e.taskId === "vf-fail"),
+      );
+      expect(supervisor.getWave("wave-verify-fail")?.status).toBe("active");
+
+      const vfAcked = supervisor.ackTaskSettled("vf-fail");
+      expect(vfAcked?.status).toBe("partial_failed");
+      await viWaitFor(() =>
+        events.some((e) => e.type === "wave_settled" && e.waveId === "wave-verify-fail"),
+      );
+      const vfSettled = events.find(
+        (e): e is WaveSettledEvent => e.type === "wave_settled" && e.waveId === "wave-verify-fail",
+      );
+      expect(vfSettled?.status).toBe("partial_failed");
+      expect(vfSettled?.completedCount).toBe(1);
+      expect(vfSettled?.failedCount).toBe(1);
     } finally {
       await client.close();
       await supervisor.stop();

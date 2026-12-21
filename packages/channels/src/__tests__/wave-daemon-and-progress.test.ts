@@ -630,7 +630,7 @@ describe("Wave CLI helpers, daemon wake=all/each/block/rework, and Bug 1/2", () 
           });
           await ctx.waitForResume();
         } else {
-          await new Promise((r) => setTimeout(r, 800));
+          await ctx.waitForResume();
         }
         return makeReceipt(spec.taskId, spec.workerKind);
       },
@@ -965,6 +965,258 @@ describe("Wave CLI helpers, daemon wake=all/each/block/rework, and Bug 1/2", () 
     const inboundLog = logs.find((l) => l.includes("inbound channel=feishu"));
     expect(inboundLog).toBe("inbound channel=feishu len=6");
     expect(inboundLog).not.toContain("[pa-daemon]");
+
+    await runtime.stop();
+  });
+
+  it("Bug 7: hasMessage returns false for closed waves that never posted a live progress card", () => {
+    const tracker = new TaskProgressTracker({
+      throttleMs: 0,
+      sendCard: async () => "om_never_called",
+      updateCard: async () => {},
+    });
+
+    tracker.registerWave("wave-no-card", {
+      goal: "无进度卡的波次",
+      taskIds: ["nc-1", "nc-2"],
+      wakeMode: "each",
+    });
+
+    tracker.onExit(
+      makeExitEvent("nc-1", "wave-no-card", { receipt: makeReceipt("nc-1", "headless") }),
+    );
+    tracker.onWaveSettled({
+      type: "wave_settled",
+      waveId: "wave-no-card",
+      wakeMode: "each",
+      status: "completed",
+      taskIds: ["nc-1", "nc-2"],
+      completedCount: 2,
+      failedCount: 0,
+      cancelledCount: 0,
+      interruptedCount: 0,
+      durationMs: 100,
+      timestamp: new Date().toISOString(),
+    });
+
+    expect(tracker.hasMessage("nc-1")).toBe(false);
+    expect(tracker.hasMessage("nc-2")).toBe(false);
+    tracker.close();
+  });
+
+  it("Bug 5: createCliRuntime handles wave_settled + ackTaskSettled + rework once (bypassing coalescer)", async () => {
+    const fx = createTempFixture("pa-bug5-cli-");
+    tempDirs.push(fx.tmpDir);
+    sockPaths.push(fx.sockPath);
+
+    const cliOutputs: string[] = [];
+    const cli = await createCliRuntime({
+      dataDir: fx.dataDir,
+      socketPath: fx.sockPath,
+      routerBackend: createStubBackend("cli batch ok"),
+      enableDreamScheduler: false,
+      enableCronScheduler: false,
+      workerCompletionCoalesceMs: 20,
+      color: false,
+      output: (text) => cliOutputs.push(text),
+    });
+
+    const completionCalls: Array<{
+      updates: WorkerCompletionUpdate[];
+      options?: {
+        consumedTaskIds?: string[];
+        waveMeta?: { waveId: string; goal?: string; status?: string };
+      };
+    }> = [];
+    vi.spyOn(cli.router, "handleWorkerCompletion").mockImplementation(
+      async (updates: WorkerCompletionUpdate[], options?: unknown) => {
+        completionCalls.push({
+          updates,
+          options: options as {
+            consumedTaskIds?: string[];
+            waveMeta?: { waveId: string; goal?: string; status?: string };
+          },
+        });
+        return makeTurnResult("CLI 批次完成", [
+          {
+            id: crypto.randomUUID(),
+            kind: "dialogue",
+            title: "CLI 批次完成",
+            body: `共 ${updates.length} 项完成`,
+            provenance: [],
+            createdAt: new Date().toISOString(),
+          },
+        ]);
+      },
+    );
+
+    const ackSpy = vi.spyOn(cli.supervisor, "ackTaskSettled");
+    vi.spyOn(cli.router, "verifyReceiptWithRework").mockImplementation(async (receipt) => {
+      if (receipt.taskId === "cw-orig") {
+        await cli.supervisor.dispatch({
+          taskId: "cw-retry",
+          workerKind: "headless",
+          goal: "Retry task",
+          instructions: "retry",
+          waveId: "wave-cli-all-1",
+          wakeMode: "all",
+          waveIndex: 0,
+          waveTotal: 2,
+        });
+        return {
+          needsRework: true,
+          reworkAttempt: 1,
+          reworkMessageSent: false,
+          reworkTaskId: "cw-retry",
+          cards: [],
+        };
+      }
+      return {
+        needsRework: false,
+        reworkAttempt: 0,
+        reworkMessageSent: false,
+        cards: [],
+      };
+    });
+
+    cli.supervisor.registerRunner("headless", {
+      async execute(spec) {
+        if (spec.taskId === "cw-orig") {
+          return makeReceipt("cw-orig", "headless", {
+            status: "completed",
+            verification: { passed: false, evidence: "missing artifact" },
+          });
+        }
+        await new Promise((r) => setTimeout(r, spec.taskId === "cw-retry" ? 45 : 30));
+        return makeReceipt(spec.taskId, "headless", { summary: `cli done ${spec.taskId}` });
+      },
+    });
+
+    await cli.supervisor.dispatchBatch({
+      waveId: "wave-cli-all-1",
+      goal: "CLI 波次聚合测试",
+      wakeMode: "all",
+      tasks: [
+        { taskId: "cw-orig", workerKind: "headless", goal: "Task 0", instructions: "run 0" },
+        { taskId: "cw-peer", workerKind: "headless", goal: "Task 1", instructions: "run 1" },
+      ],
+    });
+
+    await waitForCondition(
+      () => completionCalls.length >= 1,
+      "CLI handleWorkerCompletion called on wave_settled",
+    );
+    // Wait longer than coalescer window (20ms) + default 350ms safety margin
+    await new Promise((r) => setTimeout(r, 420));
+
+    expect(ackSpy).toHaveBeenCalledWith("cw-orig", { replacedByTaskId: "cw-retry" });
+    expect(ackSpy).toHaveBeenCalledWith("cw-retry");
+    expect(ackSpy).toHaveBeenCalledWith("cw-peer");
+    expect(completionCalls).toHaveLength(1);
+    const call = completionCalls[0];
+    expect(call?.updates.map((u) => u.taskId)).toEqual(["cw-retry", "cw-peer"]);
+    expect(call?.options).toMatchObject({
+      waveMeta: { waveId: "wave-cli-all-1", goal: "CLI 波次聚合测试", status: "completed" },
+      consumedTaskIds: expect.arrayContaining(["cw-orig", "cw-retry", "cw-peer"]),
+    });
+    expect(cliOutputs.some((text) => text.includes("CLI 批次完成"))).toBe(true);
+
+    await cli.close();
+  });
+
+  it("Bug 6 & Bug 9: guards settled wave target backfill and strips duplicate [pa-daemon] log prefixes", async () => {
+    const fx = createTempFixture("pa-bug6-9-");
+    tempDirs.push(fx.tmpDir);
+    sockPaths.push(fx.sockPath);
+
+    const logs: string[] = [];
+    vi.spyOn(TaskSupervisor.prototype, "listWorktrees").mockRejectedValueOnce(
+      new Error("inspect boom"),
+    );
+
+    const runtime = await createDaemonRuntime({
+      dataDir: fx.dataDir,
+      socketPath: fx.sockPath,
+      repoRoot: fx.tmpDir,
+      routerBackend: createStubBackend("ok"),
+      enableDreamScheduler: false,
+      enableCronScheduler: false,
+      startImAdapters: false,
+      logger: (msg) => logs.push(msg),
+    });
+
+    // Bug 9: worktree inspection warning must not duplicate [pa-daemon] prefix
+    expect(logs.some((l) => l.includes("warning: failed to inspect worktrees"))).toBe(true);
+
+    // Bug 9: handleWorkerCompletion & verifyReceiptWithRework errors must not duplicate [pa-daemon]
+    runtime.supervisor.registerRunner("headless", {
+      async execute(spec) {
+        return makeReceipt(spec.taskId, "headless", { summary: `fast ${spec.taskId}` });
+      },
+    });
+    vi.spyOn(runtime.router, "verifyReceiptWithRework").mockRejectedValueOnce(
+      new Error("verify boom"),
+    );
+    vi.spyOn(runtime.router, "handleWorkerCompletion").mockRejectedValueOnce(
+      new Error("completion boom"),
+    );
+
+    const staleReplyCalls: LayeredCard[] = [];
+    const staleReply = async (card: LayeredCard) => {
+      staleReplyCalls.push(card);
+    };
+
+    vi.spyOn(runtime.router, "handleMessage").mockImplementationOnce(async () => {
+      await runtime.supervisor.dispatchBatch({
+        waveId: "wave-fast-bug6",
+        goal: "快完成波次",
+        wakeMode: "all",
+        tasks: [{ taskId: "bf-1", workerKind: "headless", goal: "g", instructions: "i" }],
+      });
+      await waitForCondition(
+        () => runtime.supervisor.getWave("wave-fast-bug6")?.status === "completed",
+        "fast wave settled before handleMessage returns",
+      );
+      await new Promise((r) => setTimeout(r, 40));
+      return {
+        ...makeTurnResult("dispatched"),
+        dispatchedTaskIds: ["bf-1"],
+      };
+    });
+
+    await runtime.handleInboundMessage(
+      {
+        id: "m-bug6",
+        channel: "feishu",
+        senderId: "u-bug6",
+        text: "run fast wave",
+        receivedAt: new Date().toISOString(),
+      },
+      staleReply,
+      { feishuReceiveId: "oc_bug6" },
+    );
+
+    await waitForCondition(
+      () => logs.some((l) => l.includes("verifyReceiptWithRework error: verify boom")),
+      "verifyReceiptWithRework error logged",
+    );
+    await waitForCondition(
+      () => logs.some((l) => l.includes("handleWorkerCompletion error: completion boom")),
+      "handleWorkerCompletion error logged",
+    );
+
+    // Every emitted log line through logger must NOT contain [pa-daemon]
+    for (const line of logs) {
+      expect(line).not.toContain("[pa-daemon]");
+    }
+
+    // Bug 6: verify daemon.ts guards waveReplyTargets/waveFeishuTargets writes with !settledWaveIds.has
+    const daemonSource = fs.readFileSync(path.resolve(__dirname, "../daemon.ts"), "utf8");
+    const backfillGuards = daemonSource.match(/!settledWaveIds\.has\(/g) ?? [];
+    expect(backfillGuards).toHaveLength(3); // onWaveDispatched + onTaskDispatched + handleInboundMessage backfill
+
+    // Bug 9: ensure no log(...) call embeds [pa-daemon] prefix (console.log keeps it)
+    expect(daemonSource).not.toMatch(/(?<![\w.])log\(\s*`\[pa-daemon\]/);
 
     await runtime.stop();
   });

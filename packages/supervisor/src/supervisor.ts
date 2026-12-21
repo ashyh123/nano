@@ -217,6 +217,13 @@ interface PendingQueueEntry {
   state: InternalTaskState;
 }
 
+interface PendingResumeEntry {
+  state: InternalTaskState;
+  payload: unknown;
+  resolve: (payload: unknown) => void;
+  reject?: (err: Error) => void;
+}
+
 interface PendingVerifyEntry {
   waveId: string;
   timer: NodeJS.Timeout;
@@ -475,6 +482,7 @@ export class TaskSupervisor {
   private readonly tasks = new Map<string, InternalTaskState>();
   private readonly waves = new Map<string, DurableWaveRecord>();
   private readonly pendingQueue: PendingQueueEntry[] = [];
+  private readonly pendingResumeQueue: PendingResumeEntry[] = [];
   private readonly activeSlots = new Map<string, WorkerKind>();
   private readonly pendingVerifyTimers = new Map<string, PendingVerifyEntry>();
   private readonly cancellingWaves = new Set<string>();
@@ -527,6 +535,14 @@ export class TaskSupervisor {
     for (const entry of queued) {
       entry.state.controller.abort(new Error("Supervisor stopping"));
       entry.state.completionResolver?.({ ...entry.state.record });
+    }
+
+    const queuedResumes = this.pendingResumeQueue.splice(0, this.pendingResumeQueue.length);
+    for (const entry of queuedResumes) {
+      entry.state.controller.abort(new Error("Supervisor stopping"));
+      entry.state.resumeResolver = undefined;
+      entry.state.resumeRejecter = undefined;
+      entry.reject?.(new Error("Supervisor stopping"));
     }
 
     for (const state of this.tasks.values()) {
@@ -990,6 +1006,24 @@ export class TaskSupervisor {
       const wtExists = info.worktreePath ? fs.existsSync(info.worktreePath) : false;
       const brExists = branch ? await branchExists(info.repoRoot, branch) : false;
       if (!wtExists && !brExists) {
+        const shouldConverge =
+          opts.force === true ||
+          info.worktreeState === "active" ||
+          info.worktreeState === "pending_merge" ||
+          info.worktreeState === "conflict";
+        if (shouldConverge) {
+          this.applyWorktreeStatePatch(taskId, {
+            worktreeState: "discarded",
+            clearLiveWorktree: true,
+            receiptState: "discarded",
+          });
+          return {
+            taskId,
+            ok: true,
+            status: "discarded",
+            message: `Worktree and branch for task "${taskId}" are already gone; marked as discarded`,
+          };
+        }
         return {
           taskId,
           ok: false,
@@ -1608,9 +1642,11 @@ export class TaskSupervisor {
         };
         this.waves.set(waveId, updatedWave);
         this.durableStore?.replaceWaveTaskId(waveId, oldTaskId, opts.replacedByTaskId);
-        return { ...updatedWave, taskIds: [...updatedWave.taskIds] };
+        return (
+          this.maybeSettleWave(waveId) ?? { ...updatedWave, taskIds: [...updatedWave.taskIds] }
+        );
       }
-      return { ...wave, taskIds: [...wave.taskIds] };
+      return this.maybeSettleWave(waveId) ?? { ...wave, taskIds: [...wave.taskIds] };
     }
 
     return this.maybeSettleWave(waveId) ?? this.getWave(waveId);
@@ -1730,6 +1766,36 @@ export class TaskSupervisor {
     if (this.stopping) {
       return;
     }
+
+    let resumeIdx = 0;
+    while (resumeIdx < this.pendingResumeQueue.length) {
+      if (this.activeSlots.size >= this.maxGlobalConcurrency) {
+        break;
+      }
+      const entry = this.pendingResumeQueue[resumeIdx];
+      if (!entry) {
+        resumeIdx += 1;
+        continue;
+      }
+      if (!this.canAcquireSlot(entry.state.record.workerKind)) {
+        resumeIdx += 1;
+        continue;
+      }
+      this.pendingResumeQueue.splice(resumeIdx, 1);
+      if (entry.state.controller.signal.aborted) {
+        entry.state.resumeResolver = undefined;
+        entry.state.resumeRejecter = undefined;
+        const reason =
+          entry.state.controller.signal.reason instanceof Error
+            ? entry.state.controller.signal.reason
+            : new Error("Task aborted");
+        entry.reject?.(reason);
+        continue;
+      }
+      this.acquireSlot(entry.state.record.taskId, entry.state.record.workerKind);
+      this.completeResume(entry.state, entry.payload, entry.resolve);
+    }
+
     let idx = 0;
     while (idx < this.pendingQueue.length) {
       if (this.activeSlots.size >= this.maxGlobalConcurrency) {
@@ -1839,17 +1905,19 @@ export class TaskSupervisor {
     let cancelledCount = 0;
     let interruptedCount = 0;
     for (const taskId of wave.taskIds) {
-      const status = this.getTaskStatus(taskId);
-      if (!status || !TERMINAL_TASK_STATUSES.has(status)) {
+      const record = this.getTask(taskId);
+      if (!record || !TERMINAL_TASK_STATUSES.has(record.status)) {
         return undefined;
       }
-      if (status === "completed") {
-        completedCount += 1;
-      } else if (status === "failed") {
+      if (record.status === "completed" && record.receipt?.verification?.passed === false) {
         failedCount += 1;
-      } else if (status === "cancelled") {
+      } else if (record.status === "completed") {
+        completedCount += 1;
+      } else if (record.status === "failed") {
+        failedCount += 1;
+      } else if (record.status === "cancelled") {
         cancelledCount += 1;
-      } else if (status === "interrupted") {
+      } else if (record.status === "interrupted") {
         interruptedCount += 1;
       }
     }
@@ -1923,19 +1991,53 @@ export class TaskSupervisor {
     }
 
     const resolve = state.resumeResolver;
+    const reject = state.resumeRejecter;
     state.resumeResolver = undefined;
     state.resumeRejecter = undefined;
     if (state.isRecoveredBlocked && !this.onRecoveredResume && isApprovalDenied(payload)) {
       resolve(payload);
       return;
     }
+    if (!state.isRecoveredBlocked && state.record.workerKind !== "cua") {
+      if (!this.activeSlots.has(taskId)) {
+        if (!this.canAcquireSlot(state.record.workerKind)) {
+          state.record.status = "queued";
+          state.record.blockKind = undefined;
+          state.record.blockReason = undefined;
+          state.record.updatedAt = new Date().toISOString();
+          this.persistTask(state.record);
+          this.emitStateEvent(
+            taskId,
+            state.record.workerKind,
+            "queued",
+            `Queued resume for task ${taskId} waiting for ${state.record.workerKind} slot`,
+          );
+          this.pendingResumeQueue.push({ state, payload, resolve, reject });
+          return;
+        }
+        this.acquireSlot(taskId, state.record.workerKind);
+      }
+    }
+    this.completeResume(state, payload, resolve);
+  }
+
+  private completeResume(
+    state: InternalTaskState,
+    payload: unknown,
+    resolve: (payload: unknown) => void,
+  ): void {
     state.record.status = "running";
     state.record.blockKind = undefined;
     state.record.blockReason = undefined;
     state.record.updatedAt = new Date().toISOString();
     this.persistTask(state.record);
 
-    this.emitStateEvent(taskId, state.record.workerKind, "resumed", `Resumed task ${taskId}`);
+    this.emitStateEvent(
+      state.record.taskId,
+      state.record.workerKind,
+      "resumed",
+      `Resumed task ${state.record.taskId}`,
+    );
     resolve(payload);
   }
 
@@ -1971,6 +2073,19 @@ export class TaskSupervisor {
         this.maybeSettleWave(state.record.waveId);
       }
       this.drainQueue();
+      return;
+    }
+
+    const resumeIdx = this.pendingResumeQueue.findIndex(
+      (item) => item.state.record.taskId === taskId,
+    );
+    if (resumeIdx !== -1) {
+      const [entry] = this.pendingResumeQueue.splice(resumeIdx, 1);
+      if (entry) {
+        entry.state.resumeResolver = undefined;
+        entry.state.resumeRejecter = undefined;
+        entry.reject?.(new Error(reason));
+      }
       return;
     }
 

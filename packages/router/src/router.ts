@@ -421,6 +421,14 @@ const TERMINAL_TASK_STATUSES: ReadonlySet<string> = new Set([
   "interrupted",
 ]);
 
+function getNonEmptyIdempotencyKey(value: unknown): string | undefined {
+  if (typeof value !== "string") {
+    return undefined;
+  }
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
 export function serializeSessionEntries(entries: readonly SessionEntry[]): string {
   return entries.map((e) => JSON.stringify(e)).join("\n");
 }
@@ -3654,22 +3662,32 @@ export class ThinRouter {
             originalSpec.wakeMode !== undefined ||
             originalSpec.waveIndex !== undefined ||
             originalSpec.waveTotal !== undefined;
+          const rawMetaKey = getNonEmptyIdempotencyKey(originalSpec.metadata?.idempotencyKey);
+          const rawTopLevelKey = Object.hasOwn(originalSpec, "idempotencyKey")
+            ? getNonEmptyIdempotencyKey(Reflect.get(originalSpec, "idempotencyKey"))
+            : undefined;
+          const nextMetadata: Record<string, unknown> | undefined =
+            hasWaveFields || rawMetaKey !== undefined
+              ? {
+                  ...(originalSpec.metadata ?? {}),
+                  ...(rawMetaKey !== undefined
+                    ? { idempotencyKey: `${rawMetaKey}:rework:${nextAttempt}` }
+                    : {}),
+                  ...(hasWaveFields ? { reworkOfTaskId: originalSpec.taskId } : {}),
+                }
+              : originalSpec.metadata;
           const reworkSpec: WorkerTaskSpec = {
             ...originalSpec,
             taskId: nextTaskId,
             instructions: `${originalSpec.instructions}\n\n${reworkMessage}`,
+            ...(rawTopLevelKey !== undefined
+              ? { idempotencyKey: `${rawTopLevelKey}:rework:${nextAttempt}` }
+              : {}),
             ...(originalSpec.waveId !== undefined ? { waveId: originalSpec.waveId } : {}),
             ...(originalSpec.wakeMode !== undefined ? { wakeMode: originalSpec.wakeMode } : {}),
             ...(originalSpec.waveIndex !== undefined ? { waveIndex: originalSpec.waveIndex } : {}),
             ...(originalSpec.waveTotal !== undefined ? { waveTotal: originalSpec.waveTotal } : {}),
-            ...(hasWaveFields
-              ? {
-                  metadata: {
-                    ...(originalSpec.metadata ?? {}),
-                    reworkOfTaskId: originalSpec.taskId,
-                  },
-                }
-              : {}),
+            ...(nextMetadata !== undefined ? { metadata: nextMetadata } : {}),
           };
           const reworkRouting = this.memory.routing.record({
             sessionId: this.sessionId,

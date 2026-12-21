@@ -1503,6 +1503,121 @@ describe("TaskSupervisor worktree lifecycle", () => {
       await sup.stop();
     }
   });
+
+  it("converges missing worktree and branch states to discarded in discardWorktree", async () => {
+    const repoRoot = await initRepo();
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pa-discard-ghost-"));
+    const storePath = path.join(tmpDir, "supervisor.db");
+    const sock1 = nextTempSocketPath();
+    const sock2 = nextTempSocketPath();
+    cleanupPaths.push(tmpDir, sock1, sock2);
+
+    const sup1 = new TaskSupervisor({ socketPath: sock1, storePath });
+    sup1.registerRunner("pi", {
+      async execute(spec, ctx) {
+        if (ctx.worktreePath) {
+          fs.writeFileSync(path.join(ctx.worktreePath, `${spec.taskId}.txt`), "ghost\n", "utf8");
+        }
+        return {
+          taskId: spec.taskId,
+          workerKind: "pi",
+          status: "completed",
+          summary: "done",
+          artifacts: [],
+          verification: { passed: true, evidence: "ok" },
+          fileTrails: [],
+          nextActions: [],
+        };
+      },
+    });
+    await sup1.start();
+    try {
+      await sup1.dispatch({
+        taskId: "ghost-pending",
+        workerKind: "pi",
+        goal: "Ghost pending merge",
+        instructions: "write",
+        repoRoot,
+      });
+      const pendingRec = await sup1.waitForTask("ghost-pending");
+      expect(pendingRec.worktreeState).toBe("pending_merge");
+
+      // Simulate external removal of both directory and branch
+      await removeWorktree(repoRoot, pendingRec.worktreePath ?? "", {
+        deleteBranch: true,
+        branch: pendingRec.worktreeBranch,
+      });
+      expect(fs.existsSync(pendingRec.worktreePath ?? "")).toBe(false);
+      expect((await sup1.listWorktrees(repoRoot)).map((w) => w.taskId)).toContain("ghost-pending");
+
+      const res = await sup1.discardWorktree("ghost-pending");
+      expect(res.ok).toBe(true);
+      expect(res.status).toBe("discarded");
+      expect(sup1.getTask("ghost-pending")?.worktreeState).toBe("discarded");
+      expect(sup1.getTask("ghost-pending")?.receipt?.worktree?.state).toBe("discarded");
+      expect((await sup1.listWorktrees(repoRoot)).map((w) => w.taskId)).not.toContain(
+        "ghost-pending",
+      );
+
+      const second = await sup1.discardWorktree("ghost-pending");
+      expect(second.ok).toBe(true);
+      expect(second.status).toBe("already_discarded");
+    } finally {
+      await sup1.stop();
+    }
+
+    // Seed DB-only conflict and cleaned entries with nonexistent worktree paths & branches
+    const store = new DurableTaskStore(storePath);
+    const now = new Date().toISOString();
+    store.upsertTask({
+      taskId: "ghost-conflict",
+      workerKind: "pi",
+      goal: "Ghost conflict",
+      status: "completed",
+      repoRoot,
+      worktreePath: path.join(repoRoot, ".pa-worktrees", "ghost-conflict"),
+      worktreeBranch: "pa/ghost-conflict",
+      worktreeState: "conflict",
+      createdAt: now,
+      updatedAt: now,
+    });
+    store.upsertTask({
+      taskId: "ghost-cleaned",
+      workerKind: "pi",
+      goal: "Ghost cleaned",
+      status: "completed",
+      repoRoot,
+      worktreePath: path.join(repoRoot, ".pa-worktrees", "ghost-cleaned"),
+      worktreeBranch: "pa/ghost-cleaned",
+      worktreeState: "cleaned",
+      createdAt: now,
+      updatedAt: now,
+    });
+    store.close();
+
+    const sup2 = new TaskSupervisor({ socketPath: sock2, storePath });
+    await sup2.start();
+    try {
+      expect(sup2.getTask("ghost-pending")?.worktreeState).toBe("discarded");
+
+      const conflictRes = await sup2.discardWorktree("ghost-conflict");
+      expect(conflictRes.ok).toBe(true);
+      expect(conflictRes.status).toBe("discarded");
+      expect(sup2.getTask("ghost-conflict")?.worktreeState).toBe("discarded");
+
+      const cleanedNoForce = await sup2.discardWorktree("ghost-cleaned");
+      expect(cleanedNoForce.ok).toBe(false);
+      expect(cleanedNoForce.status).toBe("missing_worktree");
+      expect(sup2.getTask("ghost-cleaned")?.worktreeState).toBe("cleaned");
+
+      const cleanedForce = await sup2.discardWorktree("ghost-cleaned", { force: true });
+      expect(cleanedForce.ok).toBe(true);
+      expect(cleanedForce.status).toBe("discarded");
+      expect(sup2.getTask("ghost-cleaned")?.worktreeState).toBe("discarded");
+    } finally {
+      await sup2.stop();
+    }
+  });
 });
 
 async function viWaitFor(predicate: () => boolean, timeoutMs = 2000): Promise<void> {

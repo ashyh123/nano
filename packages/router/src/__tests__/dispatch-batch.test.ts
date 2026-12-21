@@ -3,7 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { MemoryStore, ZONE_C_RUNTIME_MAX_BYTES } from "@pa/memory";
 import type { WorkerDoneReceipt, WorkerTaskSpec } from "@pa/protocol";
-import { TaskSupervisor } from "@pa/supervisor";
+import { DurableTaskStore, TaskSupervisor } from "@pa/supervisor";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   DEFAULT_ROUTER_RUNTIME_SKELETON,
@@ -580,5 +580,125 @@ describe("dispatch_batch, wave callbacks, and Bug 4", () => {
     const tenBodyLine = tenRes?.reply.split("\n")[2] ?? "";
     expect(tenBodyLine.length).toBe(2000);
     expect(tenBodyLine.endsWith("…")).toBe(true);
+  });
+
+  it("derives unique idempotencyKey on each auto-rework so DurableTaskStore never swallows rework dispatches", async () => {
+    const durableSocketPath = path.join(
+      "/tmp",
+      `pa-rtr-idem-${process.pid}-${Date.now().toString(36)}.sock`,
+    );
+    const durableStore = new DurableTaskStore(path.join(tmpDir, "supervisor-durable.db"));
+    const durableSupervisor = new TaskSupervisor({
+      socketPath: durableSocketPath,
+      durableStore,
+    });
+    const seenSpecs: WorkerTaskSpec[] = [];
+    durableSupervisor.registerRunner("pi", {
+      async execute(spec) {
+        seenSpecs.push(spec);
+        return {
+          taskId: spec.taskId,
+          workerKind: "pi",
+          status: "completed",
+          summary: `attempt for ${spec.taskId}`,
+          artifacts: [],
+          verification: { passed: false, evidence: "check failed" },
+          fileTrails: [],
+          nextActions: [],
+        };
+      },
+    });
+    await durableSupervisor.start();
+
+    try {
+      const router = new ThinRouter({ memory, supervisor: durableSupervisor });
+      const originalSpec: WorkerTaskSpec = {
+        taskId: "idem-task-0",
+        workerKind: "pi",
+        goal: "Fix idempotent task",
+        instructions: "Implement fix",
+        metadata: {
+          origin: "regression-test",
+          idempotencyKey: "orig-idem-key",
+        },
+      };
+
+      await router.dispatchTask(originalSpec);
+      const done0 = await durableSupervisor.waitForTask("idem-task-0");
+      if (!done0.receipt) {
+        throw new Error("Expected receipt on done0");
+      }
+
+      const rework1 = await router.verifyReceiptWithRework(done0.receipt, {
+        maxAutoReworks: 2,
+        originalSpec,
+      });
+      expect(rework1.needsRework).toBe(true);
+      expect(rework1.reworkMessageSent).toBe(true);
+      expect(rework1.reworkAttempt).toBe(1);
+      expect(rework1.reworkTaskId).toBe("idem-task-0-rework-1");
+      expect(rework1.reworkTaskId).not.toBe("idem-task-0");
+
+      const done1 = await durableSupervisor.waitForTask("idem-task-0-rework-1");
+      if (!done1.receipt) {
+        throw new Error("Expected receipt on done1");
+      }
+      expect(seenSpecs[1]?.metadata).toEqual({
+        origin: "regression-test",
+        idempotencyKey: "orig-idem-key:rework:1",
+      });
+      expect(durableStore.getTaskByIdempotencyKey("orig-idem-key")?.taskId).toBe("idem-task-0");
+      expect(durableStore.getTaskByIdempotencyKey("orig-idem-key:rework:1")?.taskId).toBe(
+        "idem-task-0-rework-1",
+      );
+
+      const rework2 = await router.verifyReceiptWithRework(done1.receipt, {
+        maxAutoReworks: 2,
+        originalSpec,
+      });
+      expect(rework2.needsRework).toBe(true);
+      expect(rework2.reworkMessageSent).toBe(true);
+      expect(rework2.reworkAttempt).toBe(2);
+      expect(rework2.reworkTaskId).toBe("idem-task-0-rework-2");
+      expect(rework2.reworkTaskId).not.toBe("idem-task-0-rework-1");
+
+      await durableSupervisor.waitForTask("idem-task-0-rework-2");
+      expect(seenSpecs[2]?.metadata).toEqual({
+        origin: "regression-test",
+        idempotencyKey: "orig-idem-key:rework:2",
+      });
+      expect(durableStore.getTaskByIdempotencyKey("orig-idem-key:rework:2")?.taskId).toBe(
+        "idem-task-0-rework-2",
+      );
+      expect(seenSpecs).toHaveLength(3);
+
+      // Task without idempotencyKey must not get one fabricated
+      const plainSpec: WorkerTaskSpec = {
+        taskId: "plain-task-0",
+        workerKind: "pi",
+        goal: "Plain task",
+        instructions: "Do work",
+        metadata: { origin: "no-idem" },
+      };
+      await router.dispatchTask(plainSpec);
+      const plainDone = await durableSupervisor.waitForTask("plain-task-0");
+      if (!plainDone.receipt) {
+        throw new Error("Expected receipt on plainDone");
+      }
+      const plainRework = await router.verifyReceiptWithRework(plainDone.receipt, {
+        maxAutoReworks: 1,
+        originalSpec: plainSpec,
+      });
+      expect(plainRework.reworkTaskId).toBe("plain-task-0-rework-1");
+      await durableSupervisor.waitForTask("plain-task-0-rework-1");
+      expect(seenSpecs[4]?.metadata).toEqual({ origin: "no-idem" });
+      expect(durableStore.getTask("plain-task-0-rework-1")?.idempotencyKey).toBeUndefined();
+    } finally {
+      await durableSupervisor.stop();
+      durableStore.close();
+      if (fs.existsSync(durableSocketPath)) {
+        fs.rmSync(durableSocketPath, { force: true });
+      }
+    }
   });
 });

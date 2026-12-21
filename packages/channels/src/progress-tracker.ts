@@ -921,11 +921,11 @@ export class TaskProgressTracker {
     }
     const waveId = this.taskToWaveId.get(taskId);
     if (waveId) {
-      if (this.hadLiveCardWaveIds.has(waveId) || this.closedWaveIds.has(waveId)) {
+      if (this.hadLiveCardWaveIds.has(waveId)) {
         return true;
       }
       const wave = this.waves.get(waveId);
-      if (wave?.messageId || wave?.createPromise || wave?.closed) {
+      if (wave?.messageId || wave?.createPromise) {
         return true;
       }
     }
