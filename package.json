@@ -6,6 +6,10 @@
   "scripts": {
     "dev": "pnpm --filter @pa/channels dev",
     "daemon": "pnpm --filter @pa/channels daemon",
+    "daemon:install": "bash scripts/launchd.sh install",
+    "daemon:restart": "bash scripts/launchd.sh restart",
+    "daemon:status": "bash scripts/launchd.sh status",
+    "daemon:uninstall": "bash scripts/launchd.sh uninstall",
     "dream": "pnpm --filter @pa/channels dream",
     "morning-check": "tsx scripts/register-morning-check.ts",
     "morning-check:run": "tsx scripts/register-morning-check.ts --trigger-now",
