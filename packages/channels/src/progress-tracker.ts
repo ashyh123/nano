@@ -1,7 +1,9 @@
 import { randomUUID } from "node:crypto";
+import path from "node:path";
 import {
   type BlockEvent,
   type CardAction,
+  type CardImage,
   type ExitEvent,
   type HerdrAgentKind,
   type HerdrOverflowReason,
@@ -10,11 +12,54 @@ import {
   type ProgressEvent,
   type ReceiptWorktreeSummary,
   type StateEvent,
+  type TelemetrySummary,
   type WaveSettledEvent,
   type WaveStatus,
   type WaveWakeMode,
+  type WorkerDoneReceipt,
   type WorkerKind,
 } from "@pa/protocol";
+
+const IMAGE_EXTENSION_RE = /\.(png|jpe?g|webp|gif)$/i;
+const REMOTE_URI_RE = /^[a-zA-Z][a-zA-Z0-9+.-]*:/;
+const MAX_RECEIPT_IMAGES = 4;
+
+export interface ReceiptMediaSummary {
+  telemetry?: TelemetrySummary;
+  images?: CardImage[];
+}
+
+/**
+ * Extracts telemetry and up to 4 deduplicated local screenshot/image artifacts from a worker receipt.
+ */
+export function extractMediaFromReceipt(receipt?: WorkerDoneReceipt): ReceiptMediaSummary {
+  if (!receipt) {
+    return {};
+  }
+  const seen = new Set<string>();
+  const images: CardImage[] = [];
+  for (const artifact of receipt.artifacts) {
+    if (images.length >= MAX_RECEIPT_IMAGES) {
+      break;
+    }
+    const loc = artifact.location.trim();
+    if (!loc || seen.has(loc) || REMOTE_URI_RE.test(loc)) {
+      continue;
+    }
+    if (artifact.kind !== "screenshot" && !IMAGE_EXTENSION_RE.test(loc)) {
+      continue;
+    }
+    seen.add(loc);
+    images.push({
+      localPath: loc,
+      alt: artifact.description.trim() || path.basename(loc),
+    });
+  }
+  return {
+    ...(receipt.telemetry ? { telemetry: receipt.telemetry } : {}),
+    ...(images.length > 0 ? { images } : {}),
+  };
+}
 
 const DEFAULT_THROTTLE_MS = 1500;
 const MAX_TOOL_STEPS = 6;
@@ -134,6 +179,8 @@ interface TrackedTaskState extends HerdrRoleMeta {
   outputTail: string;
   statusNote?: string;
   actions?: CardAction[];
+  telemetry?: TelemetrySummary;
+  images?: CardImage[];
   startedAt: number;
   finishedAt?: number;
   messageId?: string;
@@ -426,6 +473,10 @@ function buildProgressCard(entry: TrackedTaskState): LayeredCard {
     status: entry.phase,
     provenance: [],
     ...(entry.actions && entry.actions.length > 0 ? { actions: entry.actions } : {}),
+    ...(entry.telemetry ? { telemetry: entry.telemetry } : {}),
+    ...(entry.images && entry.images.length > 0
+      ? { images: entry.images.slice(0, MAX_RECEIPT_IMAGES) }
+      : {}),
     createdAt: new Date().toISOString(),
   });
 }
@@ -860,7 +911,12 @@ export class TaskProgressTracker {
     }
   }
 
-  onExit(event: ExitEvent, summary?: string, worktree?: ReceiptWorktreeSummary): void {
+  onExit(
+    event: ExitEvent,
+    summary?: string,
+    worktree?: ReceiptWorktreeSummary,
+    media?: ReceiptMediaSummary,
+  ): void {
     if (this.disposed || event.workerKind === "dreaming") {
       return;
     }
@@ -923,6 +979,15 @@ export class TaskProgressTracker {
     entry.actions =
       entry.phase === "completed"
         ? buildWorktreeActions(entry.taskId, effectiveWorktree)
+        : undefined;
+
+    const receiptMedia = extractMediaFromReceipt(event.receipt);
+    const effectiveTelemetry = media?.telemetry ?? receiptMedia.telemetry;
+    const effectiveImages = media?.images ?? receiptMedia.images;
+    entry.telemetry = effectiveTelemetry;
+    entry.images =
+      effectiveImages && effectiveImages.length > 0
+        ? effectiveImages.slice(0, MAX_RECEIPT_IMAGES)
         : undefined;
 
     const finalNote = summary?.trim() || event.receipt?.summary?.trim() || event.stderr?.trim();

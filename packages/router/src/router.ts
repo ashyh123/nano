@@ -32,21 +32,26 @@ import {
 import {
   type BlockEvent,
   type CardAction,
+  type CardImage,
   type CompletionReport,
   type DreamRunRecord,
+  formatAgentRef,
   type HerdrAgentKind,
   type HerdrAgentSelection,
   type LayeredCard,
   LayeredCardSchema,
   type MemoryProvenance,
   MemoryProvenanceSchema,
+  parseAgentRef,
   type ReceiptWorktreeSummary,
   type RouteOutcome,
   type RouteType,
   type SocketEvent,
   type SystemPromptBudgetReport,
+  type TelemetrySummary,
   type WaveStatus,
   type WaveWakeMode,
+  type WorkerArtifact,
   type WorkerDoneReceipt,
   WorkerDoneReceiptSchema,
   type WorkerKind,
@@ -58,6 +63,7 @@ import {
   type TaskRecord,
   type TaskSupervisor,
 } from "@pa/supervisor";
+import { createSessionTelemetryCollector } from "@pa/workers";
 import { CalmGuard } from "./calm-guard.js";
 
 export const ENV_LLM_API_KEYS = [
@@ -268,6 +274,8 @@ export interface RouterModelResponse {
   dispatchedTaskIds?: string[];
   /** Structured 口径/基线 fields filled by the reporting LLM. */
   completionReport?: CompletionReport;
+  /** Per-turn telemetry collected from the underlying AgentSession. */
+  telemetry?: TelemetrySummary;
 }
 
 export interface RouterModelBackend {
@@ -299,13 +307,14 @@ export interface ThinRouterOptions {
   persistSession?: boolean;
   onCard?: (card: LayeredCard) => void;
   onActivity?: () => void;
-  onTaskDispatched?: (record: TaskRecord, spec: WorkerTaskSpec) => void;
+  onTaskDispatched?: (record: TaskRecord, spec: WorkerTaskSpec, epoch?: number) => void;
   onWaveDispatched?: (info: {
     waveId: string;
     goal?: string;
     wakeMode: WaveWakeMode;
     taskIds: string[];
     specs: WorkerTaskSpec[];
+    epoch?: number;
   }) => void;
   calmGuard?: CalmGuard;
   maxOnlineWritesPerTurn?: number;
@@ -336,7 +345,9 @@ export interface WorkerCompletionUpdate {
   evidence?: string;
   stderr?: string;
   fileTrails?: Array<{ path: string; changeType: string }>;
-  artifacts?: string[];
+  artifacts?: Array<string | WorkerArtifact>;
+  images?: CardImage[];
+  telemetry?: TelemetrySummary;
   nextActions?: string[];
   /** Optional wave index for deterministic ordering inside batch callbacks. */
   waveIndex?: number;
@@ -355,6 +366,7 @@ export interface WaveCompletionMeta {
 export interface HandleWorkerCompletionOptions {
   consumedTaskIds?: string[];
   waveMeta?: WaveCompletionMeta;
+  expectedEpoch?: number;
 }
 
 export interface DispatchWorkerTaskParams {
@@ -712,6 +724,8 @@ export class PiRouterModelBackend implements RouterModelBackend {
     if (needsToolSwitch) {
       session.setActiveToolsByName(desiredToolNames);
     }
+    const startedAt = Date.now();
+    const collector = createSessionTelemetryCollector(session);
     try {
       const piImages: ImageContent[] | undefined =
         ctx.images && ctx.images.length > 0
@@ -736,8 +750,14 @@ export class PiRouterModelBackend implements RouterModelBackend {
       }
       const text = session.getLastAssistantText() ?? "";
       const completionReport = extractCompletionReportFromText(text);
-      return completionReport ? { text, completionReport } : { text };
+      const telemetry = collector.finish(startedAt);
+      return {
+        text,
+        ...(completionReport ? { completionReport } : {}),
+        telemetry,
+      };
     } finally {
+      collector.dispose();
       if (needsToolSwitch) {
         session.setActiveToolsByName(previousActiveTools);
       }
@@ -1368,6 +1388,89 @@ const WORKER_CALLBACK_STDERR_MAX_CHARS = 600;
 const WORKER_CALLBACK_MAX_FILE_TRAILS = 10;
 const WORKER_CALLBACK_MAX_ARTIFACTS = 5;
 const LIST_WORKTREES_MAX_ITEMS = 20;
+const MAX_COMPLETION_CARD_IMAGES = 4;
+const HTTP_URL_PATTERN = /^https?:\/\//i;
+const LOCAL_IMAGE_EXT_PATTERN = /\.(?:png|jpe?g|webp)$/i;
+
+function isLocalImagePath(location: string): boolean {
+  const trimmed = location.trim();
+  return (
+    trimmed.length > 0 && !HTTP_URL_PATTERN.test(trimmed) && LOCAL_IMAGE_EXT_PATTERN.test(trimmed)
+  );
+}
+
+function formatArtifactLabel(artifact: string | WorkerArtifact): string {
+  return typeof artifact === "string" ? artifact : artifact.location;
+}
+
+export function extractCompletionCardImages(
+  updates: readonly WorkerCompletionUpdate[],
+): CardImage[] {
+  const images: CardImage[] = [];
+  const seen = new Set<string>();
+
+  const pushImage = (candidate: CardImage): void => {
+    if (images.length >= MAX_COMPLETION_CARD_IMAGES) {
+      return;
+    }
+    const imageKey = candidate.imageKey?.trim();
+    const rawLocalPath = candidate.localPath?.trim();
+    const localPath =
+      rawLocalPath && !HTTP_URL_PATTERN.test(rawLocalPath) ? rawLocalPath : undefined;
+    if (!imageKey && !localPath) {
+      return;
+    }
+    const dedupeKey = imageKey ? `key:${imageKey}` : `path:${localPath}`;
+    if (seen.has(dedupeKey)) {
+      return;
+    }
+    seen.add(dedupeKey);
+    images.push({
+      ...(localPath ? { localPath } : {}),
+      ...(imageKey ? { imageKey } : {}),
+      ...(candidate.alt?.trim() ? { alt: candidate.alt.trim() } : {}),
+      ...(candidate.mimeType?.trim() ? { mimeType: candidate.mimeType.trim() } : {}),
+    });
+  };
+
+  for (const update of updates) {
+    if (update.images) {
+      for (const img of update.images) {
+        pushImage(img);
+        if (images.length >= MAX_COMPLETION_CARD_IMAGES) {
+          return images;
+        }
+      }
+    }
+    if (update.artifacts) {
+      for (const artifact of update.artifacts) {
+        if (typeof artifact === "string") {
+          const location = artifact.trim();
+          if (isLocalImagePath(location)) {
+            pushImage({ localPath: location });
+          }
+        } else {
+          const location = artifact.location.trim();
+          if (
+            location.length > 0 &&
+            !HTTP_URL_PATTERN.test(location) &&
+            (artifact.kind === "screenshot" || LOCAL_IMAGE_EXT_PATTERN.test(location))
+          ) {
+            pushImage({
+              localPath: location,
+              ...(artifact.description.trim() ? { alt: artifact.description.trim() } : {}),
+            });
+          }
+        }
+        if (images.length >= MAX_COMPLETION_CARD_IMAGES) {
+          return images;
+        }
+      }
+    }
+  }
+
+  return images;
+}
 
 const DISPATCH_WORKER_PARAMS_SCHEMA = Type.Object({
   taskId: Type.Optional(Type.String()),
@@ -1562,7 +1665,7 @@ function renderCallbackTaskBlock(
     lines.push(`- Files: ${trails.join(", ")}${extraCount > 0 ? ` (+${extraCount} more)` : ""}`);
   }
   if (u.artifacts && u.artifacts.length > 0 && state.artifactCount > 0) {
-    const arts = u.artifacts.slice(0, state.artifactCount);
+    const arts = u.artifacts.slice(0, state.artifactCount).map(formatArtifactLabel);
     const extraCount = u.artifacts.length - arts.length;
     lines.push(`- Artifacts: ${arts.join(", ")}${extraCount > 0 ? ` (+${extraCount} more)` : ""}`);
   }
@@ -1581,7 +1684,7 @@ function renderCallbackTaskBlock(
     lines.push(`- NextActions: ${u.nextActions.join("; ")}`);
   }
   if (state.droppedNotice) {
-    lines.push(`- (已裁剪部分详情，可用 inspect_worker 下钻查看 ${u.taskId})`);
+    lines.push(`- (已裁剪部分详情，可用 inspect_worker("${formatAgentRef(u.taskId)}") 下钻查看)`);
   }
   return lines.join("\n");
 }
@@ -1781,8 +1884,13 @@ export function formatWorkerCompletionPrompt(
     return truncateUtf8Safe(fullPrompt, WORKER_CALLBACK_PROMPT_MAX_BYTES);
   }
 
+  const primaryRef = orderedUpdates[0]?.taskId
+    ? formatAgentRef(orderedUpdates[0].taskId)
+    : "agent://<taskId>";
   const truncationNotice =
-    "[提示：回调总内容超过 16KB 预算，部分详情已按优先级裁剪；如需查看完整内容请调用 inspect_worker 按 taskId 下钻。]";
+    orderedUpdates.length === 1
+      ? `[提示：回调总内容超过 16KB 预算，部分详情已按优先级裁剪；如需查看完整内容请调用 inspect_worker("${primaryRef}") 下钻。]`
+      : `[提示：回调总内容超过 16KB 预算，部分详情已按优先级裁剪；如需查看完整内容请调用 inspect_worker("${primaryRef}") 等按 taskId 下钻。]`;
   const skeletons = orderedUpdates.map((u, idx) => formatCallbackSkeletonLine(u, idx));
   const skeletonBytes = skeletons.map((s) => utf8Bytes(s));
   const totalSkeletonBytes = skeletonBytes.reduce((sum, n) => sum + n, 0);
@@ -1892,19 +2000,25 @@ export class ThinRouter {
   private readonly l0Snapshot: L0CoreResult;
   private readonly onCard?: (card: LayeredCard) => void;
   private readonly onActivity?: () => void;
-  private readonly onTaskDispatched?: (record: TaskRecord, spec: WorkerTaskSpec) => void;
+  private readonly onTaskDispatched?: (
+    record: TaskRecord,
+    spec: WorkerTaskSpec,
+    epoch?: number,
+  ) => void;
   private readonly onWaveDispatched?: (info: {
     waveId: string;
     goal?: string;
     wakeMode: WaveWakeMode;
     taskIds: string[];
     specs: WorkerTaskSpec[];
+    epoch?: number;
   }) => void;
   private readonly writeBudgetTracker: WriteBudgetTracker;
   private readonly channel: string;
   private readonly dispatchConfirmation: DispatchConfirmationConfig;
   private readonly completionReport: CompletionReportConfig;
   private sessionId: string;
+  private asyncDeliveryEpoch = 0;
   private pinnedZoneB: RenderDreamedZoneBResult;
   private pendingMemoryRefresh = false;
   private activeTurnCount = 0;
@@ -1996,6 +2110,10 @@ export class ThinRouter {
     this.emitCard(card);
   }
 
+  getAsyncDeliveryEpoch(): number {
+    return this.asyncDeliveryEpoch;
+  }
+
   async newSession(): Promise<void> {
     await this.resetSession();
   }
@@ -2004,6 +2122,7 @@ export class ThinRouter {
     if (this.backend instanceof PiRouterModelBackend) {
       await this.backend.resetSession();
     }
+    this.asyncDeliveryEpoch += 1;
     this.pinnedZoneB = this.memory.renderZoneB();
     this.pendingMemoryRefresh = false;
     this.sessionId = `router-${randomUUID().slice(0, 8)}`;
@@ -2544,7 +2663,7 @@ export class ThinRouter {
         }
         const dispatchedSpec =
           record.taskId !== spec.taskId ? { ...spec, taskId: record.taskId } : spec;
-        this.onTaskDispatched?.(record, dispatchedSpec);
+        this.onTaskDispatched?.(record, dispatchedSpec, this.asyncDeliveryEpoch);
         this.turnDispatchedTaskIds.push(record.taskId);
         this.turnDispatchedGoals.set(record.taskId, spec.goal);
         return makeToolTextResult({
@@ -2614,32 +2733,33 @@ export class ThinRouter {
         if (!this.supervisor) {
           throw new Error("TaskSupervisor is not configured on ThinRouter");
         }
-        const taskBefore = this.supervisor.getTask(params.taskId);
+        const taskId = parseAgentRef(params.taskId);
+        const taskBefore = this.supervisor.getTask(taskId);
         try {
-          this.supervisor.resumeTask(params.taskId, params.payload);
+          this.supervisor.resumeTask(taskId, params.payload);
         } catch (err) {
           this.memory.routing.record({
             sessionId: this.sessionId,
             channel: this.channel,
-            promptSummary: taskBefore?.goal ?? `Resume ${params.taskId}`,
+            promptSummary: taskBefore?.goal ?? `Resume ${taskId}`,
             routeType: "blocked_resume",
             workerKind: taskBefore?.workerKind,
-            reason: `resume_blocked_task:${params.taskId}:${err instanceof Error ? err.message : "failed"}`,
+            reason: `resume_blocked_task:${taskId}:${err instanceof Error ? err.message : "failed"}`,
             outcome: "failed",
           });
           throw err;
         }
-        const task = this.supervisor.getTask(params.taskId) ?? taskBefore;
+        const task = this.supervisor.getTask(taskId) ?? taskBefore;
         this.memory.routing.record({
           sessionId: this.sessionId,
           channel: this.channel,
-          promptSummary: task?.goal ?? `Resume ${params.taskId}`,
+          promptSummary: task?.goal ?? `Resume ${taskId}`,
           routeType: "blocked_resume",
           workerKind: task?.workerKind,
-          reason: `resume_blocked_task:${params.taskId}`,
+          reason: `resume_blocked_task:${taskId}`,
           outcome: "completed",
         });
-        return makeToolTextResult(task ?? { taskId: params.taskId, resumed: true });
+        return makeToolTextResult(task ?? { taskId, resumed: true });
       },
     });
 
@@ -2661,8 +2781,9 @@ export class ThinRouter {
         if (!this.supervisor) {
           throw new Error("TaskSupervisor is not configured on ThinRouter");
         }
+        const taskId = parseAgentRef(params.taskId);
         const message = await this.supervisor.sendMessage(
-          params.taskId,
+          taskId,
           params.text,
           params.mode ?? "steer",
         );
@@ -2685,7 +2806,7 @@ export class ThinRouter {
         if (!this.supervisor) {
           throw new Error("TaskSupervisor is not configured on ThinRouter");
         }
-        const taskId = params.taskId;
+        const taskId = parseAgentRef(params.taskId);
         const now = Date.now();
         const prior = this.inspectState.get(taskId);
 
@@ -2795,7 +2916,8 @@ export class ThinRouter {
         if (!this.supervisor) {
           throw new Error("TaskSupervisor is not configured on ThinRouter");
         }
-        const result = await this.supervisor.mergeWorktree(params.taskId, {
+        const taskId = parseAgentRef(params.taskId);
+        const result = await this.supervisor.mergeWorktree(taskId, {
           ...(params.strategy !== undefined ? { strategy: params.strategy } : {}),
           ...(params.cleanup !== undefined ? { cleanup: params.cleanup } : {}),
         });
@@ -2817,7 +2939,8 @@ export class ThinRouter {
         if (!this.supervisor) {
           throw new Error("TaskSupervisor is not configured on ThinRouter");
         }
-        const result = await this.supervisor.discardWorktree(params.taskId, {
+        const taskId = parseAgentRef(params.taskId);
+        const result = await this.supervisor.discardWorktree(taskId, {
           ...(params.force !== undefined ? { force: params.force } : {}),
         });
         return makeToolTextResult(result);
@@ -2883,10 +3006,15 @@ export class ThinRouter {
     if (updates.length === 0) {
       return Promise.resolve(null);
     }
-    const prompt = formatWorkerCompletionPrompt(updates, options?.waveMeta);
     const consumedTaskIds = Array.from(
       new Set([...(options?.consumedTaskIds ?? []), ...updates.map((u) => u.taskId)]),
     );
+    const expectedEpoch = options?.expectedEpoch;
+    if (expectedEpoch !== undefined && expectedEpoch !== this.asyncDeliveryEpoch) {
+      this.consumePendingWorkerUpdates(consumedTaskIds);
+      return Promise.resolve(null);
+    }
+    const prompt = formatWorkerCompletionPrompt(updates, options?.waveMeta);
     const primaryTaskId = updates[0]?.taskId;
     const waveSuffix = options?.waveMeta ? ` (wave:${options.waveMeta.waveId})` : "";
     const promptSummary = (
@@ -2897,15 +3025,19 @@ export class ThinRouter {
         : `worker_callback:${updates.length} tasks${waveSuffix}`
     ).slice(0, 200);
 
-    const next = this.turnQueue.then(() =>
-      this.runSerializedTurn(prompt, {
+    const next = this.turnQueue.then(() => {
+      if (expectedEpoch !== undefined && expectedEpoch !== this.asyncDeliveryEpoch) {
+        this.consumePendingWorkerUpdates(consumedTaskIds);
+        return null;
+      }
+      return this.runSerializedTurn(prompt, {
         mode: "worker_callback",
         consumedTaskIds,
         primaryTaskId,
         promptSummary,
         workerUpdates: updates,
-      }),
-    );
+      });
+    });
     this.turnQueue = next.catch(() => {});
     return next;
   }
@@ -3087,6 +3219,11 @@ export class ThinRouter {
         : actions.map((action) => ({ ...action, id: `${action.id}-${u.taskId}` }));
     });
 
+    const dialogueImages = isWorkerCallback ? extractCompletionCardImages(updates) : [];
+    const dialogueTelemetry = isWorkerCallback
+      ? (response.telemetry ?? (updates.length === 1 ? updates[0]?.telemetry : undefined))
+      : response.telemetry;
+
     const dialogueCard = LayeredCardSchema.parse({
       id: randomUUID(),
       kind: "dialogue",
@@ -3094,6 +3231,8 @@ export class ThinRouter {
       body: reply,
       provenance: [],
       ...(dialogueActions.length > 0 ? { actions: dialogueActions } : {}),
+      ...(dialogueImages.length > 0 ? { images: dialogueImages } : {}),
+      ...(dialogueTelemetry ? { telemetry: dialogueTelemetry } : {}),
       createdAt: now,
     });
     cards.push(dialogueCard);
@@ -3421,18 +3560,20 @@ export class ThinRouter {
     });
 
     // Synchronously notify wave & task callbacks before the turn exits (<50ms fast-exit binding).
+    const dispatchEpoch = this.asyncDeliveryEpoch;
     this.onWaveDispatched?.({
       waveId: result.waveId,
       goal: input.goal,
       wakeMode: result.wakeMode,
       taskIds: result.taskIds,
       specs: dispatchedSpecs,
+      epoch: dispatchEpoch,
     });
     for (let idx = 0; idx < result.records.length; idx += 1) {
       const record = result.records[idx];
       const spec = dispatchedSpecs[idx];
       if (record && spec) {
-        this.onTaskDispatched?.(record, spec);
+        this.onTaskDispatched?.(record, spec, dispatchEpoch);
         if (inTurn) {
           this.turnDispatchedTaskIds.push(record.taskId);
           this.turnDispatchedGoals.set(record.taskId, spec.goal);
@@ -3522,7 +3663,7 @@ export class ThinRouter {
     }
     const dispatchedSpec =
       record.taskId !== spec.taskId ? { ...spec, taskId: record.taskId } : spec;
-    this.onTaskDispatched?.(record, dispatchedSpec);
+    this.onTaskDispatched?.(record, dispatchedSpec, this.asyncDeliveryEpoch);
     return record;
   }
 

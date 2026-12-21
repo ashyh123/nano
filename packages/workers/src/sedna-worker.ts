@@ -11,6 +11,8 @@ import {
 } from "@mariozechner/pi-coding-agent";
 import {
   type ProgressKind,
+  type TelemetrySummary,
+  type WorkerArtifact,
   type WorkerDoneReceipt,
   WorkerDoneReceiptSchema,
   type WorkerMessage,
@@ -26,8 +28,120 @@ import { createAskRouterTool, sliceTailLines } from "./pi-worker.js";
 import { subscribeSessionProgress } from "./progress.js";
 import { createSednaTools } from "./sedna-pi-extension.js";
 import { type SednaHandoffPayload, SednaRunner, type SednaRunResult } from "./sedna-runner.js";
+import { createSessionTelemetryCollector } from "./telemetry.js";
 
 const MAX_RUN_SUMMARY_LINES = 100;
+const MAX_SCREENSHOT_ARTIFACTS = 4;
+const SCREENSHOT_EXT_RE = /\.(?:png|jpe?g|webp)$/i;
+const TEXT_IMAGE_PATH_RE = /(?:^|[\s"'`(=:,[])(\/[^\s"'`<>|(){}[\]]+\.(?:png|jpe?g|webp))/gi;
+const MAX_IMAGE_SCAN_DEPTH = 6;
+const MAX_IMAGE_SCAN_NODES = 200;
+
+function isExistingLocalImageFile(candidate: string): string | undefined {
+  const trimmed = candidate.trim();
+  if (!trimmed || /^[a-z]+:\/\//i.test(trimmed) || !path.isAbsolute(trimmed)) {
+    return undefined;
+  }
+  if (!SCREENSHOT_EXT_RE.test(trimmed)) {
+    return undefined;
+  }
+  const resolved = path.resolve(trimmed);
+  try {
+    if (fs.existsSync(resolved) && fs.statSync(resolved).isFile()) {
+      return resolved;
+    }
+  } catch {
+    // Ignore unreadable candidate paths.
+  }
+  return undefined;
+}
+
+function collectSednaScreenshotArtifacts(sources: {
+  artifacts?: WorkerArtifact[];
+  structuredValues?: unknown[];
+  texts?: string[];
+}): WorkerArtifact[] {
+  const screenshots: WorkerArtifact[] = [];
+  const seen = new Set<string>();
+
+  const addCandidate = (rawPath: string, description?: string): void => {
+    if (screenshots.length >= MAX_SCREENSHOT_ARTIFACTS) return;
+    const resolved = isExistingLocalImageFile(rawPath);
+    if (!resolved || seen.has(resolved)) return;
+    seen.add(resolved);
+    screenshots.push({
+      kind: "screenshot",
+      location: resolved,
+      description: description?.trim() || `Screenshot: ${path.basename(resolved)}`,
+    });
+  };
+
+  for (const artifact of sources.artifacts ?? []) {
+    if (screenshots.length >= MAX_SCREENSHOT_ARTIFACTS) break;
+    if (artifact.kind === "screenshot" || SCREENSHOT_EXT_RE.test(artifact.location)) {
+      addCandidate(artifact.location, artifact.description);
+    }
+  }
+
+  let visitedNodes = 0;
+  const visitedObjects = new WeakSet<object>();
+  const scanValue = (value: unknown, depth: number): void => {
+    if (
+      screenshots.length >= MAX_SCREENSHOT_ARTIFACTS ||
+      depth > MAX_IMAGE_SCAN_DEPTH ||
+      visitedNodes >= MAX_IMAGE_SCAN_NODES ||
+      value === null ||
+      value === undefined
+    ) {
+      return;
+    }
+    visitedNodes += 1;
+    if (typeof value === "string") {
+      addCandidate(value);
+      if (screenshots.length < MAX_SCREENSHOT_ARTIFACTS) {
+        TEXT_IMAGE_PATH_RE.lastIndex = 0;
+        let match = TEXT_IMAGE_PATH_RE.exec(value);
+        while (match && screenshots.length < MAX_SCREENSHOT_ARTIFACTS) {
+          if (match[1]) addCandidate(match[1]);
+          match = TEXT_IMAGE_PATH_RE.exec(value);
+        }
+      }
+      return;
+    }
+    if (typeof value !== "object") return;
+    if (visitedObjects.has(value)) return;
+    visitedObjects.add(value);
+    if (Array.isArray(value)) {
+      for (const item of value) {
+        scanValue(item, depth + 1);
+        if (screenshots.length >= MAX_SCREENSHOT_ARTIFACTS) break;
+      }
+      return;
+    }
+    for (const entry of Object.values(value)) {
+      scanValue(entry, depth + 1);
+      if (screenshots.length >= MAX_SCREENSHOT_ARTIFACTS) break;
+    }
+  };
+
+  for (const value of sources.structuredValues ?? []) {
+    scanValue(value, 0);
+    if (screenshots.length >= MAX_SCREENSHOT_ARTIFACTS) break;
+  }
+
+  for (const text of sources.texts ?? []) {
+    if (screenshots.length >= MAX_SCREENSHOT_ARTIFACTS) break;
+    if (!text) continue;
+    TEXT_IMAGE_PATH_RE.lastIndex = 0;
+    let match = TEXT_IMAGE_PATH_RE.exec(text);
+    while (match && screenshots.length < MAX_SCREENSHOT_ARTIFACTS) {
+      if (match[1]) addCandidate(match[1]);
+      match = TEXT_IMAGE_PATH_RE.exec(text);
+    }
+  }
+
+  return screenshots;
+}
 
 export type SednaSteeringHandler = (
   msg: WorkerMessage,
@@ -50,6 +164,8 @@ export interface SednaAgentRunOutput {
   summary: string;
   evidence: string;
   spaceId?: string;
+  artifacts?: WorkerArtifact[];
+  telemetry?: TelemetrySummary;
 }
 
 export type SednaAgentRunner = (input: SednaAgentRunInput) => Promise<SednaAgentRunOutput>;
@@ -220,6 +336,7 @@ export async function defaultSednaAgentRunner(
   registerSednaDeepSeekModels(modelRegistry);
   const { model, thinkingLevel } = resolveSednaAgentModelConfig(modelRegistry);
 
+  const startedAt = Date.now();
   const { session } = await createAgentSession({
     cwd: process.cwd(),
     authStorage,
@@ -230,6 +347,9 @@ export async function defaultSednaAgentRunner(
     customTools: input.tools,
     sessionManager: SessionManager.inMemory(),
   });
+
+  const telemetryCollector =
+    typeof session.subscribe === "function" ? createSessionTelemetryCollector(session) : undefined;
 
   let disposed = false;
   let promptActive = false;
@@ -300,6 +420,7 @@ export async function defaultSednaAgentRunner(
         ok: false,
         summary: `Agentic Sedna task aborted: ${msg}`,
         evidence: msg,
+        ...(telemetryCollector ? { telemetry: telemetryCollector.finish(startedAt) } : {}),
       };
     }
     if (input.signal) {
@@ -340,6 +461,7 @@ export async function defaultSednaAgentRunner(
         ok: false,
         summary: `Agentic Sedna task aborted: ${msg}`,
         evidence: msg,
+        ...(telemetryCollector ? { telemetry: telemetryCollector.finish(startedAt) } : {}),
       };
     }
     const text = session.getLastAssistantText() ?? "";
@@ -347,6 +469,7 @@ export async function defaultSednaAgentRunner(
       ok: text.trim().length > 0,
       summary: text.slice(0, 240) || `Agentic Sedna task completed in ${input.sessionId}`,
       evidence: text || `Completed in session ${input.sessionId}`,
+      ...(telemetryCollector ? { telemetry: telemetryCollector.finish(startedAt) } : {}),
     };
   } catch (err) {
     if (input.signal?.aborted) {
@@ -355,6 +478,7 @@ export async function defaultSednaAgentRunner(
         ok: false,
         summary: `Agentic Sedna task aborted: ${msg}`,
         evidence: msg,
+        ...(telemetryCollector ? { telemetry: telemetryCollector.finish(startedAt) } : {}),
       };
     }
     const msg = err instanceof Error ? err.message : String(err);
@@ -362,6 +486,7 @@ export async function defaultSednaAgentRunner(
       ok: false,
       summary: `Agentic Sedna task failed: ${msg}`,
       evidence: msg,
+      ...(telemetryCollector ? { telemetry: telemetryCollector.finish(startedAt) } : {}),
     };
   } finally {
     promptActive = false;
@@ -371,6 +496,7 @@ export async function defaultSednaAgentRunner(
       input.signal.removeEventListener("abort", onAbort);
     }
     progressSubscription.dispose();
+    telemetryCollector?.dispose();
     session.dispose();
   }
 }
@@ -597,6 +723,10 @@ export class SednaWorker implements WorkerRunner {
         liveSteeringHandler = undefined;
       }
       appendSummary(`agent(${sessionId}): ok=${agentOut.ok} ${agentOut.summary}`);
+      const screenshotArtifacts = collectSednaScreenshotArtifacts({
+        artifacts: agentOut.artifacts,
+        texts: [agentOut.summary, agentOut.evidence, ...runSummaries],
+      });
 
       return WorkerDoneReceiptSchema.parse({
         taskId: spec.taskId,
@@ -609,12 +739,14 @@ export class SednaWorker implements WorkerRunner {
             location: agentOut.spaceId ?? spec.sednaSpace ?? sessionId,
             description: `Sedna isolated session ${sessionId}`,
           },
+          ...screenshotArtifacts,
         ],
         verification: {
           passed: agentOut.ok,
           evidence: agentOut.evidence,
         },
         fileTrails: [],
+        ...(agentOut.telemetry ? { telemetry: agentOut.telemetry } : {}),
         nextActions: agentOut.ok ? [] : ["Check Sedna status and retry"],
       });
     }
@@ -662,6 +794,10 @@ export class SednaWorker implements WorkerRunner {
         pendingNotes.length > 0
           ? `${baseEvidence}\nSteering notes:\n${pendingNotes.join("\n")}`
           : baseEvidence;
+      const screenshotArtifacts = collectSednaScreenshotArtifacts({
+        structuredValues: [initial.value, followUp.value],
+        texts: [baseEvidence, ...runSummaries],
+      });
       return WorkerDoneReceiptSchema.parse({
         taskId: spec.taskId,
         workerKind: "sedna",
@@ -675,6 +811,7 @@ export class SednaWorker implements WorkerRunner {
             location: spaceId ?? sessionId,
             description: `Sedna isolated session ${sessionId}`,
           },
+          ...screenshotArtifacts,
         ],
         verification: {
           passed: followUp.ok,
@@ -691,6 +828,10 @@ export class SednaWorker implements WorkerRunner {
       pendingNotes.length > 0
         ? `${baseEvidence}\nSteering notes:\n${pendingNotes.join("\n")}`
         : baseEvidence;
+    const screenshotArtifacts = collectSednaScreenshotArtifacts({
+      structuredValues: [initial.value],
+      texts: [baseEvidence, ...runSummaries],
+    });
     return WorkerDoneReceiptSchema.parse({
       taskId: spec.taskId,
       workerKind: "sedna",
@@ -704,6 +845,7 @@ export class SednaWorker implements WorkerRunner {
           location: spec.sednaSpace ?? sessionId,
           description: `Sedna isolated session ${sessionId}`,
         },
+        ...screenshotArtifacts,
       ],
       verification: {
         passed: initial.ok,

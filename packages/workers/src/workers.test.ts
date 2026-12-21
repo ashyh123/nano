@@ -11,6 +11,7 @@ import {
 import { MemoryStore } from "@pa/memory";
 import {
   type ProgressKind,
+  TelemetrySummarySchema,
   WorkerDoneReceiptSchema,
   type WorkerMessage,
   type WorkerTaskSpec,
@@ -21,9 +22,12 @@ import {
   CuaWorker,
   collectGitFileTrails,
   collectGitWorktreeSummary,
+  createSessionTelemetryCollector,
   DEFAULT_CUA_GUIDANCE,
   DreamingWorker,
   defaultExec,
+  defaultPiSessionRunner,
+  defaultSednaAgentRunner,
   type ExecFn,
   evaluateCuaBashToolCall,
   evaluatePiBashToolCall,
@@ -3630,6 +3634,484 @@ describe("git fileTrails and worktree receipt summary", () => {
       expect(detachedReceipt.worktree?.branch).toBeUndefined();
     } finally {
       fs.rmSync(repoDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("createSessionTelemetryCollector", () => {
+  it("accumulates message_end usage, counts tool_execution_start, reads context usage, ignores invalid values, and disposes idempotently", () => {
+    let listener: ((event: unknown) => void) | undefined;
+    let unsubscribeCalls = 0;
+
+    const session = {
+      model: { id: "claude-sonnet-4" },
+      thinkingLevel: "medium",
+      getContextUsage: () => ({ tokens: 1200, contextWindow: 200_000 }),
+      subscribe: (fn: (event: unknown) => void) => {
+        listener = fn;
+        return () => {
+          unsubscribeCalls += 1;
+        };
+      },
+    };
+
+    const collector = createSessionTelemetryCollector(session);
+    listener?.({
+      type: "message_end",
+      message: {
+        usage: { input: 100, output: 40, cacheRead: 25, cost: { total: 0.01 } },
+      },
+    });
+    listener?.({
+      type: "message_end",
+      message: {
+        usage: { input: 250, output: 60, cacheRead: 15, cost: { total: 0.025 } },
+      },
+    });
+    // Invalid values must be ignored
+    listener?.({
+      type: "message_end",
+      message: {
+        usage: {
+          input: -5,
+          output: Number.NaN,
+          cacheRead: 12.5,
+          cost: { total: Number.POSITIVE_INFINITY },
+        },
+      },
+    });
+    listener?.({
+      type: "message_end",
+      message: {
+        usage: {
+          input: "100",
+          output: null,
+          cacheRead: undefined,
+          cost: { total: -0.1 },
+        },
+      },
+    });
+    listener?.({ type: "tool_execution_start", toolName: "bash" });
+    listener?.({ type: "tool_execution_start", toolName: "read" });
+
+    const startedAt = Date.now() - 120;
+    const summary = TelemetrySummarySchema.parse(collector.finish(startedAt));
+
+    expect(summary.durationMs).toBeGreaterThanOrEqual(100);
+    expect(summary.model).toBe("claude-sonnet-4");
+    expect(summary.thinkingLevel).toBe("medium");
+    expect(summary.inputTokens).toBe(350);
+    expect(summary.outputTokens).toBe(100);
+    expect(summary.cacheReadTokens).toBe(40);
+    expect(summary.contextTokens).toBe(1200);
+    expect(summary.contextWindow).toBe(200_000);
+    expect(summary.toolCalls).toBe(2);
+    expect(summary.costUsd).toBeCloseTo(0.035, 8);
+    expect(unsubscribeCalls).toBe(1);
+
+    // Events after dispose/finish and repeated dispose calls are ignored
+    listener?.({ type: "tool_execution_start", toolName: "edit" });
+    collector.dispose();
+    collector.dispose();
+    const secondSummary = collector.finish(Date.now() + 5_000);
+    expect(unsubscribeCalls).toBe(1);
+    expect(secondSummary.toolCalls).toBe(2);
+    expect(secondSummary.durationMs).toBe(0);
+  });
+
+  it("drops invalid context usage and works without subscribe", () => {
+    const minimal = createSessionTelemetryCollector({
+      model: { id: "   " },
+      thinkingLevel: "",
+      getContextUsage: () => ({ tokens: -10, contextWindow: 0 }),
+    });
+    const summary = TelemetrySummarySchema.parse(minimal.finish(Date.now() - 10));
+    expect(summary).toEqual({ durationMs: expect.any(Number) });
+    expect(summary.durationMs).toBeGreaterThanOrEqual(0);
+    expect(summary.model).toBeUndefined();
+    expect(summary.thinkingLevel).toBeUndefined();
+    expect(summary.contextTokens).toBeUndefined();
+    expect(summary.contextWindow).toBeUndefined();
+    expect(summary.toolCalls).toBeUndefined();
+    minimal.dispose();
+  });
+});
+
+describe("P2 telemetry and screenshot artifact propagation", () => {
+  it("defaultPiSessionRunner collects and disposes telemetry; PiWorker passes telemetry and screenshot artifacts on both paths", async () => {
+    const listeners: Array<(event: unknown) => void> = [];
+    let unsubCount = 0;
+    let sessionDisposeCount = 0;
+
+    piMocks.stubResourceLoader = true;
+    piMocks.createAgentSessionImpl = async () => ({
+      session: {
+        sessionId: "sess-telemetry-pi",
+        model: { id: "deepseek-flash" },
+        thinkingLevel: "high",
+        getContextUsage: () => ({ tokens: 800, contextWindow: 128_000 }),
+        subscribe: (fn: (event: unknown) => void) => {
+          listeners.push(fn);
+          return () => {
+            unsubCount += 1;
+          };
+        },
+        prompt: async () => {
+          for (const fn of listeners) {
+            fn({
+              type: "message_end",
+              message: { usage: { input: 200, output: 50, cacheRead: 10, cost: { total: 0.005 } } },
+            });
+            fn({ type: "tool_execution_start", toolName: "bash" });
+          }
+        },
+        getLastAssistantText: () => "done",
+        dispose: () => {
+          sessionDisposeCount += 1;
+        },
+      },
+    });
+
+    try {
+      const out = await defaultPiSessionRunner({
+        taskId: "pi-runner-tel",
+        cwd: os.tmpdir(),
+        prompt: "hi",
+        systemPromptGuidance: "guide",
+      });
+      expect(out.ok).toBe(true);
+      expect(out.telemetry).toMatchObject({
+        model: "deepseek-flash",
+        thinkingLevel: "high",
+        inputTokens: 200,
+        outputTokens: 50,
+        cacheReadTokens: 10,
+        contextTokens: 800,
+        contextWindow: 128_000,
+        toolCalls: 1,
+      });
+      expect(out.telemetry?.costUsd).toBeCloseTo(0.005, 8);
+      expect(unsubCount).toBe(2); // progress subscription + telemetry collector
+      expect(sessionDisposeCount).toBe(1);
+    } finally {
+      piMocks.createAgentSessionImpl = undefined;
+      piMocks.stubResourceLoader = false;
+    }
+
+    const sampleTelemetry = {
+      durationMs: 42,
+      model: "deepseek-flash",
+      inputTokens: 120,
+      outputTokens: 30,
+      toolCalls: 1,
+    };
+    const noGitExec: ExecFn = async () => ({ exitCode: 0, stdout: "false\n", stderr: "" });
+
+    // submit_result path accepts screenshot artifact and forwards telemetry
+    const submitWorker = new PiWorker({
+      exec: noGitExec,
+      sessionRunner: async (input) => {
+        const submitTool = input.customTools?.find((t) => t.name === "submit_result");
+        if (!submitTool) throw new Error("Missing submit_result tool");
+        await submitTool.execute(
+          "call-submit",
+          {
+            status: "completed",
+            summary: "Captured screenshot",
+            verificationPassed: true,
+            verificationEvidence: "screenshot saved",
+            artifacts: [
+              {
+                kind: "screenshot",
+                location: "/tmp/pi-shot.png",
+                description: "UI check screenshot",
+              },
+            ],
+          },
+          undefined,
+          undefined,
+          {} as never,
+        );
+        return {
+          ok: true,
+          summary: "Captured screenshot",
+          outputText: "ok",
+          telemetry: sampleTelemetry,
+        };
+      },
+    });
+    const submitReceipt = await submitWorker.execute(
+      { taskId: "pi-submit-tel", workerKind: "pi", goal: "Check UI", instructions: "Take shot" },
+      makeCtx({ taskId: "pi-submit-tel" }).ctx,
+    );
+    expect(submitReceipt.telemetry).toEqual(sampleTelemetry);
+    expect(submitReceipt.artifacts).toContainEqual({
+      kind: "screenshot",
+      location: "/tmp/pi-shot.png",
+      description: "UI check screenshot",
+    });
+
+    // fallback path forwards telemetry and screenshot artifact
+    const fallbackWorker = new PiWorker({
+      exec: noGitExec,
+      sessionRunner: async () => ({
+        ok: true,
+        summary: "Fallback ok",
+        outputText: "ok",
+        artifacts: [
+          {
+            kind: "screenshot",
+            location: "/tmp/pi-fallback.png",
+            description: "Fallback screenshot",
+          },
+        ],
+        telemetry: sampleTelemetry,
+      }),
+    });
+    const fallbackReceipt = await fallbackWorker.execute(
+      { taskId: "pi-fallback-tel", workerKind: "pi", goal: "Check UI", instructions: "Take shot" },
+      makeCtx({ taskId: "pi-fallback-tel" }).ctx,
+    );
+    expect(fallbackReceipt.telemetry).toEqual(sampleTelemetry);
+    expect(fallbackReceipt.artifacts).toContainEqual({
+      kind: "screenshot",
+      location: "/tmp/pi-fallback.png",
+      description: "Fallback screenshot",
+    });
+  });
+
+  it("CuaWorker documents screenshot artifacts in guidance and passes telemetry through on both paths", async () => {
+    expect(DEFAULT_CUA_GUIDANCE).toContain('kind: "screenshot"');
+    expect(DEFAULT_CUA_GUIDANCE).toContain("submit_result.artifacts");
+
+    const skillDir = fs.mkdtempSync(path.join(os.tmpdir(), "cua-skill-guidance-"));
+    try {
+      fs.writeFileSync(path.join(skillDir, "SKILL.md"), "# cua-driver\nUse snapshot first.\n");
+      const loaded = loadCuaDriverGuidance(skillDir);
+      expect(loaded).toContain('kind: "screenshot"');
+      expect(loaded).toContain("submit_result.artifacts");
+    } finally {
+      fs.rmSync(skillDir, { recursive: true, force: true });
+    }
+
+    const telemetry = {
+      durationMs: 88,
+      model: "claude-sonnet-4",
+      thinkingLevel: "low",
+      inputTokens: 300,
+      outputTokens: 70,
+      toolCalls: 3,
+    };
+
+    const submitWorker = new CuaWorker({
+      sessionRunner: async (input) => {
+        const submitTool = input.customTools?.find((t) => t.name === "submit_result");
+        if (!submitTool) throw new Error("Missing submit_result tool");
+        await submitTool.execute(
+          "call-cua-submit",
+          {
+            status: "completed",
+            summary: "Verified window",
+            verificationPassed: true,
+            verificationEvidence: "screenshot attached",
+            artifacts: [
+              {
+                kind: "screenshot",
+                location: "/tmp/cua-window.png",
+                description: "Desktop window screenshot",
+              },
+            ],
+          },
+          undefined,
+          undefined,
+          {} as never,
+        );
+        return { ok: true, summary: "Verified window", outputText: "ok", telemetry };
+      },
+    });
+    const submitReceipt = await submitWorker.execute(
+      { taskId: "cua-tel-1", workerKind: "cua", goal: "Check app", instructions: "Inspect UI" },
+      makeCtx({ taskId: "cua-tel-1" }).ctx,
+    );
+    expect(submitReceipt.telemetry).toEqual(telemetry);
+    expect(submitReceipt.artifacts).toContainEqual({
+      kind: "screenshot",
+      location: "/tmp/cua-window.png",
+      description: "Desktop window screenshot",
+    });
+
+    const fallbackWorker = new CuaWorker({
+      sessionRunner: async () => ({ ok: true, summary: "Done", outputText: "ok", telemetry }),
+    });
+    const fallbackReceipt = await fallbackWorker.execute(
+      { taskId: "cua-tel-2", workerKind: "cua", goal: "Check app", instructions: "Inspect UI" },
+      makeCtx({ taskId: "cua-tel-2" }).ctx,
+    );
+    expect(fallbackReceipt.telemetry).toEqual(telemetry);
+  });
+
+  it("defaultSednaAgentRunner collects telemetry when subscribe exists; SednaWorker passes telemetry and deduplicated existing screenshots (max 4)", async () => {
+    const listeners: Array<(event: unknown) => void> = [];
+    let unsubCount = 0;
+
+    piMocks.createAgentSessionImpl = async () => ({
+      session: {
+        model: { id: "deepseek-flash" },
+        thinkingLevel: "off",
+        getContextUsage: () => ({ tokens: 500, contextWindow: 1_000_000 }),
+        subscribe: (fn: (event: unknown) => void) => {
+          listeners.push(fn);
+          return () => {
+            unsubCount += 1;
+          };
+        },
+        prompt: async () => {
+          for (const fn of listeners) {
+            fn({
+              type: "message_end",
+              message: { usage: { input: 90, output: 20, cost: { total: 0.001 } } },
+            });
+            fn({ type: "tool_execution_start", toolName: "sedna_run" });
+          }
+        },
+        getLastAssistantText: () => "observed page",
+        dispose: () => {},
+      },
+    });
+
+    try {
+      const agentOut = await defaultSednaAgentRunner({
+        taskId: "sedna-runner-tel",
+        sessionId: "pa-sedna-tel",
+        goal: "Check page",
+        instructions: "Open page",
+        skillGuide: "guide",
+        tools: [],
+      });
+      expect(agentOut.ok).toBe(true);
+      expect(agentOut.telemetry).toMatchObject({
+        model: "deepseek-flash",
+        thinkingLevel: "off",
+        inputTokens: 90,
+        outputTokens: 20,
+        contextTokens: 500,
+        contextWindow: 1_000_000,
+        toolCalls: 1,
+      });
+      expect(unsubCount).toBe(1); // telemetry collector only (no onProgress callback passed)
+    } finally {
+      piMocks.createAgentSessionImpl = undefined;
+    }
+
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "sedna-shots-"));
+    try {
+      const shot1 = path.join(tmpDir, "s1.png");
+      const shot2 = path.join(tmpDir, "s2.jpg");
+      const shot3 = path.join(tmpDir, "s3.jpeg");
+      const shot4 = path.join(tmpDir, "s4.webp");
+      const shot5 = path.join(tmpDir, "s5.png");
+      const nonImage = path.join(tmpDir, "notes.txt");
+      const missingShot = path.join(tmpDir, "missing.png");
+      for (const f of [shot1, shot2, shot3, shot4, shot5, nonImage]) {
+        fs.writeFileSync(f, "data");
+      }
+
+      const telemetry = {
+        durationMs: 64,
+        model: "deepseek-flash",
+        inputTokens: 150,
+        outputTokens: 45,
+        toolCalls: 2,
+      };
+
+      // Agentic mode: passes telemetry + deduplicated existing screenshots capped at 4
+      const agenticWorker = new SednaWorker({
+        agentRunner: async () => ({
+          ok: true,
+          summary: `Captured ${shot1} and ignored https://example.com${shot5}`,
+          evidence: `Shots: ${shot1}, ${shot2}, ${shot3}, ${shot4}, ${shot5}, ${missingShot}, ${nonImage}`,
+          artifacts: [
+            { kind: "screenshot", location: shot1, description: "Primary page shot" },
+            { kind: "screenshot", location: missingShot, description: "Does not exist" },
+            { kind: "screenshot", location: nonImage, description: "Not an image" },
+          ],
+          telemetry,
+        }),
+      });
+      const agenticReceipt = await agenticWorker.execute(
+        {
+          taskId: "sedna-agentic-shots",
+          workerKind: "sedna",
+          goal: "Capture shots",
+          instructions: "Inspect site",
+          metadata: { mode: "agentic" },
+        },
+        makeCtx({ taskId: "sedna-agentic-shots" }).ctx,
+      );
+      expect(agenticReceipt.telemetry).toEqual(telemetry);
+      const agenticShots = agenticReceipt.artifacts.filter((a) => a.kind === "screenshot");
+      expect(agenticShots).toHaveLength(4);
+      expect(agenticShots.map((a) => a.location)).toEqual([shot1, shot2, shot3, shot4]);
+      expect(agenticShots[0]?.description).toBe("Primary page shot");
+
+      // Script mode: collects screenshots from structured runner value (including duplicates & URL guard)
+      const scriptExec: ExecFn = async () => ({
+        exitCode: 0,
+        stdout: JSON.stringify({
+          value: {
+            screenshot: shot1,
+            nested: { paths: [shot1, shot2, shot3, shot4, shot5, missingShot] },
+            url: `https://example.com${shot5}`,
+          },
+          logs: [],
+          duration_ms: 20,
+        }),
+        stderr: "",
+      });
+      const scriptWorker = new SednaWorker({
+        runner: new SednaRunner({ binPath: "sedna", exec: scriptExec }),
+      });
+      const scriptReceipt = await scriptWorker.execute(
+        {
+          taskId: "sedna-script-shots",
+          workerKind: "sedna",
+          goal: "Capture shots",
+          instructions: "await orbit.screenshot()",
+          metadata: { mode: "script" },
+        },
+        makeCtx({ taskId: "sedna-script-shots" }).ctx,
+      );
+      const scriptShots = scriptReceipt.artifacts.filter((a) => a.kind === "screenshot");
+      expect(scriptShots).toHaveLength(4);
+      expect(scriptShots.map((a) => a.location)).toEqual([shot1, shot2, shot3, shot4]);
+
+      // URL guard: URL ending in a real local image path must not be collected as a local screenshot
+      const urlGuardWorker = new SednaWorker({
+        agentRunner: async () => ({
+          ok: true,
+          summary: `See https://example.com${shot5}`,
+          evidence: `Only remote URL https://example.com${shot5} and ${shot1}`,
+        }),
+      });
+      const urlGuardReceipt = await urlGuardWorker.execute(
+        {
+          taskId: "sedna-url-guard",
+          workerKind: "sedna",
+          goal: "Verify URL guard",
+          instructions: "Inspect site",
+          metadata: { mode: "agentic" },
+        },
+        makeCtx({ taskId: "sedna-url-guard" }).ctx,
+      );
+      expect(urlGuardReceipt.artifacts.filter((a) => a.kind === "screenshot")).toEqual([
+        {
+          kind: "screenshot",
+          location: shot1,
+          description: `Screenshot: ${path.basename(shot1)}`,
+        },
+      ]);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
 });

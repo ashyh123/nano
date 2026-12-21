@@ -14,6 +14,7 @@ import {
   type FileTrail,
   type ProgressKind,
   type ReceiptWorktreeSummary,
+  type TelemetrySummary,
   type WorkerArtifact,
   type WorkerDoneReceipt,
   WorkerDoneReceiptSchema,
@@ -30,6 +31,7 @@ import {
 } from "@pa/supervisor";
 import { subscribeSessionProgress } from "./progress.js";
 import { defaultExec, type ExecFn } from "./sedna-runner.js";
+import { createSessionTelemetryCollector } from "./telemetry.js";
 
 const MAX_OUTPUT_BUFFER_CHARS = 32_768;
 const DEFAULT_MAX_SUBMIT_RESULT_REMINDERS = 1;
@@ -51,6 +53,7 @@ const WorkerArtifactParams = Type.Object({
     Type.Literal("sedna_space"),
     Type.Literal("url"),
     Type.Literal("data"),
+    Type.Literal("screenshot"),
   ]),
   location: Type.String({ minLength: 1, description: "Artifact path, branch, space, or URL." }),
   description: Type.String({ minLength: 1, description: "Concise description of the artifact." }),
@@ -218,12 +221,9 @@ export interface PiSessionRunOutput {
   stderr?: string;
   verificationEvidence?: string;
   ledgerSessionId?: string;
-  artifacts?: Array<{
-    kind: "file" | "git_branch" | "sedna_space" | "url" | "data";
-    location: string;
-    description: string;
-  }>;
+  artifacts?: WorkerArtifact[];
   nextActions?: string[];
+  telemetry?: TelemetrySummary;
 }
 
 export type PiSessionRunner = (input: PiSessionRunInput) => Promise<PiSessionRunOutput>;
@@ -303,6 +303,7 @@ export async function defaultPiSessionRunner(
     sessionManager = SessionManager.inMemory();
   }
 
+  const startedAt = Date.now();
   const { session } = await createAgentSession({
     cwd: input.cwd,
     resourceLoader,
@@ -310,6 +311,7 @@ export async function defaultPiSessionRunner(
     ...(input.customTools ? { customTools: input.customTools } : {}),
   });
   const ledgerSessionId = extractLedgerSessionId(session);
+  const telemetryCollector = createSessionTelemetryCollector(session);
 
   let disposed = false;
   let promptActive = false;
@@ -396,6 +398,7 @@ export async function defaultPiSessionRunner(
         stderr: msg,
         verificationEvidence: msg,
         ...(ledgerSessionId ? { ledgerSessionId } : {}),
+        telemetry: telemetryCollector.finish(startedAt),
       };
     }
     if (input.signal) {
@@ -439,6 +442,7 @@ export async function defaultPiSessionRunner(
         stderr: msg,
         verificationEvidence: msg,
         ...(ledgerSessionId ? { ledgerSessionId } : {}),
+        telemetry: telemetryCollector.finish(startedAt),
       };
     }
     const outputText = session.getLastAssistantText() ?? "";
@@ -448,6 +452,7 @@ export async function defaultPiSessionRunner(
       outputText,
       verificationEvidence: outputText || "Pi agent session completed without error",
       ...(ledgerSessionId ? { ledgerSessionId } : {}),
+      telemetry: telemetryCollector.finish(startedAt),
     };
   } catch (err) {
     if (input.signal?.aborted) {
@@ -459,6 +464,7 @@ export async function defaultPiSessionRunner(
         stderr: msg,
         verificationEvidence: msg,
         ...(ledgerSessionId ? { ledgerSessionId } : {}),
+        telemetry: telemetryCollector.finish(startedAt),
       };
     }
     const msg = err instanceof Error ? err.message : String(err);
@@ -469,6 +475,7 @@ export async function defaultPiSessionRunner(
       stderr: msg,
       verificationEvidence: msg,
       ...(ledgerSessionId ? { ledgerSessionId } : {}),
+      telemetry: telemetryCollector.finish(startedAt),
     };
   } finally {
     promptActive = false;
@@ -477,6 +484,7 @@ export async function defaultPiSessionRunner(
       input.signal.removeEventListener("abort", onAbort);
     }
     progressSubscription.dispose();
+    telemetryCollector.dispose();
     session.dispose();
   }
 }
@@ -895,6 +903,7 @@ export class PiWorker implements WorkerRunner {
         fileTrails,
         ...(runOutput.ledgerSessionId ? { ledgerSessionId: runOutput.ledgerSessionId } : {}),
         ...(worktreeSummary ? { worktree: worktreeSummary } : {}),
+        ...(runOutput.telemetry ? { telemetry: runOutput.telemetry } : {}),
         nextActions: effectiveSubmitted.nextActions ?? runOutput.nextActions ?? [],
       });
     }
@@ -918,6 +927,7 @@ export class PiWorker implements WorkerRunner {
       fileTrails,
       ...(runOutput.ledgerSessionId ? { ledgerSessionId: runOutput.ledgerSessionId } : {}),
       ...(worktreeSummary ? { worktree: worktreeSummary } : {}),
+      ...(runOutput.telemetry ? { telemetry: runOutput.telemetry } : {}),
       nextActions: runOutput.nextActions ?? (runOutput.ok ? [] : ["Inspect Pi worker output"]),
     });
   }

@@ -11,14 +11,17 @@ import {
   MemoryStore,
 } from "@pa/memory";
 import {
+  type CardImage,
   type CronJob,
   type DreamRunRecord,
   type HerdrAgentKind,
   type HerdrOverflowReason,
   type LayeredCard,
   LayeredCardSchema,
+  parseAgentRef,
   type ReceiptWorktreeSummary,
   type SednaWebhookEvent,
+  type TelemetrySummary,
   type WaveStatus,
   type WaveWakeMode,
   type WorkerTaskSpec,
@@ -86,9 +89,10 @@ import {
   FeishuAdapter,
   type FeishuConnectionMode,
   type FeishuReceiveIdType,
+  type FeishuReplyInThreadMode,
   type FeishuWsClientFactory,
 } from "./feishu-adapter.js";
-import { TaskProgressTracker } from "./progress-tracker.js";
+import { extractMediaFromReceipt, TaskProgressTracker } from "./progress-tracker.js";
 import { TelegramAdapter } from "./telegram-adapter.js";
 import { DEFAULT_WEBHOOK_HOST, SednaWebhookServer } from "./webhook-server.js";
 
@@ -115,11 +119,21 @@ export interface DaemonTelegramOptions extends TelegramAdapterConfig {
   apiBaseUrl?: string;
 }
 
+export interface FeishuTargetContext {
+  receiveId: string;
+  replyToMessageId?: string;
+  rootId?: string;
+  chatType?: string;
+}
+
 export interface DaemonFeishuOptions extends FeishuAdapterConfig {
   defaultReceiveId?: string;
   receiveIdType?: FeishuReceiveIdType;
   fetchImpl?: typeof fetch;
   apiBaseUrl?: string;
+  outboundImages?: boolean;
+  dialogueCardMode?: boolean;
+  replyInThreadMode?: FeishuReplyInThreadMode;
   wsClientFactory?: FeishuWsClientFactory;
 }
 
@@ -165,7 +179,7 @@ export interface DaemonRuntime {
   handleInboundMessage: (
     message: ChannelInboundMessage,
     reply: (card: LayeredCard) => Promise<void>,
-    meta?: { feishuReceiveId?: string },
+    meta?: { feishuReceiveId?: string; feishuTarget?: FeishuTargetContext },
   ) => Promise<void>;
   stop: () => Promise<void>;
 }
@@ -328,6 +342,15 @@ function resolveFeishuOptions(
   const connectionModeRaw = process.env.FEISHU_CONNECTION_MODE?.trim();
   const connectionMode: FeishuConnectionMode =
     connectionModeRaw === "webhook" ? "webhook" : "websocket";
+  const outboundImages =
+    process.env.PA_FEISHU_OUTBOUND_IMAGES !== undefined
+      ? process.env.PA_FEISHU_OUTBOUND_IMAGES !== "0"
+      : undefined;
+  const replyInThreadRaw = process.env.PA_FEISHU_REPLY_IN_THREAD?.trim().toLowerCase();
+  const replyInThreadMode: FeishuReplyInThreadMode | undefined =
+    replyInThreadRaw === "always" || replyInThreadRaw === "off" || replyInThreadRaw === "auto"
+      ? replyInThreadRaw
+      : undefined;
 
   return {
     appId,
@@ -338,6 +361,8 @@ function resolveFeishuOptions(
     ...(webhookPath ? { webhookPath } : {}),
     ...(defaultReceiveId ? { defaultReceiveId } : {}),
     ...(receiveIdType ? { receiveIdType } : {}),
+    ...(outboundImages !== undefined ? { outboundImages } : {}),
+    ...(replyInThreadMode ? { replyInThreadMode } : {}),
   };
 }
 
@@ -402,6 +427,11 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
 
   const telegramOpts = resolveTelegramOptions(options.telegram);
   const feishuOpts = resolveFeishuOptions(options.feishu);
+  const resolvedDialogueCardMode =
+    feishuOpts?.dialogueCardMode ??
+    (process.env.PA_DAEMON_DIALOGUE_CARD_DEFAULT === "1"
+      ? process.env.PA_FEISHU_DIALOGUE_CARD !== "0"
+      : undefined);
 
   const telegram = telegramOpts
     ? new TelegramAdapter({
@@ -433,6 +463,15 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
         receiveIdType: feishuOpts.receiveIdType,
         apiBaseUrl: feishuOpts.apiBaseUrl,
         mediaDir: path.join(dataDir, "feishu-media"),
+        ...(feishuOpts.outboundImages !== undefined
+          ? { outboundImages: feishuOpts.outboundImages }
+          : {}),
+        ...(resolvedDialogueCardMode !== undefined
+          ? { dialogueCardMode: resolvedDialogueCardMode }
+          : {}),
+        ...(feishuOpts.replyInThreadMode !== undefined
+          ? { replyInThreadMode: feishuOpts.replyInThreadMode }
+          : {}),
         wsClientFactory: feishuOpts.wsClientFactory,
         onError: (ctx, err) => {
           log(`feishu error (${ctx}): ${err instanceof Error ? err.message : String(err)}`);
@@ -448,6 +487,7 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
     wakeMode: WaveWakeMode;
     taskIds: string[];
     specs: WorkerTaskSpec[];
+    epoch?: number;
   }
   interface WaveCompletionMeta {
     waveId: string;
@@ -457,6 +497,7 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
   interface WorkerCompletionOptions {
     consumedTaskIds?: string[];
     waveMeta?: WaveCompletionMeta;
+    expectedEpoch?: number;
   }
   type HerdrRoleMeta = {
     herdrAgent?: HerdrAgentKind;
@@ -466,6 +507,8 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
   type WorkerCompletionUpdateWithWave = WorkerCompletionUpdate & {
     waveIndex?: number;
     worktree?: ReceiptWorktreeSummary;
+    telemetry?: TelemetrySummary;
+    images?: CardImage[];
   } & HerdrRoleMeta;
   const enrichHerdrEvent = <T extends { taskId: string; workerKind: string } & HerdrRoleMeta>(
     event: T,
@@ -496,23 +539,50 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
   };
   type ThinRouterOptionsWithWave = ConstructorParameters<typeof ThinRouter>[0] & {
     onWaveDispatched?: (info: WaveDispatchedInfo) => void;
+    onTaskDispatched?: (
+      record: Parameters<
+        NonNullable<ConstructorParameters<typeof ThinRouter>[0]["onTaskDispatched"]>
+      >[0],
+      spec: WorkerTaskSpec,
+      epoch?: number | { epoch?: number },
+    ) => void;
   };
   type ThinRouterWithWaveCompletion = {
     handleWorkerCompletion: (
       updates: WorkerCompletionUpdate[],
       options?: WorkerCompletionOptions,
-    ) => ReturnType<ThinRouter["handleWorkerCompletion"]>;
+    ) => Promise<Awaited<ReturnType<ThinRouter["handleWorkerCompletion"]>> | null>;
+  };
+
+  const getRouterEpoch = (routerInstance: unknown): number | undefined => {
+    if (!routerInstance || typeof routerInstance !== "object") {
+      return undefined;
+    }
+    if (
+      "getAsyncDeliveryEpoch" in routerInstance &&
+      typeof (routerInstance as { getAsyncDeliveryEpoch?: unknown }).getAsyncDeliveryEpoch ===
+        "function"
+    ) {
+      const value = (
+        routerInstance as { getAsyncDeliveryEpoch: () => unknown }
+      ).getAsyncDeliveryEpoch();
+      return typeof value === "number" ? value : undefined;
+    }
+    return undefined;
   };
 
   const MAX_SETTLED_WAVES = 200;
   const taskReplyTargets = new Map<string, ReplyTarget>();
-  const taskFeishuTargets = new Map<string, string>();
+  const taskFeishuTargets = new Map<string, FeishuTargetContext>();
+  const taskEpochs = new Map<string, number>();
   const waveReplyTargets = new Map<string, ReplyTarget>();
-  const waveFeishuTargets = new Map<string, string>();
+  const waveFeishuTargets = new Map<string, FeishuTargetContext>();
+  const waveEpochs = new Map<string, number>();
   const waveUpdates = new Map<string, Map<string, WorkerCompletionUpdateWithWave>>();
   const waveTaskIdHistory = new Map<string, Set<string>>();
   const settledWaveIds = new Set<string>();
   const dispatchedSpecs = new Map<string, WorkerTaskSpec>();
+  let routerRef: ThinRouter | undefined;
 
   const markWaveSettled = (waveId: string): void => {
     if (settledWaveIds.has(waveId)) {
@@ -559,7 +629,7 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
 
   interface InboundContext {
     reply: ReplyTarget;
-    feishuReceiveId?: string;
+    feishuTarget?: FeishuTargetContext;
     boundTaskIds: Set<string>;
   }
   let activeInboundContext: InboundContext | null = null;
@@ -587,16 +657,17 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
       ? new TaskProgressTracker({
           headlessInitialDelayMs: 1200,
           sendCard: async (card, taskId) => {
-            const target =
-              (taskId
-                ? (waveFeishuTargets.get(taskId) ?? taskFeishuTargets.get(taskId))
-                : undefined) ??
-              feishu.getLastReceiveId() ??
-              feishuOpts?.defaultReceiveId;
-            if (!target) {
+            const boundTarget = taskId
+              ? (waveFeishuTargets.get(taskId) ?? taskFeishuTargets.get(taskId))
+              : undefined;
+            if (boundTarget) {
+              return feishu.sendCardWithId(card, boundTarget.receiveId, boundTarget);
+            }
+            const fallbackReceiveId = feishu.getLastReceiveId() ?? feishuOpts?.defaultReceiveId;
+            if (!fallbackReceiveId) {
               return undefined;
             }
-            return feishu.sendCardWithId(card, target);
+            return feishu.sendCardWithId(card, fallbackReceiveId);
           },
           updateCard: async (messageId, card) => {
             await feishu.updateCard(messageId, card);
@@ -683,6 +754,10 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
       dreamScheduler?.recordUserActivity();
     },
     onWaveDispatched: (info) => {
+      const epoch = info.epoch ?? getRouterEpoch(routerRef);
+      if (epoch !== undefined) {
+        waveEpochs.set(info.waveId, epoch);
+      }
       progressTracker?.registerWave(info.waveId, {
         ...(info.goal ? { goal: info.goal } : {}),
         taskIds: info.taskIds,
@@ -690,27 +765,39 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
       });
       for (const taskId of info.taskIds) {
         recordWaveTaskHistory(info.waveId, taskId);
+        if (epoch !== undefined) {
+          taskEpochs.set(taskId, epoch);
+        }
       }
       if (activeInboundContext) {
         if (!settledWaveIds.has(info.waveId)) {
           waveReplyTargets.set(info.waveId, activeInboundContext.reply);
-          if (activeInboundContext.feishuReceiveId) {
-            waveFeishuTargets.set(info.waveId, activeInboundContext.feishuReceiveId);
+          if (activeInboundContext.feishuTarget) {
+            waveFeishuTargets.set(info.waveId, activeInboundContext.feishuTarget);
           }
         }
         for (const taskId of info.taskIds) {
           activeInboundContext.boundTaskIds.add(taskId);
           taskReplyTargets.set(taskId, activeInboundContext.reply);
-          if (activeInboundContext.feishuReceiveId) {
-            taskFeishuTargets.set(taskId, activeInboundContext.feishuReceiveId);
+          if (activeInboundContext.feishuTarget) {
+            taskFeishuTargets.set(taskId, activeInboundContext.feishuTarget);
           }
         }
       }
     },
-    onTaskDispatched: (record, spec) => {
+    onTaskDispatched: (record, spec, epochOrMeta) => {
       dispatchedSpecs.set(record.taskId, spec);
+      const callbackEpoch = typeof epochOrMeta === "number" ? epochOrMeta : epochOrMeta?.epoch;
+      const epoch =
+        callbackEpoch ?? (record as { epoch?: number }).epoch ?? getRouterEpoch(routerRef);
+      if (epoch !== undefined) {
+        taskEpochs.set(record.taskId, epoch);
+      }
       const waveId = spec.waveId ?? record.waveId;
       if (waveId) {
+        if (epoch !== undefined && !waveEpochs.has(waveId)) {
+          waveEpochs.set(waveId, epoch);
+        }
         const waveRecord = supervisor.getWave(waveId);
         progressTracker?.registerWave(waveId, {
           ...(waveRecord?.goal ? { goal: waveRecord.goal } : { goal: spec.goal }),
@@ -724,13 +811,13 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
       if (activeInboundContext) {
         activeInboundContext.boundTaskIds.add(record.taskId);
         taskReplyTargets.set(record.taskId, activeInboundContext.reply);
-        if (activeInboundContext.feishuReceiveId) {
-          taskFeishuTargets.set(record.taskId, activeInboundContext.feishuReceiveId);
+        if (activeInboundContext.feishuTarget) {
+          taskFeishuTargets.set(record.taskId, activeInboundContext.feishuTarget);
         }
         if (waveId && !settledWaveIds.has(waveId)) {
           waveReplyTargets.set(waveId, activeInboundContext.reply);
-          if (activeInboundContext.feishuReceiveId) {
-            waveFeishuTargets.set(waveId, activeInboundContext.feishuReceiveId);
+          if (activeInboundContext.feishuTarget) {
+            waveFeishuTargets.set(waveId, activeInboundContext.feishuTarget);
           }
         }
       }
@@ -744,12 +831,19 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
           router.calm.shouldSurfaceBackgroundEvent({ kind: "need_input_auto" }).surface
         ) {
           const waveId = supervisor.getTask(card.taskId)?.waveId;
-          void broadcastToIm(withBatchHint(card, waveId));
+          const targetReply =
+            taskReplyTargets.get(card.taskId) ??
+            (waveId ? waveReplyTargets.get(waveId) : undefined) ??
+            broadcastToIm;
+          void targetReply(withBatchHint(card, waveId)).catch((err) => {
+            log(`need_input card send error: ${err instanceof Error ? err.message : String(err)}`);
+          });
         }
       }
     },
   };
   const router = new ThinRouter(routerOptions);
+  routerRef = router;
 
   async function deliverWorkerCompletionBatch(
     sendFn: ReplyTarget,
@@ -775,6 +869,10 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
         batch,
         completionOptions,
       );
+      if (result === null) {
+        // Stale session epoch (e.g. after /new) — silently skip fallback cards.
+        return;
+      }
       if (!result?.reply.trim()) {
         await sendFallback();
         return;
@@ -797,11 +895,35 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
     }
   }
 
+  const flushBatchByEpoch = async (
+    target: ReplyTarget,
+    updates: WorkerCompletionUpdate[],
+  ): Promise<void> => {
+    const groups = new Map<number | undefined, WorkerCompletionUpdate[]>();
+    for (const update of updates) {
+      const epoch = taskEpochs.get(update.taskId);
+      taskEpochs.delete(update.taskId);
+      const list = groups.get(epoch);
+      if (list) {
+        list.push(update);
+      } else {
+        groups.set(epoch, [update]);
+      }
+    }
+    for (const [epoch, groupUpdates] of groups) {
+      await deliverWorkerCompletionBatch(
+        target,
+        groupUpdates,
+        epoch !== undefined ? { expectedEpoch: epoch } : undefined,
+      );
+    }
+  };
+
   const completionCoalescer = createWorkerCompletionCoalescer<ReplyTarget>({
     coalesceMs: options.workerCompletionCoalesceMs,
     onFlush: async (target, batch) => {
       if (target !== broadcastToIm) {
-        await deliverWorkerCompletionBatch(target, batch);
+        await flushBatchByEpoch(target, batch);
         return;
       }
       // Late-bind targets in case a fast worker exited before handleMessage/rework recorded its reply fn.
@@ -820,7 +942,7 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
         }
       }
       for (const [resolvedTarget, updates] of grouped) {
-        await deliverWorkerCompletionBatch(resolvedTarget, updates);
+        await flushBatchByEpoch(resolvedTarget, updates);
       }
     },
   });
@@ -995,7 +1117,7 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
   async function handleInboundMessage(
     message: ChannelInboundMessage,
     reply: (card: LayeredCard) => Promise<void>,
-    meta?: { feishuReceiveId?: string },
+    meta?: { feishuReceiveId?: string; feishuTarget?: FeishuTargetContext },
   ): Promise<void> {
     dreamScheduler.recordUserActivity();
     const line = message.text.trim();
@@ -1005,12 +1127,35 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
     }
 
     const feishuReceiveId =
+      meta?.feishuTarget?.receiveId ??
       meta?.feishuReceiveId ??
       (message.channel === "feishu"
         ? feishuOpts?.receiveIdType === "open_id" && message.senderId !== "unknown"
           ? message.senderId
           : (extractFeishuChatId(message) ??
             (message.senderId !== "unknown" ? message.senderId : undefined))
+        : undefined);
+    const metaMessageId =
+      typeof message.metadata?.messageId === "string" && message.metadata.messageId.length > 0
+        ? message.metadata.messageId
+        : undefined;
+    const metaRootId =
+      typeof message.metadata?.rootId === "string" && message.metadata.rootId.length > 0
+        ? message.metadata.rootId
+        : undefined;
+    const metaChatType =
+      typeof message.metadata?.chatType === "string" && message.metadata.chatType.length > 0
+        ? message.metadata.chatType
+        : undefined;
+    const feishuTarget: FeishuTargetContext | undefined =
+      meta?.feishuTarget ??
+      (feishuReceiveId
+        ? {
+            receiveId: feishuReceiveId,
+            ...(metaMessageId ? { replyToMessageId: metaMessageId } : {}),
+            ...(metaRootId ? { rootId: metaRootId } : {}),
+            ...(metaChatType ? { chatType: metaChatType } : {}),
+          }
         : undefined);
 
     const sendReply = async (card: LayeredCard): Promise<void> => {
@@ -1020,7 +1165,7 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
 
     if (line.startsWith("/approve ") || line.startsWith("/deny ")) {
       const isApprove = line.startsWith("/approve ");
-      const taskId = line.slice(isApprove ? "/approve ".length : "/deny ".length).trim();
+      const taskId = parseAgentRef(line.slice(isApprove ? "/approve ".length : "/deny ".length));
       if (!taskId) {
         await sendReply(
           makeSystemCard("Usage", isApprove ? "/approve <taskId>" : "/deny <taskId>"),
@@ -1055,7 +1200,7 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
     if (line === "/resume" || line.startsWith("/resume ")) {
       const rest = line.slice("/resume".length).trim();
       const match = /^(\S+)(?:\s+([\s\S]+))?$/.exec(rest);
-      const taskId = match?.[1] ?? "";
+      const taskId = parseAgentRef(match?.[1] ?? "");
       const answer = match?.[2]?.trim() ?? "";
       if (!taskId) {
         await sendReply(makeSystemCard("Usage", "/resume <taskId> [answer...]"));
@@ -1093,7 +1238,7 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
     if (line === "/msg" || line.startsWith("/msg ")) {
       const rest = line.slice("/msg".length).trim();
       const match = /^(\S+)\s+([\s\S]+)$/.exec(rest);
-      const taskId = match?.[1] ?? "";
+      const taskId = parseAgentRef(match?.[1] ?? "");
       const text = match?.[2]?.trim() ?? "";
       if (!taskId || !text) {
         await sendReply(makeSystemCard("Usage", "/msg <taskId> <text>"));
@@ -1123,7 +1268,7 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
     }
 
     if (line === "/inspect" || line.startsWith("/inspect ")) {
-      const taskId = line.slice("/inspect".length).trim();
+      const taskId = parseAgentRef(line.slice("/inspect".length));
       if (!taskId) {
         await sendReply(makeSystemCard("Usage", "/inspect <taskId>"));
         return;
@@ -1483,7 +1628,7 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
     }
 
     if (line === "/discard" || line.startsWith("/discard ")) {
-      const taskId = line.slice("/discard".length).trim();
+      const taskId = parseAgentRef(line.slice("/discard".length));
       if (!taskId) {
         await sendReply(makeSystemCard("Usage", "/discard <taskId>"));
         return;
@@ -1535,8 +1680,12 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
       }
       dispatchedSpecs.set(record.taskId, { ...parsed.spec, taskId: record.taskId });
       taskReplyTargets.set(record.taskId, reply);
-      if (feishuReceiveId) {
-        taskFeishuTargets.set(record.taskId, feishuReceiveId);
+      if (feishuTarget) {
+        taskFeishuTargets.set(record.taskId, feishuTarget);
+      }
+      const dispatchEpoch = getRouterEpoch(router);
+      if (dispatchEpoch !== undefined && !taskEpochs.has(record.taskId)) {
+        taskEpochs.set(record.taskId, dispatchEpoch);
       }
       await sendReply(
         LayeredCardSchema.parse({
@@ -1567,7 +1716,7 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
       const boundTaskIds = new Set<string>();
       const ctx: InboundContext = {
         reply,
-        ...(feishuReceiveId ? { feishuReceiveId } : {}),
+        ...(feishuTarget ? { feishuTarget } : {}),
         boundTaskIds,
       };
       const result = await runOnRouterQueue(ctx, () =>
@@ -1577,16 +1726,16 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
         const waveId = supervisor.getTask(taskId)?.waveId;
         if (waveId && !waveReplyTargets.has(waveId) && !settledWaveIds.has(waveId)) {
           waveReplyTargets.set(waveId, reply);
-          if (feishuReceiveId) {
-            waveFeishuTargets.set(waveId, feishuReceiveId);
+          if (feishuTarget) {
+            waveFeishuTargets.set(waveId, feishuTarget);
           }
         }
         if (boundTaskIds.has(taskId)) {
           continue;
         }
         taskReplyTargets.set(taskId, reply);
-        if (feishuReceiveId) {
-          taskFeishuTargets.set(taskId, feishuReceiveId);
+        if (feishuTarget) {
+          taskFeishuTargets.set(taskId, feishuTarget);
         }
       }
       for (const card of result.cards) {
@@ -1615,17 +1764,37 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
         feishuOpts?.receiveIdType === "open_id" && msg.senderId !== "unknown"
           ? msg.senderId
           : extractFeishuChatId(msg);
+      const messageId =
+        typeof msg.metadata?.messageId === "string" && msg.metadata.messageId.length > 0
+          ? msg.metadata.messageId
+          : undefined;
+      const rootId =
+        typeof msg.metadata?.rootId === "string" && msg.metadata.rootId.length > 0
+          ? msg.metadata.rootId
+          : undefined;
+      const chatType =
+        typeof msg.metadata?.chatType === "string" && msg.metadata.chatType.length > 0
+          ? msg.metadata.chatType
+          : undefined;
+      const feishuTarget: FeishuTargetContext | undefined = replyTarget
+        ? {
+            receiveId: replyTarget,
+            ...(messageId ? { replyToMessageId: messageId } : {}),
+            ...(rootId ? { rootId } : {}),
+            ...(chatType ? { chatType } : {}),
+          }
+        : undefined;
       log(`inbound channel=${msg.channel} len=${msg.text.length}`);
       await handleInboundMessage(
         msg,
         async (card) => {
           try {
-            await feishu.sendCard(card, replyTarget);
+            await feishu.sendCard(card, feishuTarget?.receiveId, feishuTarget);
           } catch (err) {
             log(`feishu sendCard error: ${err instanceof Error ? err.message : String(err)}`);
           }
         },
-        replyTarget ? { feishuReceiveId: replyTarget } : undefined,
+        feishuTarget ? { feishuReceiveId: feishuTarget.receiveId, feishuTarget } : undefined,
       );
     });
   }
@@ -1713,11 +1882,13 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
       progressTracker?.onWaveSettled(event);
 
       const replyTarget = waveReplyTargets.get(event.waveId) ?? broadcastToIm;
+      const waveEpoch = waveEpochs.get(event.waveId);
       const updatesMap = waveUpdates.get(event.waveId);
       const historyIds = waveTaskIdHistory.get(event.waveId);
 
       waveReplyTargets.delete(event.waveId);
       waveFeishuTargets.delete(event.waveId);
+      waveEpochs.delete(event.waveId);
       waveUpdates.delete(event.waveId);
       waveTaskIdHistory.delete(event.waveId);
 
@@ -1751,6 +1922,7 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
           task?.receipt?.herdrOverflowFrom ?? task?.herdrOverflowFrom;
         const fallbackHerdrOverflowReason =
           task?.receipt?.herdrOverflowReason ?? task?.herdrOverflowReason;
+        const fallbackMedia = extractMediaFromReceipt(task?.receipt);
         const fallbackUpdate: WorkerCompletionUpdateWithWave = {
           taskId,
           workerKind: task?.workerKind ?? "headless",
@@ -1767,6 +1939,10 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
             : {}),
           ...(task?.receipt?.fileTrails ? { fileTrails: task.receipt.fileTrails } : {}),
           ...(task?.receipt?.worktree ? { worktree: task.receipt.worktree } : {}),
+          ...(fallbackMedia.telemetry ? { telemetry: fallbackMedia.telemetry } : {}),
+          ...(fallbackMedia.images && fallbackMedia.images.length > 0
+            ? { images: fallbackMedia.images }
+            : {}),
           ...(fallbackHerdrAgent ? { herdrAgent: fallbackHerdrAgent } : {}),
           ...(fallbackHerdrOverflowFrom ? { herdrOverflowFrom: fallbackHerdrOverflowFrom } : {}),
           ...(fallbackHerdrOverflowReason
@@ -1796,7 +1972,11 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
       };
 
       if (canRunWorkerCompletionCallback()) {
-        void deliverWorkerCompletionBatch(replyTarget, batch, { consumedTaskIds, waveMeta });
+        void deliverWorkerCompletionBatch(replyTarget, batch, {
+          consumedTaskIds,
+          waveMeta,
+          ...(waveEpoch !== undefined ? { expectedEpoch: waveEpoch } : {}),
+        });
       } else {
         const lines = [
           event.goal ? `目标：${event.goal}` : undefined,
@@ -1907,8 +2087,9 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
         }
         return base;
       };
+      const exitMedia = extractMediaFromReceipt(event.receipt);
       if (event.workerKind !== "dreaming") {
-        progressTracker?.onExit(enrichedExitEvent, exitReason, event.receipt?.worktree);
+        progressTracker?.onExit(enrichedExitEvent, exitReason, event.receipt?.worktree, exitMedia);
       }
       router.recordSupervisorExit(event.taskId, outcome, {
         workerKind: event.workerKind,
@@ -1918,6 +2099,7 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
       if (event.workerKind === "dreaming") {
         taskReplyTargets.delete(event.taskId);
         taskFeishuTargets.delete(event.taskId);
+        taskEpochs.delete(event.taskId);
         const dreamRecord = findDreamRunFromExit(memory, event);
         if (dreamRecord) {
           const res = router.notifyDreamCompleted(dreamRecord);
@@ -1953,6 +2135,7 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
         }
         taskReplyTargets.delete(event.taskId);
         taskFeishuTargets.delete(event.taskId);
+        taskEpochs.delete(event.taskId);
       }
       if (isWaveAll && waveId && !isCancelledOrInterrupted) {
         // Record update immediately so a concurrent wave_settled never misses this task's receipt.
@@ -1985,6 +2168,7 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
             if (isReworking) {
               const originTarget = taskReplyTargets.get(event.taskId);
               const originFeishuTarget = taskFeishuTargets.get(event.taskId);
+              const originEpoch = taskEpochs.get(event.taskId);
               if (res.reworkTaskId) {
                 if (originTarget) {
                   taskReplyTargets.set(res.reworkTaskId, originTarget);
@@ -1993,6 +2177,10 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
                 if (originFeishuTarget) {
                   taskFeishuTargets.set(res.reworkTaskId, originFeishuTarget);
                   taskFeishuTargets.delete(event.taskId);
+                }
+                if (originEpoch !== undefined) {
+                  taskEpochs.set(res.reworkTaskId, originEpoch);
+                  taskEpochs.delete(event.taskId);
                 }
               }
               if (isWaveAll && waveId) {
@@ -2098,8 +2286,16 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
       event.type === "block"
         ? (event.waveId ?? supervisor.getTask(event.taskId)?.waveId)
         : undefined;
+    const blockReplyTarget =
+      event.type === "block"
+        ? (taskReplyTargets.get(event.taskId) ??
+          (blockWaveId ? waveReplyTargets.get(blockWaveId) : undefined) ??
+          broadcastToIm)
+        : broadcastToIm;
     for (const card of cards) {
-      void broadcastToIm(blockWaveId ? withBatchHint(card, blockWaveId) : card);
+      void blockReplyTarget(blockWaveId ? withBatchHint(card, blockWaveId) : card).catch((err) => {
+        log(`socket card send error: ${err instanceof Error ? err.message : String(err)}`);
+      });
     }
   });
   await socketClient.connect();
@@ -2142,8 +2338,10 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
       completionCoalescer.close();
       taskReplyTargets.clear();
       taskFeishuTargets.clear();
+      taskEpochs.clear();
       waveReplyTargets.clear();
       waveFeishuTargets.clear();
+      waveEpochs.clear();
       waveUpdates.clear();
       waveTaskIdHistory.clear();
       progressTracker?.close();
@@ -2189,15 +2387,27 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
 }
 
 export async function runDaemon(options: DaemonOptions = {}): Promise<DaemonRuntime> {
+  loadDotEnv(process.cwd());
   const logger = options.logger ?? ((msg: string) => console.log(`[pa-daemon] ${msg}`));
-  const runtime = await createDaemonRuntime({
-    enableDreamScheduler: true,
-    enableCronScheduler: true,
-    startImAdapters: true,
-    ...options,
-    repoRoot: options.repoRoot ?? (process.env.PA_REPO_ROOT?.trim() || process.cwd()),
-    logger,
-  });
+  const prevDialogueCardDefault = process.env.PA_DAEMON_DIALOGUE_CARD_DEFAULT;
+  process.env.PA_DAEMON_DIALOGUE_CARD_DEFAULT = "1";
+  let runtime: DaemonRuntime;
+  try {
+    runtime = await createDaemonRuntime({
+      enableDreamScheduler: true,
+      enableCronScheduler: true,
+      startImAdapters: true,
+      ...options,
+      repoRoot: options.repoRoot ?? (process.env.PA_REPO_ROOT?.trim() || process.cwd()),
+      logger,
+    });
+  } finally {
+    if (prevDialogueCardDefault === undefined) {
+      delete process.env.PA_DAEMON_DIALOGUE_CARD_DEFAULT;
+    } else {
+      process.env.PA_DAEMON_DIALOGUE_CARD_DEFAULT = prevDialogueCardDefault;
+    }
+  }
 
   const webhookSummary = runtime.webhookAddress
     ? `listening on ${runtime.webhookAddress.host}:${runtime.webhookAddress.port}`

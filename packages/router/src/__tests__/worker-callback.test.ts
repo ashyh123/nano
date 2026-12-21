@@ -6,6 +6,7 @@ import { MemoryStore } from "@pa/memory";
 import type { LayeredCard } from "@pa/protocol";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
+  formatWorkerCompletionPrompt,
   PiRouterModelBackend,
   type RouterModelBackend,
   type RouterTurnContext,
@@ -381,5 +382,166 @@ describe("ThinRouter.handleWorkerCompletion", () => {
       "message_worker",
       "dream_status",
     ]);
+  });
+
+  it("passes deduplicated local screenshot images (max 4, ignoring http URLs) and telemetry onto dialogue card", async () => {
+    const routerTelemetry = {
+      durationMs: 420,
+      model: "deepseek-flash",
+      inputTokens: 500,
+      outputTokens: 80,
+      toolCalls: 0,
+    };
+    const workerTelemetry = {
+      durationMs: 9100,
+      model: "codex-1",
+      inputTokens: 4000,
+      outputTokens: 600,
+      toolCalls: 5,
+    };
+
+    let useRouterTelemetry = false;
+    const backend: RouterModelBackend = {
+      async runTurn() {
+        return useRouterTelemetry
+          ? { text: "已完成并附截图", telemetry: routerTelemetry }
+          : { text: "已完成并附截图" };
+      },
+    };
+
+    const router = new ThinRouter({ memory, backend });
+    const single = await router.handleWorkerCompletion([
+      {
+        taskId: "task-media-1",
+        workerKind: "sedna",
+        outcome: "completed",
+        summary: "Captured screenshots",
+        telemetry: workerTelemetry,
+        images: [{ localPath: "/tmp/shot-1.png", alt: "first" }],
+        artifacts: [
+          "https://example.com/ignored.png",
+          { kind: "url", location: "http://example.com/ignored2.jpg", description: "http" },
+          { kind: "screenshot", location: "/tmp/shot-1.png", description: "duplicate" },
+          { kind: "screenshot", location: "/tmp/shot-2", description: "no ext screenshot" },
+          "/tmp/shot-3.jpg",
+          { kind: "file", location: "/tmp/shot-4.webp", description: "webp file" },
+          "/tmp/shot-5.jpeg",
+          "/tmp/notes.md",
+        ],
+      },
+    ]);
+
+    expect(single?.cards[0]?.kind).toBe("dialogue");
+    expect(single?.cards[0]?.telemetry).toEqual(workerTelemetry);
+    expect(single?.cards[0]?.images).toEqual([
+      { localPath: "/tmp/shot-1.png", alt: "first" },
+      { localPath: "/tmp/shot-2", alt: "no ext screenshot" },
+      { localPath: "/tmp/shot-3.jpg" },
+      { localPath: "/tmp/shot-4.webp", alt: "webp file" },
+    ]);
+
+    useRouterTelemetry = true;
+    const withRouterTelemetry = await router.handleWorkerCompletion([
+      {
+        taskId: "task-media-2",
+        workerKind: "pi",
+        outcome: "completed",
+        summary: "Done without images",
+        telemetry: workerTelemetry,
+        artifacts: ["https://example.com/only-url.png", "reports/out.md"],
+      },
+    ]);
+
+    expect(withRouterTelemetry?.cards[0]?.telemetry).toEqual(routerTelemetry);
+    expect(withRouterTelemetry?.cards[0]?.images).toBeUndefined();
+  });
+
+  it("drops stale callbacks when expectedEpoch does not match after newSession() and clears pending updates", async () => {
+    const seenMessages: string[] = [];
+    let releaseFirstTurn!: () => void;
+
+    const backend: RouterModelBackend = {
+      async runTurn(ctx) {
+        seenMessages.push(ctx.userMessage);
+        if (ctx.userMessage === "active-turn") {
+          await new Promise<void>((resolve) => {
+            releaseFirstTurn = resolve;
+          });
+          return { text: "first" };
+        }
+        return { text: "fresh" };
+      },
+    };
+
+    const router = new ThinRouter({ memory, backend });
+    const oldEpoch = router.getAsyncDeliveryEpoch();
+    expect(oldEpoch).toBe(0);
+
+    // Queue a stale callback while a turn is active, then rotate session before it runs.
+    const activeTurn = router.handleMessage("active-turn");
+    await vi.waitFor(() => {
+      expect(seenMessages).toEqual(["active-turn"]);
+    });
+    router.recordSupervisorExit("task-stale-queued", "completed", {
+      workerKind: "pi",
+      reason: "old session task",
+    });
+    const staleQueued = router.handleWorkerCompletion(
+      [
+        {
+          taskId: "task-stale-queued",
+          workerKind: "pi",
+          outcome: "completed",
+          summary: "Old summary",
+        },
+      ],
+      { expectedEpoch: oldEpoch },
+    );
+
+    await router.newSession();
+    expect(router.getAsyncDeliveryEpoch()).toBe(oldEpoch + 1);
+    releaseFirstTurn();
+
+    const [, queuedResult] = await Promise.all([activeTurn, staleQueued]);
+    expect(queuedResult).toBeNull();
+
+    // Direct call with old epoch after newSession() returns null and clears consumed/pending IDs.
+    router.recordSupervisorExit("task-stale-direct", "completed", {
+      workerKind: "headless",
+      reason: "stale direct",
+    });
+    router.recordSupervisorExit("task-stale-rework", "failed", {
+      workerKind: "headless",
+      reason: "stale consumed",
+    });
+    const directStaleResult = await router.handleWorkerCompletion(
+      [
+        {
+          taskId: "task-stale-direct",
+          workerKind: "headless",
+          outcome: "completed",
+          summary: "Should be dropped",
+        },
+      ],
+      { expectedEpoch: oldEpoch, consumedTaskIds: ["task-stale-rework"] },
+    );
+    expect(directStaleResult).toBeNull();
+
+    // Next turn in new session is completely clean.
+    const freshTurn = await router.handleMessage("hello new session");
+    expect(freshTurn.reply).toBe("fresh");
+    expect(seenMessages).toEqual(["active-turn", "hello new session"]);
+  });
+
+  it("includes inspect_worker agent://<taskId> pointer in truncation notice", () => {
+    const prompt = formatWorkerCompletionPrompt([
+      {
+        taskId: "task-big-1",
+        workerKind: "pi",
+        outcome: "completed",
+        summary: "x".repeat(20_000),
+      },
+    ]);
+    expect(prompt).toContain('inspect_worker("agent://task-big-1")');
   });
 });

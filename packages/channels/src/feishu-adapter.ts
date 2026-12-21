@@ -3,7 +3,12 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { EventDispatcher, LoggerLevel, WSClient } from "@larksuiteoapi/node-sdk";
-import type { CardKind, LayeredCard } from "@pa/protocol";
+import {
+  type CardKind,
+  type LayeredCard,
+  parseAgentRef,
+  type TelemetrySummary,
+} from "@pa/protocol";
 import type { RouterImageAttachment } from "@pa/router";
 import { z } from "zod";
 import {
@@ -20,6 +25,9 @@ const DEFAULT_TOKEN_EXPIRE_SECONDS = 7200;
 const DEFAULT_FEISHU_MEDIA_DIR = path.join(os.tmpdir(), "pa-feishu-media");
 const MAX_FEISHU_IMAGE_BYTES = 10 * 1024 * 1024;
 const MAX_FEISHU_POST_IMAGES = 5;
+const MAX_FEISHU_OUTBOUND_IMAGES = 4;
+const MAX_FEISHU_UPLOAD_CACHE_SIZE = 100;
+const UNREPLIABLE_FEISHU_ERROR_CODES = new Set([230001, 230011]);
 const DEFAULT_FEISHU_IMAGE_PROMPT = "（用户发送了一张图片，请结合图片内容回复或处理）";
 
 const FEISHU_HEADER_TEMPLATES: Record<CardKind, string> = {
@@ -46,6 +54,16 @@ const FeishuApiResponseSchema = z.object({
     .optional(),
 });
 
+const FeishuImageUploadResponseSchema = z.object({
+  code: z.number(),
+  msg: z.string().optional(),
+  data: z
+    .object({
+      image_key: z.string().min(1).optional(),
+    })
+    .optional(),
+});
+
 const FeishuTextContentSchema = z.object({
   text: z.string(),
 });
@@ -64,6 +82,9 @@ const FeishuMessageBodySchema = z.object({
   message_id: z.string().min(1),
   chat_id: z.string().nullish(),
   chat_type: z.string().nullish(),
+  root_id: z.string().nullish(),
+  parent_id: z.string().nullish(),
+  thread_id: z.string().nullish(),
   message_type: z.string(),
   content: z.string(),
   create_time: z.union([z.string(), z.number()]).nullish(),
@@ -167,6 +188,18 @@ const FeishuSdkCardActionDataSchema = z.object({
 
 export type FeishuReceiveIdType = "chat_id" | "open_id";
 export type FeishuConnectionMode = NonNullable<FeishuAdapterConfig["connectionMode"]>;
+export type FeishuReplyInThreadMode = "auto" | "always" | "off";
+
+export interface FeishuReplyOptions {
+  replyToMessageId?: string;
+  rootId?: string;
+  chatType?: string;
+}
+
+export interface FeishuImageUploadResult {
+  imageKey?: string;
+  fallbackNote?: string;
+}
 
 export interface FeishuWsClientLike {
   start(params: { eventDispatcher: EventDispatcher }): Promise<void>;
@@ -187,6 +220,9 @@ export interface FeishuAdapterOptions {
   receiveIdType?: FeishuReceiveIdType;
   apiBaseUrl?: string;
   mediaDir?: string;
+  outboundImages?: boolean;
+  dialogueCardMode?: boolean;
+  replyInThreadMode?: FeishuReplyInThreadMode;
   wsClientFactory?: FeishuWsClientFactory;
   onError?: (context: string, err: unknown) => void;
   logger?: (message: string) => void;
@@ -404,6 +440,128 @@ function deriveImageMimeAndExt(contentTypeHeader: string | null): {
   return { mimeType, ext: "png" };
 }
 
+function guessImageMimeTypeFromPath(filePath: string): string {
+  const ext = path.extname(filePath).toLowerCase();
+  switch (ext) {
+    case ".jpg":
+    case ".jpeg":
+      return "image/jpeg";
+    case ".webp":
+      return "image/webp";
+    case ".gif":
+      return "image/gif";
+    case ".png":
+      return "image/png";
+    default:
+      return "application/octet-stream";
+  }
+}
+
+function parseReplyInThreadMode(raw: string | undefined): FeishuReplyInThreadMode {
+  const normalized = raw?.trim().toLowerCase();
+  if (normalized === "always" || normalized === "off" || normalized === "auto") {
+    return normalized;
+  }
+  return "auto";
+}
+
+function formatTelemetryDuration(durationMs: number): string {
+  const safeMs = Math.max(0, Number.isFinite(durationMs) ? durationMs : 0);
+  if (safeMs < 1000) {
+    return `${Math.round(safeMs)}ms`;
+  }
+  const totalSeconds = Math.round(safeMs / 1000);
+  if (totalSeconds < 60) {
+    return `${totalSeconds}s`;
+  }
+  const minutes = Math.floor(totalSeconds / 60);
+  const seconds = totalSeconds % 60;
+  return seconds === 0 ? `${minutes}m` : `${minutes}m${seconds}s`;
+}
+
+function formatCompactTokens(value: number): string {
+  const safe = Math.max(0, Number.isFinite(value) ? value : 0);
+  if (safe >= 1_000_000) {
+    return `${(safe / 1_000_000).toFixed(1)}M`;
+  }
+  if (safe >= 1_000) {
+    return safe >= 10_000 ? `${Math.round(safe / 1_000)}k` : `${(safe / 1_000).toFixed(1)}k`;
+  }
+  return `${Math.round(safe)}`;
+}
+
+function formatShortTaskTag(taskId: string): string {
+  const cleaned = parseAgentRef(taskId);
+  if (!cleaned) {
+    return "";
+  }
+  const segments = cleaned.split("-").filter(Boolean);
+  const tail = segments.length > 1 ? (segments[segments.length - 1] ?? cleaned) : cleaned;
+  const suffix = tail.length > 8 ? tail.slice(-6) : tail;
+  return `#${suffix}`;
+}
+
+/**
+ * Formats a compact gray-text telemetry footer for Feishu interactive card `note` elements.
+ * Example: `53s · gemini-4-hydrogen (medium) · ↑164k ↓2.0k · ctx 156k/1.0M · tools 5 · #f77`
+ * Automatically omits missing optional fields.
+ */
+export function formatTelemetryFooter(telemetry: TelemetrySummary, taskId?: string): string {
+  const parts: string[] = [];
+
+  if (typeof telemetry.durationMs === "number" && Number.isFinite(telemetry.durationMs)) {
+    parts.push(formatTelemetryDuration(telemetry.durationMs));
+  }
+
+  const model = telemetry.model?.trim();
+  const thinking = telemetry.thinkingLevel?.trim();
+  if (model && thinking) {
+    parts.push(`${model} (${thinking})`);
+  } else if (model) {
+    parts.push(model);
+  } else if (thinking) {
+    parts.push(`(${thinking})`);
+  }
+
+  const tokenParts: string[] = [];
+  if (typeof telemetry.inputTokens === "number" && Number.isFinite(telemetry.inputTokens)) {
+    tokenParts.push(`↑${formatCompactTokens(telemetry.inputTokens)}`);
+  }
+  if (typeof telemetry.outputTokens === "number" && Number.isFinite(telemetry.outputTokens)) {
+    tokenParts.push(`↓${formatCompactTokens(telemetry.outputTokens)}`);
+  }
+  if (tokenParts.length > 0) {
+    parts.push(tokenParts.join(" "));
+  }
+
+  if (typeof telemetry.contextTokens === "number" && Number.isFinite(telemetry.contextTokens)) {
+    if (
+      typeof telemetry.contextWindow === "number" &&
+      Number.isFinite(telemetry.contextWindow) &&
+      telemetry.contextWindow > 0
+    ) {
+      parts.push(
+        `ctx ${formatCompactTokens(telemetry.contextTokens)}/${formatCompactTokens(telemetry.contextWindow)}`,
+      );
+    } else {
+      parts.push(`ctx ${formatCompactTokens(telemetry.contextTokens)}`);
+    }
+  }
+
+  if (typeof telemetry.toolCalls === "number" && Number.isFinite(telemetry.toolCalls)) {
+    parts.push(`tools ${telemetry.toolCalls}`);
+  }
+
+  if (taskId) {
+    const tag = formatShortTaskTag(taskId);
+    if (tag) {
+      parts.push(tag);
+    }
+  }
+
+  return parts.join(" · ");
+}
+
 function sanitizeMediaIdPart(value: string): string {
   return value.replace(/[^a-zA-Z0-9_-]/g, "_");
 }
@@ -488,7 +646,10 @@ export function sanitizeFeishuCardMarkdown(body: string): string {
 /**
  * Formats a `LayeredCard` as a Feishu interactive card payload.
  */
-export function formatFeishuInteractiveCard(card: LayeredCard): Record<string, unknown> {
+export function formatFeishuInteractiveCard(
+  card: LayeredCard,
+  options?: { imageNotes?: string[] },
+): Record<string, unknown> {
   const statusSuffix =
     card.status && !card.title.toLowerCase().includes(card.status.toLowerCase())
       ? ` (${card.status})`
@@ -497,11 +658,28 @@ export function formatFeishuInteractiveCard(card: LayeredCard): Record<string, u
 
   const elements: Record<string, unknown>[] = [];
   const cleanedBody = sanitizeFeishuCardMarkdown(card.body);
-  if (cleanedBody.length > 0) {
+  const imageNotes = (options?.imageNotes ?? []).map((n) => n.trim()).filter((n) => n.length > 0);
+  const combinedBody = [cleanedBody, ...imageNotes].filter((s) => s.length > 0).join("\n\n");
+  if (combinedBody.length > 0) {
     elements.push({
       tag: "markdown",
-      content: cleanedBody,
+      content: combinedBody,
     });
+  }
+
+  if (card.images && card.images.length > 0) {
+    for (const img of card.images.slice(0, MAX_FEISHU_OUTBOUND_IMAGES)) {
+      if (img.imageKey) {
+        elements.push({
+          tag: "img",
+          img_key: img.imageKey,
+          alt: {
+            tag: "plain_text",
+            content: img.alt?.trim() || "screenshot",
+          },
+        });
+      }
+    }
   }
 
   if (card.actions && card.actions.length > 0) {
@@ -519,6 +697,21 @@ export function formatFeishuInteractiveCard(card: LayeredCard): Record<string, u
         },
       })),
     });
+  }
+
+  if (card.telemetry) {
+    const footer = formatTelemetryFooter(card.telemetry, card.taskId);
+    if (footer.length > 0) {
+      elements.push({
+        tag: "note",
+        elements: [
+          {
+            tag: "plain_text",
+            content: footer,
+          },
+        ],
+      });
+    }
   }
 
   if (elements.length === 0) {
@@ -543,6 +736,8 @@ export function formatFeishuInteractiveCard(card: LayeredCard): Record<string, u
   };
 }
 
+export const buildFeishuInteractiveCard = formatFeishuInteractiveCard;
+
 /**
  * Feishu Open Platform adapter supporting official WebSocket Long Connection mode
  * and webhook event parsing, with cached `tenant_access_token` auth.
@@ -557,12 +752,16 @@ export class FeishuAdapter implements ChannelAdapter {
   private readonly receiveIdType: FeishuReceiveIdType;
   private readonly apiBaseUrl: string;
   private readonly mediaDir: string;
+  private readonly outboundImages: boolean;
+  private readonly dialogueCardMode?: boolean;
+  private readonly replyInThreadMode: FeishuReplyInThreadMode;
   private readonly wsClientFactory?: FeishuWsClientFactory;
   private readonly onError?: (context: string, err: unknown) => void;
   private readonly logger?: (message: string) => void;
   private readonly handlers: ChannelMessageHandler[] = [];
   private readonly seenMessageIds = new Set<string>();
   private readonly seenActionEventIds = new Set<string>();
+  private readonly uploadedImageCache = new Map<string, string>();
 
   private cachedToken: string | null = null;
   private tokenExpiresAtMs = 0;
@@ -579,6 +778,10 @@ export class FeishuAdapter implements ChannelAdapter {
     this.receiveIdType = options.receiveIdType ?? "chat_id";
     this.apiBaseUrl = (options.apiBaseUrl ?? DEFAULT_FEISHU_API_BASE_URL).replace(/\/+$/, "");
     this.mediaDir = options.mediaDir ?? DEFAULT_FEISHU_MEDIA_DIR;
+    this.outboundImages = options.outboundImages ?? process.env.PA_FEISHU_OUTBOUND_IMAGES !== "0";
+    this.dialogueCardMode = options.dialogueCardMode;
+    this.replyInThreadMode =
+      options.replyInThreadMode ?? parseReplyInThreadMode(process.env.PA_FEISHU_REPLY_IN_THREAD);
     this.wsClientFactory = options.wsClientFactory;
     this.onError = options.onError;
     this.logger = options.logger;
@@ -674,35 +877,177 @@ export class FeishuAdapter implements ChannelAdapter {
     return this.running;
   }
 
-  async sendCard(card: LayeredCard, receiveId?: string): Promise<void> {
-    await this.sendCardWithId(card, receiveId);
-  }
-
-  async sendCardWithId(card: LayeredCard, receiveId?: string): Promise<string | undefined> {
-    const targetReceiveId = receiveId ?? this.defaultReceiveId ?? this.lastReceiveId;
-    if (!targetReceiveId) {
-      throw new Error(
-        "FeishuAdapter.sendCard requires a receiveId, defaultReceiveId, or prior inbound chat",
-      );
+  /**
+   * Uploads a local image file to Feishu via `POST /open-apis/im/v1/images`
+   * with mtime-keyed LRU caching. Never throws; degrades to `fallbackNote`.
+   */
+  async uploadImage(localPath: string): Promise<FeishuImageUploadResult> {
+    if (!this.outboundImages) {
+      return { fallbackNote: `截图无法上传（已禁用出站图片）: ${localPath}` };
     }
 
-    const token = await this.getTenantAccessToken();
-    const sendAsPlainText =
-      card.kind === "dialogue" && (!card.actions || card.actions.length === 0);
-    const msgType = sendAsPlainText ? "text" : "interactive";
-    const payloadContent = sendAsPlainText
-      ? {
-          text:
-            formatFeishuPlainText(card.body) || formatFeishuPlainText(card.title) || "（空回复）",
-        }
-      : formatFeishuInteractiveCard(card);
-    const resolvedReceiveIdType: FeishuReceiveIdType = targetReceiveId.startsWith("ou_")
-      ? "open_id"
-      : targetReceiveId.startsWith("oc_")
-        ? "chat_id"
-        : this.receiveIdType;
-    const url = `${this.apiBaseUrl}/open-apis/im/v1/messages?receive_id_type=${encodeURIComponent(resolvedReceiveIdType)}`;
+    const resolvedPath = path.resolve(localPath);
+    let stat: fs.Stats;
+    try {
+      stat = fs.statSync(resolvedPath);
+    } catch {
+      return { fallbackNote: `截图无法上传（文件不存在）: ${localPath}` };
+    }
+    if (!stat.isFile()) {
+      return { fallbackNote: `截图无法上传（不是普通文件）: ${localPath}` };
+    }
+    if (stat.size <= 0) {
+      return { fallbackNote: `截图无法上传（文件为空）: ${localPath}` };
+    }
+    if (stat.size > MAX_FEISHU_IMAGE_BYTES) {
+      return { fallbackNote: `截图无法上传（超过 10MB 限制）: ${localPath}` };
+    }
 
+    const cacheKey = `${resolvedPath}:${stat.mtimeMs}`;
+    const cachedKey = this.uploadedImageCache.get(cacheKey);
+    if (cachedKey) {
+      this.uploadedImageCache.delete(cacheKey);
+      this.uploadedImageCache.set(cacheKey, cachedKey);
+      return { imageKey: cachedKey };
+    }
+
+    let bytes: Buffer;
+    try {
+      bytes = fs.readFileSync(resolvedPath);
+    } catch (err) {
+      const reason = this.redactSecret(err instanceof Error ? err.message : String(err));
+      return { fallbackNote: `截图无法上传（读取失败: ${reason}）: ${localPath}` };
+    }
+
+    try {
+      const token = await this.getTenantAccessToken();
+      const form = new FormData();
+      form.append("image_type", "message");
+      const mimeType = guessImageMimeTypeFromPath(resolvedPath);
+      form.append(
+        "image",
+        new Blob([new Uint8Array(bytes)], { type: mimeType }),
+        path.basename(resolvedPath),
+      );
+      const url = `${this.apiBaseUrl}/open-apis/im/v1/images`;
+      const response = await this.fetchImpl(url, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${token}`,
+        },
+        body: form,
+      });
+
+      const rawText = await response.text().catch(() => "");
+      let rawJson: unknown;
+      try {
+        rawJson = rawText ? JSON.parse(rawText) : null;
+      } catch {
+        rawJson = null;
+      }
+      const parsed = FeishuImageUploadResponseSchema.safeParse(rawJson);
+
+      if (!response.ok) {
+        const apiCode = parsed.success ? parsed.data.code : undefined;
+        if (response.status === 403 || apiCode === 99991672) {
+          return {
+            fallbackNote: `截图无法上传（HTTP ${response.status}${apiCode ? ` / ${apiCode}` : ""} 缺少飞书上传图片权限）: ${localPath}`,
+          };
+        }
+        const detail = parsed.success
+          ? (parsed.data.msg ?? `code ${parsed.data.code}`)
+          : `HTTP ${response.status}`;
+        return {
+          fallbackNote: `截图无法上传（${this.redactSecret(detail)}）: ${localPath}`,
+        };
+      }
+
+      if (!parsed.success || parsed.data.code !== 0 || !parsed.data.data?.image_key) {
+        const apiCode = parsed.success ? parsed.data.code : undefined;
+        if (apiCode === 99991672) {
+          return {
+            fallbackNote: `截图无法上传（99991672 缺少飞书上传图片权限）: ${localPath}`,
+          };
+        }
+        const reason = parsed.success
+          ? (parsed.data.msg ?? `code ${parsed.data.code}`)
+          : "invalid response";
+        return {
+          fallbackNote: `截图无法上传（${this.redactSecret(reason)}）: ${localPath}`,
+        };
+      }
+
+      const imageKey = parsed.data.data.image_key;
+      this.uploadedImageCache.set(cacheKey, imageKey);
+      while (this.uploadedImageCache.size > MAX_FEISHU_UPLOAD_CACHE_SIZE) {
+        const oldest = this.uploadedImageCache.keys().next().value;
+        if (oldest === undefined) {
+          break;
+        }
+        this.uploadedImageCache.delete(oldest);
+      }
+      return { imageKey };
+    } catch (err) {
+      const reason = this.redactSecret(err instanceof Error ? err.message : String(err));
+      return { fallbackNote: `截图无法上传（${reason}）: ${localPath}` };
+    }
+  }
+
+  private async resolveCardImages(
+    card: LayeredCard,
+  ): Promise<{ resolvedCard: LayeredCard; imageNotes: string[] }> {
+    if (!card.images || card.images.length === 0) {
+      return { resolvedCard: card, imageNotes: [] };
+    }
+    const imageNotes: string[] = [];
+    const resolvedImages: NonNullable<LayeredCard["images"]> = [];
+    for (const img of card.images.slice(0, MAX_FEISHU_OUTBOUND_IMAGES)) {
+      if (img.imageKey) {
+        resolvedImages.push(img);
+        continue;
+      }
+      if (img.localPath) {
+        const uploaded = await this.uploadImage(img.localPath);
+        if (uploaded.imageKey) {
+          resolvedImages.push({ ...img, imageKey: uploaded.imageKey });
+        } else if (uploaded.fallbackNote) {
+          imageNotes.push(uploaded.fallbackNote);
+        }
+      }
+    }
+    if (card.images.length > MAX_FEISHU_OUTBOUND_IMAGES) {
+      imageNotes.push(
+        `（注: 图片超出 ${MAX_FEISHU_OUTBOUND_IMAGES} 张上限，已省略 ${card.images.length - MAX_FEISHU_OUTBOUND_IMAGES} 张）`,
+      );
+    }
+    return {
+      resolvedCard: {
+        ...card,
+        images: resolvedImages,
+      },
+      imageNotes,
+    };
+  }
+
+  private shouldReplyInThread(replyOpts?: FeishuReplyOptions): string | undefined {
+    if (!replyOpts || this.replyInThreadMode === "off") {
+      return undefined;
+    }
+    const targetMsgId = replyOpts.rootId?.trim() || replyOpts.replyToMessageId?.trim();
+    if (!targetMsgId) {
+      return undefined;
+    }
+    if (this.replyInThreadMode === "always") {
+      return targetMsgId;
+    }
+    return replyOpts.chatType === "group" ? targetMsgId : undefined;
+  }
+
+  private async postMessagePayload(
+    url: string,
+    token: string,
+    body: Record<string, unknown>,
+  ): Promise<{ ok: true; messageId?: string } | { ok: false; unreplyable: boolean; error: Error }> {
     let response: Response;
     try {
       response = await this.fetchImpl(url, {
@@ -711,38 +1056,144 @@ export class FeishuAdapter implements ChannelAdapter {
           authorization: `Bearer ${token}`,
           "content-type": "application/json; charset=utf-8",
         },
-        body: JSON.stringify({
-          receive_id: targetReceiveId,
-          msg_type: msgType,
-          content: JSON.stringify(payloadContent),
-        }),
+        body: JSON.stringify(body),
       });
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
-      throw new Error(`Feishu sendCard request failed: ${this.redactSecret(message)}`);
+      return {
+        ok: false,
+        unreplyable: false,
+        error: new Error(`Feishu sendCard request failed: ${this.redactSecret(message)}`),
+      };
     }
 
-    if (!response.ok) {
-      throw await this.formatHttpError("Feishu sendCard", response);
-    }
-
+    const rawText = await response.text().catch(() => "");
     let rawJson: unknown;
     try {
-      rawJson = await response.json();
-    } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
-      throw new Error(`Feishu sendCard invalid JSON: ${this.redactSecret(message)}`);
+      rawJson = rawText ? JSON.parse(rawText) : null;
+    } catch {
+      rawJson = undefined;
+    }
+    const parsed = rawJson !== undefined ? FeishuApiResponseSchema.safeParse(rawJson) : null;
+    const apiCode = parsed?.success ? parsed.data.code : undefined;
+
+    if (!response.ok) {
+      const redacted = this.redactSecret(rawText).replace(/\s+/g, " ").trim();
+      const detail = redacted.length > 240 ? `${redacted.slice(0, 239)}…` : redacted;
+      const error = new Error(
+        detail.length > 0
+          ? `Feishu sendCard HTTP ${response.status}: ${detail}`
+          : `Feishu sendCard HTTP ${response.status}`,
+      );
+      const unreplyable =
+        response.status === 400 ||
+        (apiCode !== undefined && UNREPLIABLE_FEISHU_ERROR_CODES.has(apiCode));
+      return { ok: false, unreplyable, error };
     }
 
-    const parsed = FeishuApiResponseSchema.safeParse(rawJson);
-    if (!parsed.success || parsed.data.code !== 0) {
-      const reason = parsed.success
+    if (rawJson === undefined) {
+      return {
+        ok: false,
+        unreplyable: false,
+        error: new Error("Feishu sendCard invalid JSON: unexpected response body"),
+      };
+    }
+
+    if (!parsed?.success || parsed.data.code !== 0) {
+      const reason = parsed?.success
         ? (parsed.data.msg ?? `code ${parsed.data.code}`)
         : "invalid body";
-      throw new Error(`Feishu sendCard failed: ${this.redactSecret(reason)}`);
+      const unreplyable = apiCode !== undefined && UNREPLIABLE_FEISHU_ERROR_CODES.has(apiCode);
+      return {
+        ok: false,
+        unreplyable,
+        error: new Error(`Feishu sendCard failed: ${this.redactSecret(reason)}`),
+      };
     }
 
-    return parsed.data.data?.message_id;
+    return { ok: true, messageId: parsed.data.data?.message_id };
+  }
+
+  async sendCard(
+    card: LayeredCard,
+    receiveId?: string,
+    replyOpts?: FeishuReplyOptions,
+  ): Promise<void> {
+    await this.sendCardWithId(card, receiveId, replyOpts);
+  }
+
+  async sendCardWithId(
+    card: LayeredCard,
+    receiveId?: string,
+    replyOpts?: FeishuReplyOptions,
+  ): Promise<string | undefined> {
+    const threadTargetMsgId = this.shouldReplyInThread(replyOpts);
+    const targetReceiveId = receiveId ?? this.defaultReceiveId ?? this.lastReceiveId;
+    if (!targetReceiveId && !threadTargetMsgId) {
+      throw new Error(
+        "FeishuAdapter.sendCard requires a receiveId, defaultReceiveId, or prior inbound chat",
+      );
+    }
+
+    const hasRichCardContent =
+      Boolean(card.actions && card.actions.length > 0) ||
+      Boolean(card.images && card.images.length > 0) ||
+      Boolean(card.telemetry);
+    const sendAsPlainText =
+      card.kind === "dialogue" && !hasRichCardContent && this.dialogueCardMode !== true;
+    const msgType = sendAsPlainText ? "text" : "interactive";
+
+    let payloadContent: Record<string, unknown>;
+    if (sendAsPlainText) {
+      payloadContent = {
+        text: formatFeishuPlainText(card.body) || formatFeishuPlainText(card.title) || "（空回复）",
+      };
+    } else {
+      const { resolvedCard, imageNotes } = await this.resolveCardImages(card);
+      payloadContent = formatFeishuInteractiveCard(resolvedCard, { imageNotes });
+    }
+
+    const token = await this.getTenantAccessToken();
+    const contentJson = JSON.stringify(payloadContent);
+
+    if (threadTargetMsgId) {
+      const replyUrl = `${this.apiBaseUrl}/open-apis/im/v1/messages/${encodeURIComponent(threadTargetMsgId)}/reply`;
+      const replyResult = await this.postMessagePayload(replyUrl, token, {
+        msg_type: msgType,
+        content: contentJson,
+        reply_in_thread: true,
+      });
+      if (replyResult.ok) {
+        return replyResult.messageId;
+      }
+      if (!replyResult.unreplyable || !targetReceiveId) {
+        throw replyResult.error;
+      }
+      this.logInfo(
+        `[feishu] thread reply fallback to /messages target=${threadTargetMsgId}: ${replyResult.error.message}`,
+      );
+    }
+
+    if (!targetReceiveId) {
+      throw new Error(
+        "FeishuAdapter.sendCard requires a receiveId, defaultReceiveId, or prior inbound chat",
+      );
+    }
+    const resolvedReceiveIdType: FeishuReceiveIdType = targetReceiveId.startsWith("ou_")
+      ? "open_id"
+      : targetReceiveId.startsWith("oc_")
+        ? "chat_id"
+        : this.receiveIdType;
+    const url = `${this.apiBaseUrl}/open-apis/im/v1/messages?receive_id_type=${encodeURIComponent(resolvedReceiveIdType)}`;
+    const result = await this.postMessagePayload(url, token, {
+      receive_id: targetReceiveId,
+      msg_type: msgType,
+      content: contentJson,
+    });
+    if (!result.ok) {
+      throw result.error;
+    }
+    return result.messageId;
   }
 
   async updateCard(messageId: string, card: LayeredCard): Promise<void> {
@@ -750,6 +1201,7 @@ export class FeishuAdapter implements ChannelAdapter {
       throw new Error("FeishuAdapter.updateCard requires a messageId");
     }
 
+    const { resolvedCard, imageNotes } = await this.resolveCardImages(card);
     const token = await this.getTenantAccessToken();
     const url = `${this.apiBaseUrl}/open-apis/im/v1/messages/${encodeURIComponent(messageId)}`;
 
@@ -762,7 +1214,7 @@ export class FeishuAdapter implements ChannelAdapter {
           "content-type": "application/json; charset=utf-8",
         },
         body: JSON.stringify({
-          content: JSON.stringify(formatFeishuInteractiveCard(card)),
+          content: JSON.stringify(formatFeishuInteractiveCard(resolvedCard, { imageNotes })),
         }),
       });
     } catch (err) {
@@ -1074,6 +1526,9 @@ export class FeishuAdapter implements ChannelAdapter {
         ...(eventId ? { eventId } : {}),
         ...(message.chat_id ? { chatId: message.chat_id } : {}),
         ...(message.chat_type ? { chatType: message.chat_type } : {}),
+        ...(message.root_id ? { rootId: message.root_id } : {}),
+        ...(message.parent_id ? { parentId: message.parent_id } : {}),
+        ...(message.thread_id ? { threadId: message.thread_id } : {}),
         ...(images.length > 0 ? { images } : {}),
       },
       receivedAt: parseFeishuTimestamp(message.create_time),

@@ -59,11 +59,35 @@ export const BatchDispatchSpecSchema = z.object({
 export type BatchDispatchSpec = z.infer<typeof BatchDispatchSpecSchema>;
 
 export const ArtifactSchema = z.object({
-  kind: z.enum(["file", "git_branch", "sedna_space", "url", "data"]),
+  kind: z.enum(["file", "git_branch", "sedna_space", "url", "data", "screenshot"]),
   location: z.string().min(1),
   description: z.string().min(1),
 });
 export type WorkerArtifact = z.infer<typeof ArtifactSchema>;
+
+export const TelemetrySummarySchema = z.object({
+  durationMs: z.number().nonnegative(),
+  model: z.string().optional(),
+  thinkingLevel: z.string().optional(),
+  inputTokens: z.number().int().nonnegative().optional(),
+  outputTokens: z.number().int().nonnegative().optional(),
+  cacheReadTokens: z.number().int().nonnegative().optional(),
+  contextTokens: z.number().int().nonnegative().optional(),
+  contextWindow: z.number().int().positive().optional(),
+  toolCalls: z.number().int().nonnegative().optional(),
+  costUsd: z.number().nonnegative().optional(),
+});
+export type TelemetrySummary = z.infer<typeof TelemetrySummarySchema>;
+
+export function formatAgentRef(taskId: string): string {
+  const trimmed = taskId.trim();
+  return trimmed.startsWith("agent://") ? trimmed : `agent://${trimmed}`;
+}
+
+export function parseAgentRef(refOrId: string): string {
+  const trimmed = refOrId.trim();
+  return trimmed.replace(/^agent:\/\//, "").trim();
+}
 
 export const FileTrailSchema = z.object({
   path: z.string().min(1),
@@ -116,5 +140,6 @@ export const WorkerDoneReceiptSchema = z.object({
   herdrAgent: HerdrAgentKindSchema.optional(),
   herdrOverflowFrom: HerdrAgentKindSchema.optional(),
   herdrOverflowReason: HerdrOverflowReasonSchema.optional(),
+  telemetry: TelemetrySummarySchema.optional(),
 });
 export type WorkerDoneReceipt = z.infer<typeof WorkerDoneReceiptSchema>;

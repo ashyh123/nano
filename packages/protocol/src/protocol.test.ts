@@ -1,11 +1,14 @@
 import { describe, expect, it } from "vitest";
 import {
+  ArtifactSchema,
   BatchDispatchSpecSchema,
   BlockEventSchema,
+  CardImageSchema,
   CompletionReportSchema,
   DurableTaskRecordSchema,
   DurableWaveRecordSchema,
   ExitEventSchema,
+  formatAgentRef,
   HerdrAgentKindSchema,
   HerdrAgentSelectionSchema,
   HerdrOverflowReasonSchema,
@@ -14,12 +17,14 @@ import {
   MemoryWriteBudgetConfigSchema,
   ProgressEventSchema,
   ProgressKindSchema,
+  parseAgentRef,
   ReceiptWorktreeSummarySchema,
   RouteOutcomeSchema,
   RouteTypeSchema,
   RoutingRecordSchema,
   SocketEventSchema,
   StateEventSchema,
+  TelemetrySummarySchema,
   WaveSettledEventSchema,
   WaveStatusSchema,
   WaveWakeModeSchema,
@@ -883,6 +888,135 @@ describe("@pa/protocol", () => {
         durationMs: 500,
         herdrOverflowReason: "timeout",
         timestamp,
+      }),
+    ).toThrow();
+  });
+
+  it("validates TelemetrySummarySchema and telemetry on WorkerDoneReceipt", () => {
+    const minimal = TelemetrySummarySchema.parse({ durationMs: 0 });
+    expect(minimal.durationMs).toBe(0);
+    expect(minimal.model).toBeUndefined();
+
+    const full = TelemetrySummarySchema.parse({
+      durationMs: 1234.5,
+      model: "claude-sonnet-4",
+      thinkingLevel: "medium",
+      inputTokens: 1000,
+      outputTokens: 250,
+      cacheReadTokens: 400,
+      contextTokens: 1650,
+      contextWindow: 200_000,
+      toolCalls: 3,
+      costUsd: 0.0123,
+    });
+    expect(full.contextWindow).toBe(200_000);
+    expect(full.costUsd).toBe(0.0123);
+
+    expect(() => TelemetrySummarySchema.parse({ durationMs: -1 })).toThrow();
+    expect(() => TelemetrySummarySchema.parse({ durationMs: 10, inputTokens: -1 })).toThrow();
+    expect(() => TelemetrySummarySchema.parse({ durationMs: 10, outputTokens: 1.5 })).toThrow();
+    expect(() => TelemetrySummarySchema.parse({ durationMs: 10, cacheReadTokens: -5 })).toThrow();
+    expect(() => TelemetrySummarySchema.parse({ durationMs: 10, contextTokens: 0.1 })).toThrow();
+    expect(() => TelemetrySummarySchema.parse({ durationMs: 10, contextWindow: 0 })).toThrow();
+    expect(() => TelemetrySummarySchema.parse({ durationMs: 10, toolCalls: -1 })).toThrow();
+    expect(() => TelemetrySummarySchema.parse({ durationMs: 10, costUsd: -0.01 })).toThrow();
+
+    const receiptWithTelemetry = WorkerDoneReceiptSchema.parse({
+      taskId: "task-tel-1",
+      workerKind: "pi",
+      status: "completed",
+      summary: "Done with telemetry",
+      verification: { passed: true, evidence: "ok" },
+      artifacts: [
+        {
+          kind: "screenshot",
+          location: "/tmp/shot.png",
+          description: "Final page screenshot",
+        },
+      ],
+      telemetry: full,
+    });
+    expect(receiptWithTelemetry.telemetry?.toolCalls).toBe(3);
+    expect(receiptWithTelemetry.artifacts[0]?.kind).toBe("screenshot");
+
+    const legacyReceipt = WorkerDoneReceiptSchema.parse({
+      taskId: "task-legacy",
+      workerKind: "headless",
+      status: "completed",
+      summary: "Legacy receipt without telemetry",
+      verification: { passed: true, evidence: "ok" },
+    });
+    expect(legacyReceipt.telemetry).toBeUndefined();
+  });
+
+  it("validates ArtifactSchema screenshot kind and agent:// ref helpers", () => {
+    const shot = ArtifactSchema.parse({
+      kind: "screenshot",
+      location: "/var/artifacts/ui.png",
+      description: "UI snapshot",
+    });
+    expect(shot.kind).toBe("screenshot");
+
+    expect(formatAgentRef("task-42")).toBe("agent://task-42");
+    expect(formatAgentRef("  task-42  ")).toBe("agent://task-42");
+    expect(formatAgentRef("agent://task-42")).toBe("agent://task-42");
+
+    expect(parseAgentRef("agent://task-42")).toBe("task-42");
+    expect(parseAgentRef("  agent:// task-42  ")).toBe("task-42");
+    expect(parseAgentRef("task-42")).toBe("task-42");
+    expect(parseAgentRef("  task-42  ")).toBe("task-42");
+  });
+
+  it("validates CardImageSchema and LayeredCardSchema images/telemetry with backward compatibility", () => {
+    const localOnly = CardImageSchema.parse({
+      localPath: "/tmp/a.png",
+      alt: "Screenshot A",
+      mimeType: "image/png",
+    });
+    expect(localOnly.localPath).toBe("/tmp/a.png");
+
+    const keyOnly = CardImageSchema.parse({ imageKey: "img_v3_abc123" });
+    expect(keyOnly.imageKey).toBe("img_v3_abc123");
+
+    const both = CardImageSchema.parse({
+      localPath: "/tmp/b.png",
+      imageKey: "img_v3_def456",
+    });
+    expect(both.localPath).toBe("/tmp/b.png");
+    expect(both.imageKey).toBe("img_v3_def456");
+
+    expect(() => CardImageSchema.parse({})).toThrow(/localPath or imageKey/);
+    expect(() => CardImageSchema.parse({ alt: "missing src" })).toThrow(/localPath or imageKey/);
+    expect(() => CardImageSchema.parse({ localPath: "" })).toThrow();
+    expect(() => CardImageSchema.parse({ imageKey: "" })).toThrow();
+
+    const baseCard = {
+      id: "card-tel",
+      kind: "task" as const,
+      title: "Task done",
+      body: "All checks green.",
+      createdAt: "2026-12-21T05:30:00.000Z",
+    };
+
+    const legacyCard = LayeredCardSchema.parse(baseCard);
+    expect(legacyCard.images).toBeUndefined();
+    expect(legacyCard.telemetry).toBeUndefined();
+
+    const fourImages = Array.from({ length: 4 }, (_, i) => ({
+      localPath: `/tmp/shot-${i}.png`,
+    }));
+    const enrichedCard = LayeredCardSchema.parse({
+      ...baseCard,
+      images: fourImages,
+      telemetry: { durationMs: 800, model: "gpt-5" },
+    });
+    expect(enrichedCard.images).toHaveLength(4);
+    expect(enrichedCard.telemetry?.durationMs).toBe(800);
+
+    expect(() =>
+      LayeredCardSchema.parse({
+        ...baseCard,
+        images: [...fourImages, { imageKey: "img_v3_fifth" }],
       }),
     ).toThrow();
   });

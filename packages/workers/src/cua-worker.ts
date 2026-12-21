@@ -36,6 +36,7 @@ export const DEFAULT_CUA_GUIDANCE = [
   "3. On macOS, avoid focus-stealing commands (`open`, `osascript`, `cliclick`) when `cua-driver` provides the typed/background route.",
   "4. Safety: never terminate `pa-daemon`, and obtain explicit user approval before external messaging, payments/checkout, or destructive deletions.",
   "5. Before finishing, call `submit_result` with accurate `status`, `summary`, `verificationPassed`, and `verificationEvidence`.",
+  '6. If screenshots should be shown to the user, include their local absolute paths in `submit_result.artifacts` with `kind: "screenshot"`.',
 ].join("\n");
 
 const CUA_GUIDANCE_HEADER = "CUA Desktop Automation Guidance (loaded from cua-driver skill):";
@@ -44,6 +45,7 @@ const CUA_GUIDANCE_FOOTER = [
   "- Follow the snapshot-before-action invariant and verify every GUI action from fresh state.",
   "- Never terminate `pa-daemon`; require approval for external messaging, payments/checkout, or destructive deletions.",
   "- Before finishing, call `submit_result` with accurate `status`, `summary`, `verificationPassed`, and `verificationEvidence`.",
+  '- If screenshots should be shown to the user, include their local absolute paths in `submit_result.artifacts` with `kind: "screenshot"`.',
 ].join("\n");
 
 interface CuaHighRiskMatch {
@@ -326,6 +328,7 @@ export class CuaWorker implements WorkerRunner {
         },
         fileTrails: [],
         ...(runOutput.ledgerSessionId ? { ledgerSessionId: runOutput.ledgerSessionId } : {}),
+        ...(runOutput.telemetry ? { telemetry: runOutput.telemetry } : {}),
         nextActions: effectiveSubmitted.nextActions ?? runOutput.nextActions ?? [],
       });
     }
@@ -346,6 +349,7 @@ export class CuaWorker implements WorkerRunner {
       },
       fileTrails: [],
       ...(runOutput.ledgerSessionId ? { ledgerSessionId: runOutput.ledgerSessionId } : {}),
+      ...(runOutput.telemetry ? { telemetry: runOutput.telemetry } : {}),
       nextActions: runOutput.nextActions ?? (runOutput.ok ? [] : ["Inspect CUA worker output"]),
     });
   }

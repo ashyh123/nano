@@ -13,6 +13,7 @@ import {
   MemoryStore,
 } from "@pa/memory";
 import {
+  type CardImage,
   type CronJob,
   type DreamRunRecord,
   type DurableWaveRecord,
@@ -26,8 +27,10 @@ import {
   MemoryProvenanceSchema,
   type ProgressEvent,
   type ProgressKind,
+  parseAgentRef,
   type ReceiptWorktreeSummary,
   type RouteOutcome,
+  type TelemetrySummary,
   type WaveStatus,
   type WaveWakeMode,
   type WorkerInspectResult,
@@ -72,6 +75,7 @@ import { z } from "zod";
 import type { ChannelAdapter, ChannelInboundMessage, ChannelMessageHandler } from "./adapter.js";
 import { CronScheduler, computeNextRunAt } from "./cron-scheduler.js";
 import { formatLayeredCard } from "./formatter.js";
+import { extractMediaFromReceipt } from "./progress-tracker.js";
 
 const CliCronRouterPromptPayloadSchema = z.object({
   prompt: z.string().min(1),
@@ -187,6 +191,8 @@ type HerdrExecutionMeta = {
 
 type WorkerCompletionUpdateWithWorktree = WorkerCompletionUpdate & {
   worktree?: ReceiptWorktreeSummary;
+  telemetry?: TelemetrySummary;
+  images?: CardImage[];
 } & HerdrExecutionMeta;
 
 export function buildWorkerCompletionUpdate(
@@ -208,6 +214,7 @@ export function buildWorkerCompletionUpdate(
     event.receipt?.herdrOverflowReason ??
     event.herdrOverflowReason ??
     herdrMeta?.herdrOverflowReason;
+  const media = extractMediaFromReceipt(event.receipt);
   const update: WorkerCompletionUpdateWithWorktree = {
     taskId: event.taskId,
     workerKind: event.workerKind,
@@ -226,6 +233,8 @@ export function buildWorkerCompletionUpdate(
       : {}),
     ...(event.receipt?.report ? { report: event.receipt.report } : {}),
     ...(event.receipt?.worktree ? { worktree: event.receipt.worktree } : {}),
+    ...(media.telemetry ? { telemetry: media.telemetry } : {}),
+    ...(media.images && media.images.length > 0 ? { images: media.images } : {}),
     ...(herdrAgent ? { herdrAgent } : {}),
     ...(herdrOverflowFrom ? { herdrOverflowFrom } : {}),
     ...(herdrOverflowReason ? { herdrOverflowReason } : {}),
@@ -260,6 +269,7 @@ export function buildWorkerCompletionFallbackCard(update: WorkerCompletionUpdate
         })
       : null;
 
+  const updateWithMedia = update as WorkerCompletionUpdateWithWorktree;
   return LayeredCardSchema.parse({
     id: randomUUID(),
     kind: "task",
@@ -268,6 +278,10 @@ export function buildWorkerCompletionFallbackCard(update: WorkerCompletionUpdate
     taskId: update.taskId,
     status: statusForReceipt,
     provenance: [],
+    ...(updateWithMedia.telemetry ? { telemetry: updateWithMedia.telemetry } : {}),
+    ...(updateWithMedia.images && updateWithMedia.images.length > 0
+      ? { images: updateWithMedia.images.slice(0, 4) }
+      : {}),
     createdAt: new Date().toISOString(),
   });
 }
@@ -723,7 +737,13 @@ export function parseMergeCommand(line: string): ParsedMergeCommand {
   if (!taskId) {
     return usage;
   }
-  return strategy ? { ok: true, taskId, strategy } : { ok: true, taskId };
+  const normalizedTaskId = parseAgentRef(taskId);
+  if (!normalizedTaskId) {
+    return usage;
+  }
+  return strategy
+    ? { ok: true, taskId: normalizedTaskId, strategy }
+    : { ok: true, taskId: normalizedTaskId };
 }
 
 export function formatMergeResultCard(result: WorktreeMergeResult): LayeredCard {
@@ -1871,7 +1891,7 @@ export async function createCliRuntime(options: CliChannelOptions = {}): Promise
 
     if (line.startsWith("/approve ") || line.startsWith("/deny ")) {
       const isApprove = line.startsWith("/approve ");
-      const taskId = line.slice(isApprove ? "/approve ".length : "/deny ".length).trim();
+      const taskId = parseAgentRef(line.slice(isApprove ? "/approve ".length : "/deny ".length));
       if (!taskId) {
         await channel.sendCard(
           makeSystemCard("Usage", isApprove ? "/approve <taskId>" : "/deny <taskId>"),
@@ -1906,7 +1926,7 @@ export async function createCliRuntime(options: CliChannelOptions = {}): Promise
     if (line === "/resume" || line.startsWith("/resume ")) {
       const rest = line.slice("/resume".length).trim();
       const match = /^(\S+)(?:\s+([\s\S]+))?$/.exec(rest);
-      const taskId = match?.[1] ?? "";
+      const taskId = parseAgentRef(match?.[1] ?? "");
       const answer = match?.[2]?.trim() ?? "";
       if (!taskId) {
         await channel.sendCard(makeSystemCard("Usage", "/resume <taskId> [answer...]"));
@@ -1944,7 +1964,7 @@ export async function createCliRuntime(options: CliChannelOptions = {}): Promise
     if (line === "/msg" || line.startsWith("/msg ")) {
       const rest = line.slice("/msg".length).trim();
       const match = /^(\S+)\s+([\s\S]+)$/.exec(rest);
-      const taskId = match?.[1] ?? "";
+      const taskId = parseAgentRef(match?.[1] ?? "");
       const text = match?.[2]?.trim() ?? "";
       if (!taskId || !text) {
         await channel.sendCard(makeSystemCard("Usage", "/msg <taskId> <text>"));
@@ -1974,7 +1994,7 @@ export async function createCliRuntime(options: CliChannelOptions = {}): Promise
     }
 
     if (line === "/inspect" || line.startsWith("/inspect ")) {
-      const taskId = line.slice("/inspect".length).trim();
+      const taskId = parseAgentRef(line.slice("/inspect".length));
       if (!taskId) {
         await channel.sendCard(makeSystemCard("Usage", "/inspect <taskId>"));
         return true;
@@ -2410,7 +2430,7 @@ export async function createCliRuntime(options: CliChannelOptions = {}): Promise
     }
 
     if (line === "/discard" || line.startsWith("/discard ")) {
-      const taskId = line.slice("/discard".length).trim();
+      const taskId = parseAgentRef(line.slice("/discard".length));
       if (!taskId) {
         await channel.sendCard(makeSystemCard("Usage", "/discard <taskId>"));
         return true;

@@ -18,6 +18,7 @@ import { buildDreamConsolidationPrompt, extractJsonFromLlmOutput } from "./dream
 import {
   buildAutoCompactionRecap,
   DEFAULT_ROUTER_RUNTIME_SKELETON,
+  extractCompletionCardImages,
   formatBeijingTime,
   formatCompletionReport,
   formatDispatchConfirmation,
@@ -3306,5 +3307,224 @@ describe("herdr auto routing & per-subscription circuit isolation", () => {
         instructions: "Should fail fast",
       }),
     ).rejects.toThrow(/paused/i);
+  });
+
+  it("collects exact per-turn telemetry deltas across consecutive turns and mid-session compaction", async () => {
+    const listeners = new Set<(event: unknown) => void>();
+    const emit = (event: unknown) => {
+      for (const listener of listeners) {
+        listener(event);
+      }
+    };
+    let turnNumber = 0;
+    let contextTokens = 12_000;
+
+    const fakeSession = {
+      model: { id: "deepseek-flash" },
+      thinkingLevel: "high",
+      getActiveToolNames: () => ["memory_recall"],
+      setActiveToolsByName: () => {},
+      subscribe: (listener: (event: unknown) => void) => {
+        listeners.add(listener);
+        return () => listeners.delete(listener);
+      },
+      getContextUsage: () => ({ tokens: contextTokens, contextWindow: 1_000_000 }),
+      prompt: async () => {
+        turnNumber += 1;
+        if (turnNumber === 1) {
+          emit({ type: "tool_execution_start", toolName: "memory_recall" });
+          emit({
+            type: "message_end",
+            message: {
+              usage: { input: 1000, output: 120, cacheRead: 200, cost: { total: 0.01 } },
+            },
+          });
+          contextTokens = 13_120;
+        } else {
+          // Simulate smaller post-compaction context window without polluting turn 2 deltas.
+          emit({ type: "tool_execution_start", toolName: "dispatch_worker" });
+          emit({ type: "tool_execution_start", toolName: "inspect_worker" });
+          emit({
+            type: "message_end",
+            message: {
+              usage: { input: 350, output: 60, cacheRead: 50, cost: { total: 0.004 } },
+            },
+          });
+          contextTokens = 2_400;
+        }
+      },
+      getLastAssistantText: () => `reply-${turnNumber}`,
+      dispose: () => {},
+    };
+
+    const backend = new PiRouterModelBackend({ memory });
+    (backend as unknown as { activeSession: unknown }).activeSession = fakeSession;
+    const router = new ThinRouter({ memory, supervisor, backend });
+
+    const r1 = await router.handleMessage("First turn");
+    expect(r1.cards[0]?.kind).toBe("dialogue");
+    expect(r1.cards[0]?.telemetry).toMatchObject({
+      model: "deepseek-flash",
+      thinkingLevel: "high",
+      inputTokens: 1000,
+      outputTokens: 120,
+      cacheReadTokens: 200,
+      contextTokens: 13_120,
+      contextWindow: 1_000_000,
+      toolCalls: 1,
+      costUsd: 0.01,
+    });
+    expect(r1.cards[0]?.telemetry?.durationMs).toBeGreaterThanOrEqual(0);
+
+    // Simulate compaction reducing contextTokens before turn 2.
+    contextTokens = 2_000;
+
+    const r2 = await router.handleMessage("Second turn after compaction");
+    expect(r2.cards[0]?.telemetry).toMatchObject({
+      model: "deepseek-flash",
+      thinkingLevel: "high",
+      inputTokens: 350,
+      outputTokens: 60,
+      cacheReadTokens: 50,
+      contextTokens: 2_400,
+      contextWindow: 1_000_000,
+      toolCalls: 2,
+      costUsd: 0.004,
+    });
+    expect(r2.cards[0]?.telemetry?.durationMs).toBeGreaterThanOrEqual(0);
+    expect(listeners.size).toBe(0);
+  });
+
+  it("normalizes agent://<taskId> refs in worker inspection, messaging, and worktree tools", async () => {
+    const inspectSpy = vi.spyOn(supervisor, "inspectTask").mockResolvedValue({
+      taskId: "task-ref-1",
+      workerKind: "pi",
+      status: "running",
+      goal: "Ref test",
+      recentEvents: [],
+      recentMessages: [],
+      outputTail: "running...",
+      truncated: false,
+    });
+    const sendSpy = vi.spyOn(supervisor, "sendMessage").mockResolvedValue({
+      id: "msg-1",
+      taskId: "task-ref-1",
+      direction: "router_to_worker",
+      mode: "steer",
+      text: "keep going",
+      createdAt: "2026-12-21T05:00:00.000Z",
+    });
+    const mergeSpy = vi.spyOn(supervisor, "mergeWorktree").mockResolvedValue({
+      taskId: "task-ref-1",
+      ok: true,
+      status: "merged",
+      conflictedFiles: [],
+      cleaned: true,
+      message: "merged",
+    });
+    const discardSpy = vi.spyOn(supervisor, "discardWorktree").mockResolvedValue({
+      taskId: "task-ref-1",
+      ok: true,
+      status: "discarded",
+      message: "discarded",
+    });
+
+    const dispatchedEpochs: Array<{ taskId: string; epoch?: number }> = [];
+    const router = new ThinRouter({
+      memory,
+      supervisor,
+      onTaskDispatched: (record, _spec, epoch) => {
+        dispatchedEpochs.push({ taskId: record.taskId, epoch });
+      },
+    });
+    const tools = router.createRouterTools();
+    const inspectTool = tools.find((t) => t.name === "inspect_worker");
+    const messageTool = tools.find((t) => t.name === "message_worker");
+    const mergeTool = tools.find((t) => t.name === "merge_worker_worktree");
+    const discardTool = tools.find((t) => t.name === "discard_worker_worktree");
+    expect(inspectTool && messageTool && mergeTool && discardTool).toBeTruthy();
+
+    await inspectTool?.execute(
+      "i1",
+      { taskId: "agent://task-ref-1", tailLines: 20 },
+      undefined,
+      undefined,
+      {} as never,
+    );
+    await messageTool?.execute(
+      "m1",
+      { taskId: "agent://task-ref-1", text: "keep going", mode: "steer" },
+      undefined,
+      undefined,
+      {} as never,
+    );
+    await mergeTool?.execute(
+      "mg1",
+      { taskId: "agent://task-ref-1", strategy: "squash", cleanup: true },
+      undefined,
+      undefined,
+      {} as never,
+    );
+    await discardTool?.execute(
+      "d1",
+      { taskId: "agent://task-ref-1", force: true },
+      undefined,
+      undefined,
+      {} as never,
+    );
+
+    expect(inspectSpy).toHaveBeenCalledWith("task-ref-1", 20);
+    expect(sendSpy).toHaveBeenCalledWith("task-ref-1", "keep going", "steer");
+    expect(mergeSpy).toHaveBeenCalledWith("task-ref-1", { strategy: "squash", cleanup: true });
+    expect(discardSpy).toHaveBeenCalledWith("task-ref-1", { force: true });
+
+    // Confirm onTaskDispatched carries the current asyncDeliveryEpoch and helper matches protocol contract.
+    supervisor.registerRunner("headless", {
+      async execute(spec) {
+        return {
+          taskId: spec.taskId,
+          workerKind: "headless",
+          status: "completed",
+          summary: "ok",
+          artifacts: [],
+          verification: { passed: true, evidence: "ok" },
+          fileTrails: [],
+          nextActions: [],
+        };
+      },
+    });
+    expect(router.getAsyncDeliveryEpoch()).toBe(0);
+    await router.dispatchTask({
+      taskId: "task-epoch-0",
+      workerKind: "headless",
+      goal: "epoch check",
+      instructions: "echo hi",
+    });
+    await router.newSession();
+    expect(router.getAsyncDeliveryEpoch()).toBe(1);
+    await router.dispatchTask({
+      taskId: "task-epoch-1",
+      workerKind: "headless",
+      goal: "epoch check 2",
+      instructions: "echo hi",
+    });
+    expect(dispatchedEpochs).toEqual([
+      { taskId: "task-epoch-0", epoch: 0 },
+      { taskId: "task-epoch-1", epoch: 1 },
+    ]);
+    expect(
+      extractCompletionCardImages([
+        {
+          taskId: "task-img",
+          workerKind: "sedna",
+          outcome: "completed",
+          summary: "done",
+          artifacts: [
+            { kind: "url", location: "https://example.com/a.png", description: "remote" },
+            { kind: "screenshot", location: "/tmp/local.png", description: "local shot" },
+          ],
+        },
+      ]),
+    ).toEqual([{ localPath: "/tmp/local.png", alt: "local shot" }]);
   });
 });
