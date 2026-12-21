@@ -3,7 +3,11 @@ import {
   type DurableTaskRecord,
   DurableTaskRecordSchema,
   type DurableTaskStatus,
+  type DurableWaveRecord,
+  DurableWaveRecordSchema,
   type HerdrAgentKind,
+  type WaveStatus,
+  type WaveWakeMode,
   type WorkerDoneReceipt,
   type WorkerKind,
   type WorkerMessage,
@@ -30,6 +34,10 @@ CREATE TABLE IF NOT EXISTS supervisor_tasks (
   worktree_base_ref TEXT,
   worktree_merged_commit TEXT,
   sedna_session_id TEXT,
+  wave_id TEXT,
+  wake_mode TEXT,
+  wave_index INTEGER,
+  wave_total INTEGER,
   spec_json TEXT,
   receipt_json TEXT,
   error TEXT,
@@ -38,6 +46,18 @@ CREATE TABLE IF NOT EXISTS supervisor_tasks (
 );
 
 CREATE INDEX IF NOT EXISTS idx_supervisor_tasks_status ON supervisor_tasks(status);
+
+CREATE TABLE IF NOT EXISTS supervisor_waves (
+  wave_id TEXT PRIMARY KEY,
+  goal TEXT,
+  wake_mode TEXT NOT NULL,
+  total_count INTEGER NOT NULL,
+  status TEXT NOT NULL,
+  task_ids_json TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  settled_at TEXT
+);
 
 CREATE TABLE IF NOT EXISTS supervisor_events (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -79,6 +99,10 @@ export interface DurableTaskInput {
   worktreeBaseRef?: string;
   worktreeMergedCommit?: string;
   sednaSessionId?: string;
+  waveId?: string;
+  wakeMode?: WaveWakeMode;
+  waveIndex?: number;
+  waveTotal?: number;
   specJson?: string;
   receiptJson?: string;
   receipt?: WorkerDoneReceipt;
@@ -97,6 +121,10 @@ export interface UpsertTaskExtra {
   worktreeState?: WorktreeState;
   worktreeBaseRef?: string;
   worktreeMergedCommit?: string;
+  waveId?: string;
+  wakeMode?: WaveWakeMode;
+  waveIndex?: number;
+  waveTotal?: number;
   specJson?: string;
   receiptJson?: string;
 }
@@ -141,11 +169,27 @@ interface TaskRow {
   worktree_base_ref: string | null;
   worktree_merged_commit: string | null;
   sedna_session_id: string | null;
+  wave_id: string | null;
+  wake_mode: string | null;
+  wave_index: number | null;
+  wave_total: number | null;
   spec_json: string | null;
   receipt_json: string | null;
   error: string | null;
   created_at: string;
   updated_at: string;
+}
+
+interface WaveRow {
+  wave_id: string;
+  goal: string | null;
+  wake_mode: string;
+  total_count: number;
+  status: string;
+  task_ids_json: string;
+  created_at: string;
+  updated_at: string;
+  settled_at: string | null;
 }
 
 interface EventRow {
@@ -165,13 +209,17 @@ interface MessageRow {
   created_at: string;
 }
 
-const WORKTREE_MIGRATION_COLUMNS: ReadonlyArray<{ name: string; definition: string }> = [
+const TASK_MIGRATION_COLUMNS: ReadonlyArray<{ name: string; definition: string }> = [
   { name: "repo_root", definition: "TEXT" },
   { name: "worktree_backend", definition: "TEXT" },
   { name: "worktree_workspace_id", definition: "TEXT" },
   { name: "worktree_state", definition: "TEXT" },
   { name: "worktree_base_ref", definition: "TEXT" },
   { name: "worktree_merged_commit", definition: "TEXT" },
+  { name: "wave_id", definition: "TEXT" },
+  { name: "wake_mode", definition: "TEXT" },
+  { name: "wave_index", definition: "INTEGER" },
+  { name: "wave_total", definition: "INTEGER" },
 ];
 
 function normalizeWorktreeBackendForDb(
@@ -206,11 +254,36 @@ function rowToTask(row: TaskRow): DurableTaskRecord {
     worktreeBaseRef: row.worktree_base_ref ?? undefined,
     worktreeMergedCommit: row.worktree_merged_commit ?? undefined,
     sednaSessionId: row.sedna_session_id ?? undefined,
+    waveId: row.wave_id ?? undefined,
+    wakeMode: row.wake_mode ?? undefined,
+    waveIndex: row.wave_index ?? undefined,
+    waveTotal: row.wave_total ?? undefined,
     specJson: row.spec_json ?? undefined,
     receiptJson: row.receipt_json ?? undefined,
     error: row.error ?? undefined,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
+  });
+}
+
+function rowToWave(row: WaveRow): DurableWaveRecord {
+  let taskIds: unknown = [];
+  try {
+    const parsed = JSON.parse(row.task_ids_json);
+    taskIds = Array.isArray(parsed) ? parsed : [];
+  } catch {
+    taskIds = [];
+  }
+  return DurableWaveRecordSchema.parse({
+    waveId: row.wave_id,
+    goal: row.goal ?? undefined,
+    wakeMode: row.wake_mode,
+    totalCount: row.total_count,
+    status: row.status,
+    taskIds,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+    settledAt: row.settled_at ?? undefined,
   });
 }
 
@@ -247,19 +320,22 @@ export class DurableTaskStore {
 
   constructor(dbPath: string) {
     this.db = openSqliteDb(dbPath, SUPERVISOR_SCHEMA_SQL);
-    this.ensureWorktreeColumns();
+    this.ensureTaskColumns();
   }
 
-  private ensureWorktreeColumns(): void {
+  private ensureTaskColumns(): void {
     const columns = this.db.prepare(`PRAGMA table_info(supervisor_tasks)`).all() as Array<{
       name: string;
     }>;
     const existing = new Set(columns.map((c) => c.name));
-    for (const col of WORKTREE_MIGRATION_COLUMNS) {
+    for (const col of TASK_MIGRATION_COLUMNS) {
       if (!existing.has(col.name)) {
         this.db.exec(`ALTER TABLE supervisor_tasks ADD COLUMN ${col.name} ${col.definition}`);
       }
     }
+    this.db.exec(
+      `CREATE INDEX IF NOT EXISTS idx_supervisor_tasks_wave_id ON supervisor_tasks(wave_id)`,
+    );
   }
 
   upsertTask(record: DurableTaskInput, extra?: UpsertTaskExtra): DurableTaskRecord {
@@ -288,6 +364,10 @@ export class DurableTaskStore {
           worktree_base_ref,
           worktree_merged_commit,
           sedna_session_id,
+          wave_id,
+          wake_mode,
+          wave_index,
+          wave_total,
           spec_json,
           receipt_json,
           error,
@@ -311,6 +391,10 @@ export class DurableTaskStore {
           @worktreeBaseRef,
           @worktreeMergedCommit,
           @sednaSessionId,
+          @waveId,
+          @wakeMode,
+          @waveIndex,
+          @waveTotal,
           @specJson,
           @receiptJson,
           @error,
@@ -334,6 +418,10 @@ export class DurableTaskStore {
           worktree_base_ref = COALESCE(excluded.worktree_base_ref, supervisor_tasks.worktree_base_ref),
           worktree_merged_commit = COALESCE(excluded.worktree_merged_commit, supervisor_tasks.worktree_merged_commit),
           sedna_session_id = COALESCE(excluded.sedna_session_id, supervisor_tasks.sedna_session_id),
+          wave_id = COALESCE(excluded.wave_id, supervisor_tasks.wave_id),
+          wake_mode = COALESCE(excluded.wake_mode, supervisor_tasks.wake_mode),
+          wave_index = COALESCE(excluded.wave_index, supervisor_tasks.wave_index),
+          wave_total = COALESCE(excluded.wave_total, supervisor_tasks.wave_total),
           spec_json = COALESCE(excluded.spec_json, supervisor_tasks.spec_json),
           receipt_json = COALESCE(excluded.receipt_json, supervisor_tasks.receipt_json),
           error = excluded.error,
@@ -359,6 +447,10 @@ export class DurableTaskStore {
         worktreeBaseRef: extra?.worktreeBaseRef ?? record.worktreeBaseRef ?? null,
         worktreeMergedCommit: extra?.worktreeMergedCommit ?? record.worktreeMergedCommit ?? null,
         sednaSessionId: record.sednaSessionId ?? null,
+        waveId: extra?.waveId ?? record.waveId ?? null,
+        wakeMode: extra?.wakeMode ?? record.wakeMode ?? null,
+        waveIndex: extra?.waveIndex ?? record.waveIndex ?? null,
+        waveTotal: extra?.waveTotal ?? record.waveTotal ?? null,
         specJson: extra?.specJson ?? record.specJson ?? null,
         receiptJson: receiptJson ?? null,
         error: record.error ?? null,
@@ -488,6 +580,148 @@ export class DurableTaskStore {
       )
       .all() as TaskRow[];
     return rows.map(rowToTask);
+  }
+
+  listTasksByWaveId(waveId: string): DurableTaskRecord[] {
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM supervisor_tasks
+         WHERE wave_id = ?
+         ORDER BY wave_index ASC, created_at ASC, rowid ASC`,
+      )
+      .all(waveId) as TaskRow[];
+    return rows.map(rowToTask);
+  }
+
+  upsertWave(record: DurableWaveRecord): DurableWaveRecord {
+    const parsed = DurableWaveRecordSchema.parse(record);
+    this.db
+      .prepare(
+        `INSERT INTO supervisor_waves (
+          wave_id,
+          goal,
+          wake_mode,
+          total_count,
+          status,
+          task_ids_json,
+          created_at,
+          updated_at,
+          settled_at
+        ) VALUES (
+          @waveId,
+          @goal,
+          @wakeMode,
+          @totalCount,
+          @status,
+          @taskIdsJson,
+          @createdAt,
+          @updatedAt,
+          @settledAt
+        )
+        ON CONFLICT(wave_id) DO UPDATE SET
+          goal = COALESCE(excluded.goal, supervisor_waves.goal),
+          wake_mode = excluded.wake_mode,
+          total_count = excluded.total_count,
+          status = excluded.status,
+          task_ids_json = excluded.task_ids_json,
+          updated_at = excluded.updated_at,
+          settled_at = COALESCE(excluded.settled_at, supervisor_waves.settled_at)`,
+      )
+      .run({
+        waveId: parsed.waveId,
+        goal: parsed.goal ?? null,
+        wakeMode: parsed.wakeMode,
+        totalCount: parsed.totalCount,
+        status: parsed.status,
+        taskIdsJson: JSON.stringify(parsed.taskIds),
+        createdAt: parsed.createdAt,
+        updatedAt: parsed.updatedAt,
+        settledAt: parsed.settledAt ?? null,
+      });
+
+    const saved = this.getWave(parsed.waveId);
+    if (!saved) {
+      throw new Error(`Failed to load persisted wave "${parsed.waveId}"`);
+    }
+    return saved;
+  }
+
+  getWave(waveId: string): DurableWaveRecord | undefined {
+    const row = this.db.prepare(`SELECT * FROM supervisor_waves WHERE wave_id = ?`).get(waveId) as
+      | WaveRow
+      | undefined;
+    return row ? rowToWave(row) : undefined;
+  }
+
+  listWaves(statuses?: WaveStatus[]): DurableWaveRecord[] {
+    if (statuses && statuses.length === 0) {
+      return [];
+    }
+    if (statuses && statuses.length > 0) {
+      const placeholders = statuses.map(() => "?").join(", ");
+      const rows = this.db
+        .prepare(
+          `SELECT * FROM supervisor_waves
+           WHERE status IN (${placeholders})
+           ORDER BY updated_at DESC, rowid DESC`,
+        )
+        .all(...statuses) as WaveRow[];
+      return rows.map(rowToWave);
+    }
+    const rows = this.db
+      .prepare(`SELECT * FROM supervisor_waves ORDER BY updated_at DESC, rowid DESC`)
+      .all() as WaveRow[];
+    return rows.map(rowToWave);
+  }
+
+  updateWaveStatus(
+    waveId: string,
+    status: WaveStatus,
+    opts?: { settledAt?: string; updatedAt?: string },
+  ): DurableWaveRecord | undefined {
+    const existing = this.getWave(waveId);
+    if (!existing) {
+      return undefined;
+    }
+    const updatedAt = opts?.updatedAt ?? new Date().toISOString();
+    const settledAt = opts?.settledAt !== undefined ? opts.settledAt : (existing.settledAt ?? null);
+    this.db
+      .prepare(
+        `UPDATE supervisor_waves
+         SET status = ?, updated_at = ?, settled_at = ?
+         WHERE wave_id = ?`,
+      )
+      .run(status, updatedAt, settledAt, waveId);
+    return this.getWave(waveId);
+  }
+
+  replaceWaveTaskId(
+    waveId: string,
+    oldTaskId: string,
+    newTaskId: string,
+  ): DurableWaveRecord | undefined {
+    const replaceTx = this.db.transaction(() => {
+      const existing = this.getWave(waveId);
+      if (!existing) {
+        return undefined;
+      }
+      const idx = existing.taskIds.indexOf(oldTaskId);
+      if (idx === -1) {
+        return existing;
+      }
+      const nextTaskIds = [...existing.taskIds];
+      nextTaskIds[idx] = newTaskId;
+      const updatedAt = new Date().toISOString();
+      this.db
+        .prepare(
+          `UPDATE supervisor_waves
+           SET task_ids_json = ?, updated_at = ?
+           WHERE wave_id = ?`,
+        )
+        .run(JSON.stringify(nextTaskIds), updatedAt, waveId);
+      return this.getWave(waveId);
+    });
+    return replaceTx();
   }
 
   appendEvent(taskId: string, eventType: string, payload: unknown): SupervisorEventRecord {

@@ -2,13 +2,18 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import {
+  BatchDispatchSpecSchema,
   type BlockEvent,
   type DurableTaskRecord,
   type DurableTaskStatus,
+  type DurableWaveRecord,
   type ExitEvent,
   type ProgressEvent,
   type ProgressKind,
   type StateEvent,
+  type WaveSettledEvent,
+  type WaveStatus,
+  type WaveWakeMode,
   type WorkerDoneReceipt,
   WorkerDoneReceiptSchema,
   type WorkerInspectEvent,
@@ -99,11 +104,56 @@ export interface TaskRecord {
   worktreeBaseRef?: string;
   worktreeMergedCommit?: string;
   sednaSessionId?: string;
+  waveId?: string;
+  wakeMode?: WaveWakeMode;
+  waveIndex?: number;
+  waveTotal?: number;
   createdAt: string;
   updatedAt: string;
   receipt?: WorkerDoneReceipt;
   error?: string;
   blockReason?: string;
+}
+
+export interface ConcurrencyOptions {
+  maxGlobal?: number;
+  perWorkerKind?: Partial<Record<WorkerKind, number>>;
+}
+
+export const DEFAULT_MAX_GLOBAL_CONCURRENCY = 4;
+export const DEFAULT_PER_WORKER_KIND_CONCURRENCY: Readonly<Record<WorkerKind, number>> = {
+  cua: 1,
+  pi: 3,
+  herdr: 3,
+  headless: 4,
+  sedna: 2,
+  dreaming: 1,
+};
+
+export interface DispatchBatchInput {
+  waveId?: string;
+  goal?: string;
+  wakeMode?: WaveWakeMode;
+  tasks: WorkerTaskSpec[];
+}
+
+export interface DispatchBatchResult {
+  waveId: string;
+  wakeMode: WaveWakeMode;
+  taskIds: string[];
+  records: TaskRecord[];
+}
+
+export interface CancelWaveResult {
+  waveId: string;
+  cancelledTaskIds: string[];
+  status: WaveStatus;
+}
+
+export interface RecoverResult {
+  recoveredBlocked: TaskRecord[];
+  markedInterrupted: TaskRecord[];
+  settledInterruptedWaves: DurableWaveRecord[];
 }
 
 export interface TaskSupervisorOptions {
@@ -115,6 +165,8 @@ export interface TaskSupervisorOptions {
   cleanupWorktreeOnExit?: boolean;
   worktreeAutoMerge?: boolean;
   worktreeMergeStrategy?: WorktreeMergeStrategy;
+  concurrency?: ConcurrencyOptions;
+  pendingVerifyTimeoutMs?: number;
   onRecoveredResume?: (record: TaskRecord, payload: unknown) => Promise<void> | void;
 }
 
@@ -151,12 +203,26 @@ interface InternalTaskState {
   isRecoveredBlocked?: boolean;
   worktree?: HerdrWorktreeResult;
   completionPromise?: Promise<TaskRecord>;
+  completionResolver?: (record: TaskRecord) => void;
   events: WorkerInspectEvent[];
   messages: WorkerMessage[];
   steeringInbox: WorkerMessage[];
   steeringHandler?: (msg: WorkerMessage) => Promise<void> | void;
   inspector?: (tailLines: number) => Promise<string> | string;
 }
+
+interface PendingQueueEntry {
+  spec: WorkerTaskSpec;
+  runner: WorkerRunner;
+  state: InternalTaskState;
+}
+
+interface PendingVerifyEntry {
+  waveId: string;
+  timer: NodeJS.Timeout;
+}
+
+const DEFAULT_PENDING_VERIFY_TIMEOUT_MS = 5000;
 
 const MAX_IN_MEMORY_HISTORY = 50;
 const MAX_INSPECT_ITEMS = 10;
@@ -245,6 +311,50 @@ function extractAnswerText(payload: unknown): string {
   return JSON.stringify(payload ?? "");
 }
 
+function parsePositiveInt(value: unknown): number | undefined {
+  if (typeof value === "number" && Number.isInteger(value) && value > 0) {
+    return value;
+  }
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (/^\d+$/.test(trimmed)) {
+      const parsed = Number.parseInt(trimmed, 10);
+      if (Number.isInteger(parsed) && parsed > 0) {
+        return parsed;
+      }
+    }
+  }
+  return undefined;
+}
+
+function resolveMaxGlobalConcurrency(explicit?: number): number {
+  const fromOpt = parsePositiveInt(explicit);
+  if (fromOpt !== undefined) {
+    return fromOpt;
+  }
+  const fromEnv = parsePositiveInt(process.env.PA_MAX_CONCURRENT_TASKS);
+  if (fromEnv !== undefined) {
+    return fromEnv;
+  }
+  return DEFAULT_MAX_GLOBAL_CONCURRENCY;
+}
+
+function resolvePerWorkerKindConcurrency(
+  overrides?: Partial<Record<WorkerKind, number>>,
+): Record<WorkerKind, number> {
+  const resolved: Record<WorkerKind, number> = { ...DEFAULT_PER_WORKER_KIND_CONCURRENCY };
+  if (!overrides) {
+    return resolved;
+  }
+  for (const key of Object.keys(DEFAULT_PER_WORKER_KIND_CONCURRENCY) as WorkerKind[]) {
+    const parsed = parsePositiveInt(overrides[key]);
+    if (parsed !== undefined) {
+      resolved[key] = parsed;
+    }
+  }
+  return resolved;
+}
+
 function resolveDefaultMergeStrategy(explicit?: WorktreeMergeStrategy): WorktreeMergeStrategy {
   if (explicit) {
     return explicit;
@@ -318,6 +428,10 @@ function durableRecordToTaskRecord(durable: DurableTaskRecord): TaskRecord {
     worktreeBaseRef: durable.worktreeBaseRef,
     worktreeMergedCommit: durable.worktreeMergedCommit,
     sednaSessionId: durable.sednaSessionId,
+    waveId: durable.waveId,
+    wakeMode: durable.wakeMode,
+    waveIndex: durable.waveIndex,
+    waveTotal: durable.waveTotal,
     createdAt: durable.createdAt,
     updatedAt: durable.updatedAt,
     receipt,
@@ -350,12 +464,20 @@ export class TaskSupervisor {
   private readonly cleanupWorktreeOnExit: boolean;
   private readonly worktreeAutoMerge: boolean;
   private readonly defaultMergeStrategy: WorktreeMergeStrategy;
+  private readonly maxGlobalConcurrency: number;
+  private readonly perWorkerKindConcurrency: Record<WorkerKind, number>;
+  private readonly pendingVerifyTimeoutMs: number;
   private readonly onRecoveredResume?: (
     record: TaskRecord,
     payload: unknown,
   ) => Promise<void> | void;
   private readonly runners = new Map<WorkerKind, WorkerRunner>();
   private readonly tasks = new Map<string, InternalTaskState>();
+  private readonly waves = new Map<string, DurableWaveRecord>();
+  private readonly pendingQueue: PendingQueueEntry[] = [];
+  private readonly activeSlots = new Map<string, WorkerKind>();
+  private readonly pendingVerifyTimers = new Map<string, PendingVerifyEntry>();
+  private readonly cancellingWaves = new Set<string>();
   private readonly repoLocks = new Map<string, Promise<void>>();
   private stopping = false;
 
@@ -377,6 +499,12 @@ export class TaskSupervisor {
     this.worktreeAutoMerge =
       options.worktreeAutoMerge ?? process.env.PA_WORKTREE_AUTO_MERGE === "1";
     this.defaultMergeStrategy = resolveDefaultMergeStrategy(options.worktreeMergeStrategy);
+    this.maxGlobalConcurrency = resolveMaxGlobalConcurrency(options.concurrency?.maxGlobal);
+    this.perWorkerKindConcurrency = resolvePerWorkerKindConcurrency(
+      options.concurrency?.perWorkerKind,
+    );
+    this.pendingVerifyTimeoutMs =
+      parsePositiveInt(options.pendingVerifyTimeoutMs) ?? DEFAULT_PENDING_VERIFY_TIMEOUT_MS;
     this.onRecoveredResume = options.onRecoveredResume;
   }
 
@@ -390,6 +518,17 @@ export class TaskSupervisor {
 
   async stop(): Promise<void> {
     this.stopping = true;
+    for (const entry of this.pendingVerifyTimers.values()) {
+      clearTimeout(entry.timer);
+    }
+    this.pendingVerifyTimers.clear();
+
+    const queued = this.pendingQueue.splice(0, this.pendingQueue.length);
+    for (const entry of queued) {
+      entry.state.controller.abort(new Error("Supervisor stopping"));
+      entry.state.completionResolver?.({ ...entry.state.record });
+    }
+
     for (const state of this.tasks.values()) {
       if (
         state.record.status === "queued" ||
@@ -1061,9 +1200,9 @@ export class TaskSupervisor {
     return { ...state.record };
   }
 
-  recover(): { recoveredBlocked: TaskRecord[]; markedInterrupted: TaskRecord[] } {
+  recover(): RecoverResult {
     if (!this.durableStore) {
-      return { recoveredBlocked: [], markedInterrupted: [] };
+      return { recoveredBlocked: [], markedInterrupted: [], settledInterruptedWaves: [] };
     }
 
     const recoveredBlocked: TaskRecord[] = [];
@@ -1110,8 +1249,12 @@ export class TaskSupervisor {
                     exitCode: 1,
                     stderr: message,
                     durationMs: Math.max(0, Date.now() - resumedAt),
+                    ...(state.record.waveId ? { waveId: state.record.waveId } : {}),
                     timestamp: state.record.updatedAt,
                   });
+                  if (state.record.waveId) {
+                    this.maybeSettleWave(state.record.waveId);
+                  }
                   resolveCompletion({ ...state.record });
                   return;
                 }
@@ -1124,8 +1267,12 @@ export class TaskSupervisor {
                   workerKind: state.record.workerKind,
                   exitCode: 0,
                   durationMs: Math.max(0, Date.now() - resumedAt),
+                  ...(state.record.waveId ? { waveId: state.record.waveId } : {}),
                   timestamp: state.record.updatedAt,
                 });
+                if (state.record.waveId) {
+                  this.maybeSettleWave(state.record.waveId);
+                }
                 resolveCompletion({ ...state.record });
               } catch (err) {
                 const message = err instanceof Error ? err.message : String(err);
@@ -1150,8 +1297,12 @@ export class TaskSupervisor {
                   exitCode: 1,
                   stderr: message,
                   durationMs: Math.max(0, Date.now() - resumedAt),
+                  ...(state.record.waveId ? { waveId: state.record.waveId } : {}),
                   timestamp: state.record.updatedAt,
                 });
+                if (state.record.waveId) {
+                  this.maybeSettleWave(state.record.waveId);
+                }
                 resolveCompletion({ ...state.record });
               }
             })();
@@ -1177,8 +1328,12 @@ export class TaskSupervisor {
               exitCode: 1,
               stderr: message,
               durationMs: 0,
+              ...(state.record.waveId ? { waveId: state.record.waveId } : {}),
               timestamp: state.record.updatedAt,
             });
+            if (state.record.waveId) {
+              this.maybeSettleWave(state.record.waveId);
+            }
             resolveCompletion({ ...state.record });
           };
         });
@@ -1210,7 +1365,255 @@ export class TaskSupervisor {
       }
     }
 
-    return { recoveredBlocked, markedInterrupted };
+    const settledInterruptedWaves: DurableWaveRecord[] = [];
+    for (const activeWave of this.durableStore.listWaves(["active"])) {
+      this.waves.set(activeWave.waveId, { ...activeWave, taskIds: [...activeWave.taskIds] });
+      const settled = this.maybeSettleWave(activeWave.waveId);
+      if (settled) {
+        settledInterruptedWaves.push(settled);
+      }
+    }
+
+    return { recoveredBlocked, markedInterrupted, settledInterruptedWaves };
+  }
+
+  getWave(waveId: string): DurableWaveRecord | undefined {
+    const inMemory = this.waves.get(waveId);
+    if (inMemory) {
+      return { ...inMemory, taskIds: [...inMemory.taskIds] };
+    }
+    const persisted = this.durableStore?.getWave(waveId);
+    return persisted ? { ...persisted, taskIds: [...persisted.taskIds] } : undefined;
+  }
+
+  listWaves(statuses?: WaveStatus[]): DurableWaveRecord[] {
+    if (statuses && statuses.length === 0) {
+      return [];
+    }
+    const allowed = statuses ? new Set(statuses) : undefined;
+    const merged = new Map<string, DurableWaveRecord>();
+    if (this.durableStore) {
+      for (const persisted of this.durableStore.listWaves(statuses)) {
+        merged.set(persisted.waveId, { ...persisted, taskIds: [...persisted.taskIds] });
+      }
+    }
+    for (const [waveId, wave] of this.waves.entries()) {
+      if (allowed && !allowed.has(wave.status)) {
+        merged.delete(waveId);
+        continue;
+      }
+      merged.set(waveId, { ...wave, taskIds: [...wave.taskIds] });
+    }
+    return Array.from(merged.values()).sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+  }
+
+  async dispatchBatch(input: DispatchBatchInput): Promise<DispatchBatchResult> {
+    const parsed = BatchDispatchSpecSchema.parse({
+      waveId: input.waveId,
+      goal: input.goal,
+      wakeMode: input.wakeMode ?? "all",
+      tasks: input.tasks,
+    });
+    const waveId = parsed.waveId ?? `wave-${crypto.randomUUID().slice(0, 8)}`;
+    const wakeMode = parsed.wakeMode;
+
+    if (this.waves.has(waveId) || this.durableStore?.getWave(waveId)) {
+      throw new Error(`Wave "${waveId}" already exists`);
+    }
+
+    const seenTaskIds = new Set<string>();
+    const seenIdempotencyKeys = new Set<string>();
+    for (const task of parsed.tasks) {
+      if (seenTaskIds.has(task.taskId)) {
+        throw new Error(`Duplicate taskId "${task.taskId}" in wave "${waveId}"`);
+      }
+      seenTaskIds.add(task.taskId);
+
+      if (!this.runners.has(task.workerKind)) {
+        throw new Error(`No runner registered for workerKind "${task.workerKind}"`);
+      }
+
+      const existing = this.tasks.get(task.taskId);
+      if (
+        existing &&
+        (existing.record.status === "queued" ||
+          existing.record.status === "running" ||
+          existing.record.status === "blocked")
+      ) {
+        throw new Error(`Task "${task.taskId}" is already active`);
+      }
+
+      const metadataKey =
+        typeof task.metadata?.idempotencyKey === "string" &&
+        task.metadata.idempotencyKey.trim().length > 0
+          ? task.metadata.idempotencyKey.trim()
+          : undefined;
+      if (metadataKey) {
+        if (seenIdempotencyKeys.has(metadataKey)) {
+          throw new Error(`Duplicate idempotencyKey "${metadataKey}" in wave "${waveId}"`);
+        }
+        seenIdempotencyKeys.add(metadataKey);
+        if (this.durableStore) {
+          const persisted = this.durableStore.getTaskByIdempotencyKey(metadataKey);
+          if (persisted) {
+            throw new Error(
+              `Cannot reuse idempotencyKey "${metadataKey}" in wave "${waveId}" (already used by task "${persisted.taskId}" with status "${persisted.status}")`,
+            );
+          }
+        }
+      }
+    }
+
+    const now = new Date().toISOString();
+    const taskIds = parsed.tasks.map((t) => t.taskId);
+    const waveRecord: DurableWaveRecord = {
+      waveId,
+      goal: parsed.goal,
+      wakeMode,
+      totalCount: parsed.tasks.length,
+      status: "active",
+      taskIds,
+      createdAt: now,
+      updatedAt: now,
+    };
+    this.waves.set(waveId, { ...waveRecord, taskIds: [...taskIds] });
+    this.durableStore?.upsertWave(waveRecord);
+
+    const records: TaskRecord[] = [];
+    for (let i = 0; i < parsed.tasks.length; i += 1) {
+      const task = parsed.tasks[i];
+      if (!task) {
+        continue;
+      }
+      const record = await this.dispatch({
+        ...task,
+        waveId,
+        wakeMode,
+        waveIndex: i,
+        waveTotal: parsed.tasks.length,
+      });
+      records.push(record);
+    }
+
+    return {
+      waveId,
+      wakeMode,
+      taskIds,
+      records,
+    };
+  }
+
+  cancelWave(waveId: string, reason = "Wave cancelled by supervisor"): CancelWaveResult {
+    const wave = this.loadWave(waveId);
+    if (!wave) {
+      throw new Error(`Unknown waveId: ${waveId}`);
+    }
+    if (wave.status !== "active") {
+      return { waveId, cancelledTaskIds: [], status: wave.status };
+    }
+
+    for (const [taskId, entry] of Array.from(this.pendingVerifyTimers.entries())) {
+      if (entry.waveId === waveId) {
+        clearTimeout(entry.timer);
+        this.pendingVerifyTimers.delete(taskId);
+      }
+    }
+
+    this.cancellingWaves.add(waveId);
+    const cancelledTaskIds: string[] = [];
+    const cancelledIdSet = new Set<string>();
+    try {
+      for (const taskId of wave.taskIds) {
+        const status = this.getTaskStatus(taskId);
+        if (status === "queued" || status === "running" || status === "blocked") {
+          cancelledTaskIds.push(taskId);
+          cancelledIdSet.add(taskId);
+          this.cancelTask(taskId, reason);
+        }
+      }
+    } finally {
+      this.cancellingWaves.delete(waveId);
+    }
+
+    let completedCount = 0;
+    let failedCount = 0;
+    let cancelledCount = 0;
+    let interruptedCount = 0;
+    for (const taskId of wave.taskIds) {
+      const status = this.getTaskStatus(taskId);
+      if (cancelledIdSet.has(taskId) || status === "cancelled") {
+        cancelledCount += 1;
+      } else if (status === "completed") {
+        completedCount += 1;
+      } else if (status === "failed") {
+        failedCount += 1;
+      } else if (status === "interrupted") {
+        interruptedCount += 1;
+      }
+    }
+
+    const now = new Date().toISOString();
+    wave.status = "cancelled";
+    wave.updatedAt = now;
+    wave.settledAt = now;
+    this.waves.set(waveId, { ...wave, taskIds: [...wave.taskIds] });
+    this.durableStore?.updateWaveStatus(waveId, "cancelled", { settledAt: now, updatedAt: now });
+    this.emitWaveSettledEvent(wave, {
+      completedCount,
+      failedCount,
+      cancelledCount,
+      interruptedCount,
+      timestamp: now,
+    });
+
+    return {
+      waveId,
+      cancelledTaskIds,
+      status: "cancelled",
+    };
+  }
+
+  ackTaskSettled(
+    oldTaskId: string,
+    opts?: { replacedByTaskId?: string },
+  ): DurableWaveRecord | undefined {
+    const pending = this.pendingVerifyTimers.get(oldTaskId);
+    let waveId = pending?.waveId;
+    if (pending) {
+      clearTimeout(pending.timer);
+      this.pendingVerifyTimers.delete(oldTaskId);
+    }
+
+    if (!waveId) {
+      waveId = this.findActiveWaveIdForTask(oldTaskId);
+    }
+    if (!waveId) {
+      return undefined;
+    }
+
+    if (opts?.replacedByTaskId) {
+      const wave = this.loadWave(waveId);
+      if (wave?.status !== "active") {
+        return wave ? { ...wave, taskIds: [...wave.taskIds] } : undefined;
+      }
+      const idx = wave.taskIds.indexOf(oldTaskId);
+      if (idx !== -1) {
+        const nextTaskIds = [...wave.taskIds];
+        nextTaskIds[idx] = opts.replacedByTaskId;
+        const updatedAt = new Date().toISOString();
+        const updatedWave: DurableWaveRecord = {
+          ...wave,
+          taskIds: nextTaskIds,
+          updatedAt,
+        };
+        this.waves.set(waveId, updatedWave);
+        this.durableStore?.replaceWaveTaskId(waveId, oldTaskId, opts.replacedByTaskId);
+        return { ...updatedWave, taskIds: [...updatedWave.taskIds] };
+      }
+      return { ...wave, taskIds: [...wave.taskIds] };
+    }
+
+    return this.maybeSettleWave(waveId) ?? this.getWave(waveId);
   }
 
   async dispatch(rawSpec: WorkerTaskSpec, options?: DispatchOptions): Promise<TaskRecord> {
@@ -1244,13 +1647,6 @@ export class TaskSupervisor {
       throw new Error(`Task "${spec.taskId}" is already active`);
     }
 
-    let worktree: HerdrWorktreeResult | undefined;
-    let worktreeBaseRef: string | undefined;
-    if ((spec.workerKind === "pi" || spec.workerKind === "herdr") && spec.repoRoot) {
-      worktree = await this.herdr.createWorktree(spec.repoRoot, spec.taskId, spec.branchBase);
-      worktreeBaseRef = await getGitHeadSha(worktree.repoRoot);
-    }
-
     const sednaSessionId =
       spec.workerKind === "sedna"
         ? (spec.sednaSessionId ?? buildSessionId(spec.taskId))
@@ -1263,14 +1659,12 @@ export class TaskSupervisor {
       workerKind: spec.workerKind,
       goal: spec.goal,
       status: "queued",
-      repoRoot: worktree?.repoRoot,
-      worktreePath: worktree?.worktreePath,
-      worktreeBranch: worktree?.branch,
-      worktreeBackend: worktree?.backend,
-      worktreeWorkspaceId: worktree?.workspaceId,
-      worktreeState: worktree ? "active" : undefined,
-      worktreeBaseRef,
+      repoRoot: spec.repoRoot,
       sednaSessionId,
+      waveId: spec.waveId,
+      wakeMode: spec.wakeMode,
+      waveIndex: spec.waveIndex,
+      waveTotal: spec.waveTotal,
       createdAt: now,
       updatedAt: now,
     };
@@ -1280,22 +1674,243 @@ export class TaskSupervisor {
       record,
       spec,
       controller,
-      worktree,
       events: [],
       messages: [],
       steeringInbox: [],
     };
+    state.completionPromise = new Promise<TaskRecord>((resolve) => {
+      state.completionResolver = resolve;
+    });
     this.tasks.set(spec.taskId, state);
     this.persistTask(record, {
       idempotencyKey,
       herdrAgent: spec.herdrAgent,
+      repoRoot: spec.repoRoot,
+      waveId: spec.waveId,
+      wakeMode: spec.wakeMode,
+      waveIndex: spec.waveIndex,
+      waveTotal: spec.waveTotal,
       specJson: JSON.stringify(spec),
     });
 
     this.emitStateEvent(spec.taskId, spec.workerKind, "queued", `Queued ${spec.workerKind} task`);
 
-    state.completionPromise = this.runTask(spec, runner, state);
-    return { ...record };
+    this.pendingQueue.push({ spec, runner, state });
+    this.drainQueue();
+    return { ...state.record };
+  }
+
+  private countActiveSlotsForKind(workerKind: WorkerKind): number {
+    let count = 0;
+    for (const activeKind of this.activeSlots.values()) {
+      if (activeKind === workerKind) {
+        count += 1;
+      }
+    }
+    return count;
+  }
+
+  private canAcquireSlot(workerKind: WorkerKind): boolean {
+    if (this.activeSlots.size >= this.maxGlobalConcurrency) {
+      return false;
+    }
+    const kindLimit = this.perWorkerKindConcurrency[workerKind];
+    return this.countActiveSlotsForKind(workerKind) < kindLimit;
+  }
+
+  private acquireSlot(taskId: string, workerKind: WorkerKind): void {
+    this.activeSlots.set(taskId, workerKind);
+  }
+
+  private releaseSlot(taskId: string): void {
+    this.activeSlots.delete(taskId);
+  }
+
+  private drainQueue(): void {
+    if (this.stopping) {
+      return;
+    }
+    let idx = 0;
+    while (idx < this.pendingQueue.length) {
+      if (this.activeSlots.size >= this.maxGlobalConcurrency) {
+        break;
+      }
+      const entry = this.pendingQueue[idx];
+      if (!entry) {
+        idx += 1;
+        continue;
+      }
+      if (!this.canAcquireSlot(entry.spec.workerKind)) {
+        idx += 1;
+        continue;
+      }
+      this.pendingQueue.splice(idx, 1);
+      this.acquireSlot(entry.state.record.taskId, entry.spec.workerKind);
+      void this.runTask(entry.spec, entry.runner, entry.state);
+    }
+  }
+
+  private loadWave(waveId: string): DurableWaveRecord | undefined {
+    const inMemory = this.waves.get(waveId);
+    if (inMemory) {
+      return inMemory;
+    }
+    const persisted = this.durableStore?.getWave(waveId);
+    if (persisted) {
+      const copy: DurableWaveRecord = { ...persisted, taskIds: [...persisted.taskIds] };
+      this.waves.set(waveId, copy);
+      return copy;
+    }
+    return undefined;
+  }
+
+  private findActiveWaveIdForTask(taskId: string): string | undefined {
+    const taskWaveId = this.tasks.get(taskId)?.record.waveId;
+    if (taskWaveId) {
+      const wave = this.loadWave(taskWaveId);
+      if (wave && wave.status === "active") {
+        return wave.waveId;
+      }
+    }
+    for (const wave of this.waves.values()) {
+      if (wave.status === "active" && wave.taskIds.includes(taskId)) {
+        return wave.waveId;
+      }
+    }
+    if (this.durableStore) {
+      for (const wave of this.durableStore.listWaves(["active"])) {
+        if (wave.taskIds.includes(taskId)) {
+          this.waves.set(wave.waveId, { ...wave, taskIds: [...wave.taskIds] });
+          return wave.waveId;
+        }
+      }
+    }
+    return undefined;
+  }
+
+  private getTaskStatus(taskId: string): TaskStatus | undefined {
+    const inMemory = this.tasks.get(taskId)?.record.status;
+    if (inMemory) {
+      return inMemory;
+    }
+    return this.durableStore?.getTask(taskId)?.status;
+  }
+
+  private markPendingVerify(taskId: string, waveId: string): void {
+    const existing = this.pendingVerifyTimers.get(taskId);
+    if (existing) {
+      clearTimeout(existing.timer);
+    }
+    const timer = setTimeout(() => {
+      const current = this.pendingVerifyTimers.get(taskId);
+      if (!current || current.timer !== timer) {
+        return;
+      }
+      this.pendingVerifyTimers.delete(taskId);
+      this.maybeSettleWave(waveId);
+    }, this.pendingVerifyTimeoutMs);
+    timer.unref?.();
+    this.pendingVerifyTimers.set(taskId, { waveId, timer });
+  }
+
+  private hasPendingVerifyForWave(waveId: string): boolean {
+    for (const entry of this.pendingVerifyTimers.values()) {
+      if (entry.waveId === waveId) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private maybeSettleWave(waveId: string): DurableWaveRecord | undefined {
+    if (this.cancellingWaves.has(waveId)) {
+      return undefined;
+    }
+    const wave = this.loadWave(waveId);
+    if (wave?.status !== "active") {
+      return undefined;
+    }
+    if (this.hasPendingVerifyForWave(waveId)) {
+      return undefined;
+    }
+
+    let completedCount = 0;
+    let failedCount = 0;
+    let cancelledCount = 0;
+    let interruptedCount = 0;
+    for (const taskId of wave.taskIds) {
+      const status = this.getTaskStatus(taskId);
+      if (!status || !TERMINAL_TASK_STATUSES.has(status)) {
+        return undefined;
+      }
+      if (status === "completed") {
+        completedCount += 1;
+      } else if (status === "failed") {
+        failedCount += 1;
+      } else if (status === "cancelled") {
+        cancelledCount += 1;
+      } else if (status === "interrupted") {
+        interruptedCount += 1;
+      }
+    }
+
+    const total = wave.taskIds.length;
+    let nextStatus: WaveStatus;
+    if (total > 0 && completedCount === total) {
+      nextStatus = "completed";
+    } else if (total > 0 && cancelledCount === total) {
+      nextStatus = "cancelled";
+    } else if (interruptedCount > 0 && failedCount === 0) {
+      nextStatus = "interrupted";
+    } else {
+      nextStatus = "partial_failed";
+    }
+
+    const now = new Date().toISOString();
+    wave.status = nextStatus;
+    wave.updatedAt = now;
+    wave.settledAt = now;
+    this.waves.set(waveId, { ...wave, taskIds: [...wave.taskIds] });
+    this.durableStore?.updateWaveStatus(waveId, nextStatus, { settledAt: now, updatedAt: now });
+    this.emitWaveSettledEvent(wave, {
+      completedCount,
+      failedCount,
+      cancelledCount,
+      interruptedCount,
+      timestamp: now,
+    });
+    return { ...wave, taskIds: [...wave.taskIds] };
+  }
+
+  private emitWaveSettledEvent(
+    wave: DurableWaveRecord,
+    counts: {
+      completedCount: number;
+      failedCount: number;
+      cancelledCount: number;
+      interruptedCount: number;
+      timestamp: string;
+    },
+  ): void {
+    const startMs = Date.parse(wave.createdAt);
+    const endMs = Date.parse(counts.timestamp);
+    const durationMs =
+      Number.isFinite(startMs) && Number.isFinite(endMs) ? Math.max(0, endMs - startMs) : 0;
+    const event: WaveSettledEvent = {
+      type: "wave_settled",
+      waveId: wave.waveId,
+      wakeMode: wave.wakeMode,
+      status: wave.status,
+      ...(wave.goal !== undefined ? { goal: wave.goal } : {}),
+      taskIds: [...wave.taskIds],
+      completedCount: counts.completedCount,
+      failedCount: counts.failedCount,
+      cancelledCount: counts.cancelledCount,
+      interruptedCount: counts.interruptedCount,
+      durationMs,
+      timestamp: counts.timestamp,
+    };
+    this.bus.emit(event);
   }
 
   resumeTask(taskId: string, payload?: unknown): void {
@@ -1330,6 +1945,35 @@ export class TaskSupervisor {
       throw new Error(`Unknown taskId: ${taskId}`);
     }
     state.controller.abort(new Error(reason));
+
+    const queueIdx = this.pendingQueue.findIndex((item) => item.state.record.taskId === taskId);
+    if (queueIdx !== -1) {
+      this.pendingQueue.splice(queueIdx, 1);
+      const now = new Date().toISOString();
+      state.record.status = "cancelled";
+      state.record.error = reason;
+      state.record.blockKind = undefined;
+      state.record.blockReason = undefined;
+      state.record.updatedAt = now;
+      this.persistTask(state.record);
+      this.emitExitEvent({
+        type: "exit",
+        taskId: state.record.taskId,
+        workerKind: state.record.workerKind,
+        exitCode: 1,
+        stderr: reason,
+        durationMs: 0,
+        ...(state.record.waveId ? { waveId: state.record.waveId } : {}),
+        timestamp: now,
+      });
+      state.completionResolver?.({ ...state.record });
+      if (state.record.waveId) {
+        this.maybeSettleWave(state.record.waveId);
+      }
+      this.drainQueue();
+      return;
+    }
+
     if (state.resumeRejecter) {
       const reject = state.resumeRejecter;
       state.resumeResolver = undefined;
@@ -1517,11 +2161,16 @@ export class TaskSupervisor {
           taskId: spec.taskId,
           workerKind: spec.workerKind,
           ...block,
+          ...(state.record.waveId ? { waveId: state.record.waveId } : {}),
           timestamp: state.record.updatedAt,
         };
         this.bus.emit(event);
         this.durableStore?.appendEvent(event.taskId, event.type, event);
         this.pushInspectEvent(event.taskId, event.type, block.reason, event.timestamp);
+        if (spec.workerKind !== "cua") {
+          this.releaseSlot(spec.taskId);
+          this.drainQueue();
+        }
       },
       emitProgress: (kind, text) => {
         this.emitProgressEvent(spec.taskId, spec.workerKind, kind, text);
@@ -1601,6 +2250,33 @@ export class TaskSupervisor {
     };
 
     try {
+      if ((spec.workerKind === "pi" || spec.workerKind === "herdr") && spec.repoRoot) {
+        const worktree = await this.herdr.createWorktree(
+          spec.repoRoot,
+          spec.taskId,
+          spec.branchBase,
+        );
+        const worktreeBaseRef = await getGitHeadSha(worktree.repoRoot);
+        state.worktree = worktree;
+        state.record.repoRoot = worktree.repoRoot;
+        state.record.worktreePath = worktree.worktreePath;
+        state.record.worktreeBranch = worktree.branch;
+        state.record.worktreeBackend = worktree.backend;
+        state.record.worktreeWorkspaceId = worktree.workspaceId;
+        state.record.worktreeState = "active";
+        state.record.worktreeBaseRef = worktreeBaseRef;
+        state.record.updatedAt = new Date().toISOString();
+        ctx.worktreePath = worktree.worktreePath;
+        ctx.worktreeBranch = worktree.branch;
+        ctx.worktreeBaseRef = worktreeBaseRef;
+        this.persistTask(state.record);
+        if (state.controller.signal.aborted) {
+          throw state.controller.signal.reason instanceof Error
+            ? state.controller.signal.reason
+            : new Error("Task aborted");
+        }
+      }
+
       const rawReceipt = await runner.execute(spec, ctx);
       const receipt = WorkerDoneReceiptSchema.parse(rawReceipt);
       const exitCode = receipt.status === "failed" ? 1 : 0;
@@ -1646,6 +2322,13 @@ export class TaskSupervisor {
         await this.maybeCleanupWorktreeOnExit(spec.taskId);
       }
 
+      if (state.record.waveId && receipt.status === "completed" && !receipt.verification.passed) {
+        const wave = this.loadWave(state.record.waveId);
+        if (wave && wave.status === "active" && wave.wakeMode === "all") {
+          this.markPendingVerify(spec.taskId, state.record.waveId);
+        }
+      }
+
       this.emitExitEvent({
         type: "exit",
         taskId: spec.taskId,
@@ -1653,6 +2336,7 @@ export class TaskSupervisor {
         exitCode,
         receipt: finalReceipt,
         durationMs: Math.max(0, Date.now() - startedAt),
+        ...(state.record.waveId ? { waveId: state.record.waveId } : {}),
         timestamp: state.record.updatedAt,
       });
 
@@ -1689,10 +2373,18 @@ export class TaskSupervisor {
         exitCode: 1,
         stderr: message,
         durationMs: Math.max(0, Date.now() - startedAt),
+        ...(state.record.waveId ? { waveId: state.record.waveId } : {}),
         timestamp: state.record.updatedAt,
       });
 
       return { ...state.record };
+    } finally {
+      this.releaseSlot(spec.taskId);
+      state.completionResolver?.({ ...state.record });
+      if (state.record.waveId) {
+        this.maybeSettleWave(state.record.waveId);
+      }
+      this.drainQueue();
     }
   }
 
@@ -1794,13 +2486,17 @@ export class TaskSupervisor {
   }
 
   private emitExitEvent(event: ExitEvent): void {
-    this.bus.emit(event);
-    this.durableStore?.appendEvent(event.taskId, event.type, event);
+    const waveId = event.waveId ?? this.tasks.get(event.taskId)?.record.waveId;
+    const enriched: ExitEvent = waveId && !event.waveId ? { ...event, waveId } : event;
+    this.bus.emit(enriched);
+    this.durableStore?.appendEvent(enriched.taskId, enriched.type, enriched);
     this.pushInspectEvent(
-      event.taskId,
-      event.type,
-      event.stderr ? `exit=${event.exitCode}: ${event.stderr}` : `exit=${event.exitCode}`,
-      event.timestamp,
+      enriched.taskId,
+      enriched.type,
+      enriched.stderr
+        ? `exit=${enriched.exitCode}: ${enriched.stderr}`
+        : `exit=${enriched.exitCode}`,
+      enriched.timestamp,
     );
   }
 
@@ -1818,12 +2514,14 @@ export class TaskSupervisor {
     if (truncated.length === 0) {
       return;
     }
+    const waveId = this.tasks.get(taskId)?.record.waveId;
     const event: ProgressEvent = {
       type: "progress",
       taskId,
       workerKind,
       kind,
       text: truncated,
+      ...(waveId ? { waveId } : {}),
       timestamp: new Date().toISOString(),
     };
     this.bus.emit(event);
@@ -1835,12 +2533,14 @@ export class TaskSupervisor {
     phase: StateEvent["phase"],
     summary: string,
   ): void {
+    const waveId = this.tasks.get(taskId)?.record.waveId;
     const event: StateEvent = {
       type: "state",
       taskId,
       workerKind,
       phase,
       summary,
+      ...(waveId ? { waveId } : {}),
       timestamp: new Date().toISOString(),
     };
     this.bus.emit(event);

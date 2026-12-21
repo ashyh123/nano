@@ -44,6 +44,8 @@ import {
   type RouteType,
   type SocketEvent,
   type SystemPromptBudgetReport,
+  type WaveStatus,
+  type WaveWakeMode,
   type WorkerDoneReceipt,
   WorkerDoneReceiptSchema,
   type WorkerKind,
@@ -76,6 +78,7 @@ Nano Thin Router. Fast Triage: answer Q&A, lookups, status directly.
 - Archive L3: obelisk_search, ledger_search, ledger_drilldown.
 - Dreaming: dream_status (diff, L0 proposals).
 - Workers: dispatch_worker, message_worker, inspect_worker (<=2KB), resume_blocked_task.
+- Batch: dispatch_batch (parallel waves, default wakeMode=all).
 - Worktrees: list_worker_worktrees, merge_worker_worktree, discard_worker_worktree.
 
 ### Routing Records & Staying Calm
@@ -290,6 +293,13 @@ export interface ThinRouterOptions {
   onCard?: (card: LayeredCard) => void;
   onActivity?: () => void;
   onTaskDispatched?: (record: TaskRecord, spec: WorkerTaskSpec) => void;
+  onWaveDispatched?: (info: {
+    waveId: string;
+    goal?: string;
+    wakeMode: WaveWakeMode;
+    taskIds: string[];
+    specs: WorkerTaskSpec[];
+  }) => void;
   calmGuard?: CalmGuard;
   maxOnlineWritesPerTurn?: number;
   sessionId?: string;
@@ -321,10 +331,67 @@ export interface WorkerCompletionUpdate {
   fileTrails?: Array<{ path: string; changeType: string }>;
   artifacts?: string[];
   nextActions?: string[];
+  /** Optional wave index for deterministic ordering inside batch callbacks. */
+  waveIndex?: number;
   /** Structured 口径/基线 fields carried from the worker receipt. */
   report?: CompletionReport;
   /** Optional git worktree state summary carried from the worker receipt. */
   worktree?: ReceiptWorktreeSummary;
+}
+
+export interface WaveCompletionMeta {
+  waveId: string;
+  goal?: string;
+  status?: WaveStatus;
+}
+
+export interface HandleWorkerCompletionOptions {
+  consumedTaskIds?: string[];
+  waveMeta?: WaveCompletionMeta;
+}
+
+export interface DispatchWorkerTaskParams {
+  taskId?: string;
+  workerKind: WorkerKind;
+  herdrAgent?: HerdrAgentKind;
+  goal: string;
+  instructions: string;
+  cwd?: string;
+  repoRoot?: string;
+  branchBase?: string;
+  timeoutMs?: number;
+  sednaSessionId?: string;
+  sednaSpace?: string;
+  command?: string;
+  args?: string[];
+  idempotencyKey?: string;
+}
+
+export interface BatchDispatchRejectedTask {
+  taskId: string;
+  workerKind: WorkerKind;
+  goal: string;
+  error: "SELF_TERMINATION_BLOCKED" | "CIRCUIT_OPEN";
+  reason?: string;
+  message: string;
+  failures?: number;
+  retryAfterMs?: number;
+}
+
+export interface ThinRouterDispatchBatchInput {
+  waveId?: string;
+  goal?: string;
+  wakeMode?: WaveWakeMode;
+  tasks: DispatchWorkerTaskParams[];
+}
+
+export interface ThinRouterDispatchBatchResult {
+  waveId?: string;
+  wakeMode: WaveWakeMode;
+  taskIds: string[];
+  records: TaskRecord[];
+  rejected: BatchDispatchRejectedTask[];
+  confirmation: string;
 }
 
 export interface RecordSupervisorExitOptions {
@@ -1028,11 +1095,11 @@ function firstMeaningful(...parts: Array<string | undefined>): string {
   return "";
 }
 
-function truncateTaskBody(text: string): string {
-  if (text.length <= TASK_BODY_MAX_CHARS) {
+function truncateTaskBody(text: string, maxChars = TASK_BODY_MAX_CHARS): string {
+  if (text.length <= maxChars) {
     return text;
   }
-  return `${text.slice(0, TASK_BODY_MAX_CHARS - 1)}…`;
+  return `${text.slice(0, maxChars - 1)}…`;
 }
 
 /**
@@ -1279,11 +1346,117 @@ export const WORKER_CALLBACK_TOOL_NAMES: ReadonlySet<string> = new Set([
   "list_worker_worktrees",
 ]);
 
+export const WORKER_CALLBACK_PROMPT_MAX_BYTES = 16_384;
 const WORKER_CALLBACK_EVIDENCE_MAX_CHARS = 1600;
 const WORKER_CALLBACK_STDERR_MAX_CHARS = 600;
 const WORKER_CALLBACK_MAX_FILE_TRAILS = 10;
 const WORKER_CALLBACK_MAX_ARTIFACTS = 5;
 const LIST_WORKTREES_MAX_ITEMS = 20;
+
+const DISPATCH_WORKER_PARAMS_SCHEMA = Type.Object({
+  taskId: Type.Optional(Type.String()),
+  workerKind: Type.Union([
+    Type.Literal("pi"),
+    Type.Literal("sedna"),
+    Type.Literal("cua"),
+    Type.Literal("headless"),
+    Type.Literal("herdr"),
+    Type.Literal("dreaming"),
+  ]),
+  herdrAgent: Type.Optional(
+    Type.Union([
+      Type.Literal("gemini"),
+      Type.Literal("codex"),
+      Type.Literal("devin"),
+      Type.Literal("pi"),
+      Type.Literal("agy"),
+    ]),
+  ),
+  goal: Type.String({ description: "High-level task goal" }),
+  instructions: Type.String({ description: "Detailed worker instructions" }),
+  cwd: Type.Optional(Type.String()),
+  repoRoot: Type.Optional(Type.String()),
+  branchBase: Type.Optional(Type.String()),
+  timeoutMs: Type.Optional(
+    Type.Integer({ minimum: 1, description: "Optional task timeout in milliseconds" }),
+  ),
+  sednaSessionId: Type.Optional(Type.String()),
+  sednaSpace: Type.Optional(Type.String()),
+  command: Type.Optional(
+    Type.String({ description: "Executable for headless direct execFile without shell" }),
+  ),
+  args: Type.Optional(Type.Array(Type.String(), { description: "Arguments paired with command" })),
+  idempotencyKey: Type.Optional(Type.String()),
+});
+
+function buildWorkerTaskSpecFromParams(
+  taskId: string,
+  params: DispatchWorkerTaskParams,
+): WorkerTaskSpec {
+  const metadata: Record<string, unknown> = {};
+  if (params.command !== undefined) {
+    metadata.command = params.command;
+  }
+  if (params.args !== undefined) {
+    metadata.args = params.args;
+  }
+  if (params.idempotencyKey !== undefined) {
+    metadata.idempotencyKey = params.idempotencyKey;
+  }
+  return {
+    taskId,
+    workerKind: params.workerKind,
+    herdrAgent: params.herdrAgent,
+    goal: params.goal,
+    instructions: params.instructions,
+    cwd: params.cwd,
+    repoRoot: params.repoRoot,
+    branchBase: params.branchBase,
+    timeoutMs: params.timeoutMs,
+    sednaSessionId: params.sednaSessionId,
+    sednaSpace: params.sednaSpace,
+    ...(Object.keys(metadata).length > 0 ? { metadata } : {}),
+  };
+}
+
+function utf8Bytes(text: string): number {
+  return Buffer.byteLength(text, "utf8");
+}
+
+function truncateUtf8Safe(text: string, maxBytes: number, ellipsis = "…"): string {
+  if (maxBytes <= 0) {
+    return "";
+  }
+  if (utf8Bytes(text) <= maxBytes) {
+    return text;
+  }
+  const ellipsisBytes = utf8Bytes(ellipsis);
+  if (maxBytes <= ellipsisBytes) {
+    let out = "";
+    let used = 0;
+    for (const ch of text) {
+      const b = utf8Bytes(ch);
+      if (used + b > maxBytes) {
+        break;
+      }
+      out += ch;
+      used += b;
+    }
+    return out;
+  }
+  const targetBytes = maxBytes - ellipsisBytes;
+  let out = "";
+  let used = 0;
+  for (const ch of text) {
+    const b = utf8Bytes(ch);
+    if (used + b > targetBytes) {
+      break;
+    }
+    out += ch;
+    used += b;
+  }
+  return `${out}${ellipsis}`;
+}
 
 function capCallbackText(text: string, maxChars: number): string {
   const trimmed = text.trim();
@@ -1304,11 +1477,260 @@ function inspectFingerprint(snapshot: {
   return `${snapshot.recentEvents.length}:${snapshot.outputTail ?? ""}`;
 }
 
-export function formatWorkerCompletionPrompt(updates: readonly WorkerCompletionUpdate[]): string {
-  const header =
-    updates.length === 1
-      ? "[后台任务完成通知 / Worker Completion Callback]"
-      : `[后台任务批量完成通知 (${updates.length} 项) / Worker Completion Callback]`;
+interface CallbackBlockRenderState {
+  summaryText: string;
+  evidenceText?: string;
+  stderrText?: string;
+  fileTrailCount: number;
+  artifactCount: number;
+  includeGoal: boolean;
+  includeBasis: boolean;
+  includeWorktree: boolean;
+  includeNextActions: boolean;
+  compactHeader: boolean;
+  droppedNotice: boolean;
+}
+
+function formatCallbackSkeletonLine(u: WorkerCompletionUpdate, idx: number): string {
+  const indexLabel = u.waveIndex !== undefined ? ` #${u.waveIndex}` : "";
+  return `### Task ${idx + 1}${indexLabel} [${u.workerKind}] ${u.outcome} (taskId: ${u.taskId})`;
+}
+
+function renderCallbackTaskBlock(
+  u: WorkerCompletionUpdate,
+  idx: number,
+  state: CallbackBlockRenderState,
+): string {
+  const lines: string[] = [
+    state.compactHeader ? formatCallbackSkeletonLine(u, idx) : `### Task ${idx + 1}`,
+  ];
+  if (state.includeGoal && u.goal?.trim()) {
+    lines.push(`- Goal: ${u.goal.trim()}`);
+  }
+  if (!state.compactHeader) {
+    lines.push(`- Worker: ${u.workerKind}`);
+    lines.push(`- Outcome: ${u.outcome}`);
+  }
+  if (u.durationMs !== undefined && Number.isFinite(u.durationMs) && u.durationMs >= 0) {
+    lines.push(`- Duration: ${formatDuration(u.durationMs)}`);
+  }
+  lines.push(`- Summary: ${state.summaryText}`);
+  if (state.includeBasis && u.report) {
+    const basisLine = formatReportBasisLine(u.report);
+    if (basisLine.length > 0) {
+      lines.push(`- ${basisLine}`);
+    }
+  }
+  if (state.evidenceText) {
+    lines.push(`- Evidence:\n${state.evidenceText}`);
+  }
+  if (state.stderrText) {
+    lines.push(`- Stderr:\n${state.stderrText}`);
+  }
+  if (u.fileTrails && u.fileTrails.length > 0 && state.fileTrailCount > 0) {
+    const trails = u.fileTrails
+      .slice(0, state.fileTrailCount)
+      .map((t) => `${t.path} (${t.changeType})`);
+    const extraCount = u.fileTrails.length - trails.length;
+    lines.push(`- Files: ${trails.join(", ")}${extraCount > 0 ? ` (+${extraCount} more)` : ""}`);
+  }
+  if (u.artifacts && u.artifacts.length > 0 && state.artifactCount > 0) {
+    const arts = u.artifacts.slice(0, state.artifactCount);
+    const extraCount = u.artifacts.length - arts.length;
+    lines.push(`- Artifacts: ${arts.join(", ")}${extraCount > 0 ? ` (+${extraCount} more)` : ""}`);
+  }
+  if (state.includeWorktree && u.worktree?.state === "pending_merge") {
+    const branchInfo = u.worktree.branch ? ` (branch: ${u.worktree.branch})` : "";
+    lines.push(
+      `- Worktree: pending_merge${branchInfo}; worktree 已保留，可提示用户使用 /merge ${u.taskId} 合并到主分支或 /discard ${u.taskId} 丢弃改动。`,
+    );
+  } else if (state.includeWorktree && u.worktree?.state === "conflict") {
+    const branchInfo = u.worktree.branch ? ` (branch: ${u.worktree.branch})` : "";
+    lines.push(
+      `- Worktree: conflict${branchInfo}; 存在合并冲突且已保留现场，请提醒用户手动解决或使用 /discard ${u.taskId} 丢弃改动。`,
+    );
+  }
+  if (state.includeNextActions && u.nextActions && u.nextActions.length > 0) {
+    lines.push(`- NextActions: ${u.nextActions.join("; ")}`);
+  }
+  if (state.droppedNotice) {
+    lines.push(`- (已裁剪部分详情，可用 inspect_worker 下钻查看 ${u.taskId})`);
+  }
+  return lines.join("\n");
+}
+
+function createInitialCallbackBlockState(
+  u: WorkerCompletionUpdate,
+  compactHeader: boolean,
+): CallbackBlockRenderState {
+  return {
+    summaryText: u.summary.trim() || u.outcome,
+    evidenceText: u.evidence?.trim()
+      ? capCallbackText(u.evidence, WORKER_CALLBACK_EVIDENCE_MAX_CHARS)
+      : undefined,
+    stderrText:
+      u.outcome === "failed" && u.stderr?.trim()
+        ? capCallbackText(u.stderr, WORKER_CALLBACK_STDERR_MAX_CHARS)
+        : undefined,
+    fileTrailCount: u.fileTrails
+      ? Math.min(u.fileTrails.length, WORKER_CALLBACK_MAX_FILE_TRAILS)
+      : 0,
+    artifactCount: u.artifacts ? Math.min(u.artifacts.length, WORKER_CALLBACK_MAX_ARTIFACTS) : 0,
+    includeGoal: Boolean(u.goal?.trim()),
+    includeBasis: Boolean(u.report),
+    includeWorktree: Boolean(
+      u.worktree?.state === "pending_merge" || u.worktree?.state === "conflict",
+    ),
+    includeNextActions: Boolean(u.nextActions && u.nextActions.length > 0),
+    compactHeader,
+    droppedNotice: false,
+  };
+}
+
+function shrinkFieldToFit(
+  u: WorkerCompletionUpdate,
+  idx: number,
+  state: CallbackBlockRenderState,
+  field: "evidenceText" | "stderrText" | "summaryText",
+  budget: number,
+): boolean {
+  const original = state[field];
+  if (!original) {
+    return false;
+  }
+  const withoutField = { ...state, [field]: field === "summaryText" ? "" : undefined };
+  const baseBytes = utf8Bytes(renderCallbackTaskBlock(u, idx, withoutField));
+  const available = budget - baseBytes;
+  if (available <= 0) {
+    return false;
+  }
+  const candidate = truncateUtf8Safe(original, available);
+  if (candidate.length === 0) {
+    return false;
+  }
+  const nextState = { ...state, [field]: candidate };
+  const nextRendered = renderCallbackTaskBlock(u, idx, nextState);
+  if (utf8Bytes(nextRendered) <= budget) {
+    state[field] = candidate;
+    return true;
+  }
+  return false;
+}
+
+function trimCallbackBlockToBudget(u: WorkerCompletionUpdate, idx: number, budget: number): string {
+  const state = createInitialCallbackBlockState(u, true);
+  let rendered = renderCallbackTaskBlock(u, idx, state);
+  if (utf8Bytes(rendered) <= budget) {
+    return rendered;
+  }
+
+  const fits = () => {
+    rendered = renderCallbackTaskBlock(u, idx, state);
+    return utf8Bytes(rendered) <= budget;
+  };
+
+  // Strict degradation order: evidence -> stderr -> fileTrails -> artifacts -> summary
+  if (state.evidenceText) {
+    state.droppedNotice = true;
+    if (shrinkFieldToFit(u, idx, state, "evidenceText", budget) && fits()) {
+      return rendered;
+    }
+    state.evidenceText = undefined;
+    if (fits()) {
+      return rendered;
+    }
+  }
+
+  if (state.stderrText) {
+    state.droppedNotice = true;
+    if (shrinkFieldToFit(u, idx, state, "stderrText", budget) && fits()) {
+      return rendered;
+    }
+    state.stderrText = undefined;
+    if (fits()) {
+      return rendered;
+    }
+  }
+
+  while (state.fileTrailCount > 0) {
+    state.droppedNotice = true;
+    state.fileTrailCount -= 1;
+    if (fits()) {
+      return rendered;
+    }
+  }
+
+  while (state.artifactCount > 0) {
+    state.droppedNotice = true;
+    state.artifactCount -= 1;
+    if (fits()) {
+      return rendered;
+    }
+  }
+
+  state.droppedNotice = true;
+  if (shrinkFieldToFit(u, idx, state, "summaryText", budget) && fits()) {
+    return rendered;
+  }
+
+  // Drop lower-priority metadata lines before losing the summary or skeleton
+  for (const key of [
+    "includeNextActions",
+    "includeBasis",
+    "includeGoal",
+    "includeWorktree",
+    "droppedNotice",
+  ] as const) {
+    if (state[key]) {
+      state[key] = false;
+      if (fits()) {
+        return rendered;
+      }
+    }
+  }
+
+  if (shrinkFieldToFit(u, idx, state, "summaryText", budget) && fits()) {
+    return rendered;
+  }
+
+  const skeleton = formatCallbackSkeletonLine(u, idx);
+  return truncateUtf8Safe(skeleton, budget);
+}
+
+export function formatWorkerCompletionPrompt(
+  updates: readonly WorkerCompletionUpdate[],
+  waveMeta?: WaveCompletionMeta,
+): string {
+  const shouldSortByWaveIndex =
+    waveMeta !== undefined || updates.some((u) => u.waveIndex !== undefined);
+  const orderedUpdates = shouldSortByWaveIndex
+    ? updates
+        .map((u, originalIdx) => ({ u, originalIdx }))
+        .sort((a, b) => {
+          const ai = a.u.waveIndex ?? Number.POSITIVE_INFINITY;
+          const bi = b.u.waveIndex ?? Number.POSITIVE_INFINITY;
+          if (ai !== bi) {
+            return ai - bi;
+          }
+          return a.originalIdx - b.originalIdx;
+        })
+        .map((entry) => entry.u)
+    : [...updates];
+
+  let header: string;
+  if (waveMeta) {
+    const completedCount = orderedUpdates.filter((u) => u.outcome === "completed").length;
+    const failedCount = orderedUpdates.length - completedCount;
+    const goalTrimmed = waveMeta.goal?.trim();
+    const goalPart = goalTrimmed ? ` | goal: ${goalTrimmed}` : "";
+    const statusPart = waveMeta.status ? ` | status: ${waveMeta.status}` : "";
+    header = `[后台任务波次完成通知 (${orderedUpdates.length} 项) | waveId: ${waveMeta.waveId}${goalPart}${statusPart} | 成功 ${completedCount} / 失败 ${failedCount} / Worker Completion Callback]`;
+  } else {
+    header =
+      orderedUpdates.length === 1
+        ? "[后台任务完成通知 / Worker Completion Callback]"
+        : `[后台任务批量完成通知 (${orderedUpdates.length} 项) / Worker Completion Callback]`;
+  }
 
   const instructions = [
     "请直接向用户汇报以下后台任务结果，使用简洁、口语化的中文（如果用户上下文是英文则匹配其语言）。",
@@ -1320,61 +1742,91 @@ export function formatWorkerCompletionPrompt(updates: readonly WorkerCompletionU
     "- 如需补充上下文，仅可使用只读工具查询记忆或任务状态，不要再次派发任务或向 worker 发消息。",
   ].join("\n");
 
-  const blocks = updates.map((u, idx) => {
-    const lines: string[] = [`### Task ${idx + 1}`];
-    if (u.goal?.trim()) {
-      lines.push(`- Goal: ${u.goal.trim()}`);
+  const fullBlocks = orderedUpdates.map((u, idx) =>
+    renderCallbackTaskBlock(u, idx, createInitialCallbackBlockState(u, false)),
+  );
+  const fullPrompt = [header, "", instructions, "", ...fullBlocks].join("\n");
+  if (utf8Bytes(fullPrompt) <= WORKER_CALLBACK_PROMPT_MAX_BYTES) {
+    return fullPrompt;
+  }
+
+  if (orderedUpdates.length === 0) {
+    return truncateUtf8Safe(fullPrompt, WORKER_CALLBACK_PROMPT_MAX_BYTES);
+  }
+
+  const truncationNotice =
+    "[提示：回调总内容超过 16KB 预算，部分详情已按优先级裁剪；如需查看完整内容请调用 inspect_worker 按 taskId 下钻。]";
+  const skeletons = orderedUpdates.map((u, idx) => formatCallbackSkeletonLine(u, idx));
+  const skeletonBytes = skeletons.map((s) => utf8Bytes(s));
+  const totalSkeletonBytes = skeletonBytes.reduce((sum, n) => sum + n, 0);
+
+  let preamble = [header, "", instructions, ""].join("\n");
+  // Reserve separator bytes for joining [preamble, ...blocks, truncationNotice] with "\n"
+  const joinOverhead = orderedUpdates.length + 1;
+  const minNoticeAndSkeletonBytes = utf8Bytes(truncationNotice) + totalSkeletonBytes + joinOverhead;
+  const maxPreambleBytes = Math.max(
+    0,
+    WORKER_CALLBACK_PROMPT_MAX_BYTES - minNoticeAndSkeletonBytes,
+  );
+  if (utf8Bytes(preamble) > maxPreambleBytes) {
+    preamble = truncateUtf8Safe(preamble, maxPreambleBytes);
+  }
+
+  const fixedBytes = utf8Bytes(preamble) + minNoticeAndSkeletonBytes;
+  const remainingBytes = Math.max(0, WORKER_CALLBACK_PROMPT_MAX_BYTES - fixedBytes);
+
+  const compactFullBlocks = orderedUpdates.map((u, idx) =>
+    renderCallbackTaskBlock(u, idx, createInitialCallbackBlockState(u, true)),
+  );
+  const fullNeeds = compactFullBlocks.map((b, i) =>
+    Math.max(0, utf8Bytes(b) - (skeletonBytes[i] ?? 0)),
+  );
+  const weights = orderedUpdates.map((u) => (u.outcome !== "completed" ? 1.5 : 1));
+  const extraBudgets = new Array<number>(orderedUpdates.length).fill(0);
+  const active = new Set<number>(orderedUpdates.map((_, i) => i));
+  let pool = remainingBytes;
+
+  while (active.size > 0 && pool > 0) {
+    let totalWeight = 0;
+    for (const i of active) {
+      totalWeight += weights[i] ?? 1;
     }
-    lines.push(`- Worker: ${u.workerKind}`);
-    lines.push(`- Outcome: ${u.outcome}`);
-    if (u.durationMs !== undefined && Number.isFinite(u.durationMs) && u.durationMs >= 0) {
-      lines.push(`- Duration: ${formatDuration(u.durationMs)}`);
-    }
-    lines.push(`- Summary: ${u.summary.trim() || u.outcome}`);
-    if (u.report) {
-      const basisLine = formatReportBasisLine(u.report);
-      if (basisLine.length > 0) {
-        lines.push(`- ${basisLine}`);
+    let settledAny = false;
+    for (const i of [...active]) {
+      const w = weights[i] ?? 1;
+      const share = Math.floor((pool * w) / totalWeight);
+      const need = fullNeeds[i] ?? 0;
+      if (need <= share) {
+        extraBudgets[i] = need;
+        pool -= need;
+        active.delete(i);
+        settledAny = true;
       }
     }
-    if (u.evidence?.trim()) {
-      lines.push(`- Evidence:\n${capCallbackText(u.evidence, WORKER_CALLBACK_EVIDENCE_MAX_CHARS)}`);
+    if (!settledAny) {
+      let allocated = 0;
+      const activeList = [...active];
+      for (let k = 0; k < activeList.length; k += 1) {
+        const i = activeList[k] as number;
+        const w = weights[i] ?? 1;
+        const share =
+          k === activeList.length - 1 ? pool - allocated : Math.floor((pool * w) / totalWeight);
+        extraBudgets[i] = Math.max(0, share);
+        allocated += extraBudgets[i] ?? 0;
+      }
+      break;
     }
-    if (u.outcome === "failed" && u.stderr?.trim()) {
-      lines.push(`- Stderr:\n${capCallbackText(u.stderr, WORKER_CALLBACK_STDERR_MAX_CHARS)}`);
-    }
-    if (u.fileTrails && u.fileTrails.length > 0) {
-      const trails = u.fileTrails
-        .slice(0, WORKER_CALLBACK_MAX_FILE_TRAILS)
-        .map((t) => `${t.path} (${t.changeType})`);
-      const extraCount = u.fileTrails.length - trails.length;
-      lines.push(`- Files: ${trails.join(", ")}${extraCount > 0 ? ` (+${extraCount} more)` : ""}`);
-    }
-    if (u.artifacts && u.artifacts.length > 0) {
-      const arts = u.artifacts.slice(0, WORKER_CALLBACK_MAX_ARTIFACTS);
-      const extraCount = u.artifacts.length - arts.length;
-      lines.push(
-        `- Artifacts: ${arts.join(", ")}${extraCount > 0 ? ` (+${extraCount} more)` : ""}`,
-      );
-    }
-    if (u.worktree?.state === "pending_merge") {
-      const branchInfo = u.worktree.branch ? ` (branch: ${u.worktree.branch})` : "";
-      lines.push(
-        `- Worktree: pending_merge${branchInfo}; worktree 已保留，可提示用户使用 /merge ${u.taskId} 合并到主分支或 /discard ${u.taskId} 丢弃改动。`,
-      );
-    } else if (u.worktree?.state === "conflict") {
-      const branchInfo = u.worktree.branch ? ` (branch: ${u.worktree.branch})` : "";
-      lines.push(
-        `- Worktree: conflict${branchInfo}; 存在合并冲突且已保留现场，请提醒用户手动解决或使用 /discard ${u.taskId} 丢弃改动。`,
-      );
-    }
-    if (u.nextActions && u.nextActions.length > 0) {
-      lines.push(`- NextActions: ${u.nextActions.join("; ")}`);
-    }
-    return lines.join("\n");
-  });
+  }
 
-  return [header, "", instructions, "", ...blocks].join("\n");
+  const trimmedBlocks = orderedUpdates.map((u, idx) =>
+    trimCallbackBlockToBudget(u, idx, (skeletonBytes[idx] ?? 0) + (extraBudgets[idx] ?? 0)),
+  );
+
+  const assembled = [preamble, ...trimmedBlocks, truncationNotice].join("\n");
+  if (utf8Bytes(assembled) <= WORKER_CALLBACK_PROMPT_MAX_BYTES) {
+    return assembled;
+  }
+  return truncateUtf8Safe(assembled, WORKER_CALLBACK_PROMPT_MAX_BYTES);
 }
 
 /**
@@ -1414,6 +1866,13 @@ export class ThinRouter {
   private readonly onCard?: (card: LayeredCard) => void;
   private readonly onActivity?: () => void;
   private readonly onTaskDispatched?: (record: TaskRecord, spec: WorkerTaskSpec) => void;
+  private readonly onWaveDispatched?: (info: {
+    waveId: string;
+    goal?: string;
+    wakeMode: WaveWakeMode;
+    taskIds: string[];
+    specs: WorkerTaskSpec[];
+  }) => void;
   private readonly writeBudgetTracker: WriteBudgetTracker;
   private readonly channel: string;
   private readonly dispatchConfirmation: DispatchConfirmationConfig;
@@ -1452,6 +1911,7 @@ export class ThinRouter {
     this.onCard = options.onCard;
     this.onActivity = options.onActivity;
     this.onTaskDispatched = options.onTaskDispatched;
+    this.onWaveDispatched = options.onWaveDispatched;
     this.writeBudgetTracker = new WriteBudgetTracker(options.maxOnlineWritesPerTurn);
     this.channel = options.channel ?? "router";
     this.dispatchConfirmation = options.dispatchConfirmation ?? {};
@@ -1980,123 +2440,47 @@ export class ThinRouter {
       label: "Dispatch Worker",
       description:
         "Dispatch an asynchronous background worker task via TaskSupervisor (pi: isolated coding/research worktree for natural-language goals; headless: stateless audits/scripts/builds as a literal shell command only, e.g. 'git status', NEVER natural language; sedna: browser automation; cua: native macOS GUI / Computer Use via cua-driver skill (WeChat, Calendar, Finder, System Settings, native desktop apps — NOT for browser-only tasks where sedna fits, and NOT for pure shell/code where headless/pi/herdr fit); herdr: interactive panes via headless herdr server — use agy for Gemini (Antigravity CLI), codex, or devin; avoid legacy gemini CLI unless GEMINI_API_KEY/GOOGLE_CLOUD_PROJECT is set; dreaming: nightly memory consolidation into Zone B). NEVER kill/pkill/restart pa-daemon from a worker; ask the user to restart it externally.",
-      parameters: Type.Object({
-        taskId: Type.Optional(Type.String()),
-        workerKind: Type.Union([
-          Type.Literal("pi"),
-          Type.Literal("sedna"),
-          Type.Literal("cua"),
-          Type.Literal("headless"),
-          Type.Literal("herdr"),
-          Type.Literal("dreaming"),
-        ]),
-        herdrAgent: Type.Optional(
-          Type.Union([
-            Type.Literal("gemini"),
-            Type.Literal("codex"),
-            Type.Literal("devin"),
-            Type.Literal("pi"),
-            Type.Literal("agy"),
-          ]),
-        ),
-        goal: Type.String({ description: "High-level task goal" }),
-        instructions: Type.String({ description: "Detailed worker instructions" }),
-        cwd: Type.Optional(Type.String()),
-        repoRoot: Type.Optional(Type.String()),
-        branchBase: Type.Optional(Type.String()),
-        timeoutMs: Type.Optional(
-          Type.Integer({ minimum: 1, description: "Optional task timeout in milliseconds" }),
-        ),
-        sednaSessionId: Type.Optional(Type.String()),
-        sednaSpace: Type.Optional(Type.String()),
-        command: Type.Optional(
-          Type.String({ description: "Executable for headless direct execFile without shell" }),
-        ),
-        args: Type.Optional(
-          Type.Array(Type.String(), { description: "Arguments paired with command" }),
-        ),
-        idempotencyKey: Type.Optional(Type.String()),
-      }),
+      parameters: DISPATCH_WORKER_PARAMS_SCHEMA,
       execute: async (_toolCallId, params) => {
         if (!this.supervisor) {
           throw new Error("TaskSupervisor is not configured on ThinRouter");
         }
         const taskId = params.taskId ?? `task-${randomUUID().slice(0, 8)}`;
         const workerKind = params.workerKind as WorkerKind;
-        if (workerKind === "headless") {
-          const instrSelfTerm = detectDaemonSelfTermination(params.instructions);
-          const cmdSelfTerm = params.command
-            ? detectDaemonSelfTermination(`${params.command} ${(params.args ?? []).join(" ")}`)
-            : { blocked: false as const };
-          const selfTerm = instrSelfTerm.blocked ? instrSelfTerm : cmdSelfTerm;
-          if (selfTerm.blocked) {
-            const routingEntry = this.memory.routing.record({
-              sessionId: this.sessionId,
-              channel: this.channel,
-              promptSummary: params.goal,
-              routeType: "worker_dispatch",
-              workerKind,
-              taskId,
-              reason: selfTerm.reason ?? "self_termination_blocked",
-              outcome: "blocked",
-            });
-            this.turnDispatchedRecordIds.push(routingEntry.id);
-            return makeToolTextResult({
-              error: "SELF_TERMINATION_BLOCKED",
-              taskId,
-              workerKind,
-              reason: selfTerm.reason,
-              message:
-                "Cannot kill or restart pa-daemon from a worker because the worker runs inside pa-daemon and would terminate itself. Tell the user the build is ready and ask them to restart pa-daemon externally.",
-            });
-          }
-        }
-        const circuit = this.calm.checkCircuit(workerKind);
-        if (circuit.open) {
-          const routingEntry = this.memory.routing.record({
-            sessionId: this.sessionId,
-            channel: this.channel,
-            promptSummary: params.goal,
-            routeType: "worker_dispatch",
-            workerKind,
-            taskId,
-            reason: circuit.message ?? `circuit_open:${workerKind}`,
-            outcome: "blocked",
-          });
-          this.turnDispatchedRecordIds.push(routingEntry.id);
-          return makeToolTextResult({
-            error: "CIRCUIT_OPEN",
-            workerKind,
-            taskId,
-            failures: circuit.failures,
-            retryAfterMs: circuit.retryAfterMs,
-            message: circuit.message,
-          });
-        }
-        const metadata: Record<string, unknown> = {};
-        if (params.command !== undefined) {
-          metadata.command = params.command;
-        }
-        if (params.args !== undefined) {
-          metadata.args = params.args;
-        }
-        if (params.idempotencyKey !== undefined) {
-          metadata.idempotencyKey = params.idempotencyKey;
-        }
-        const spec: WorkerTaskSpec = {
+        const safety = this.checkDispatchSafety({
           taskId,
           workerKind,
-          herdrAgent: params.herdrAgent as HerdrAgentKind | undefined,
           goal: params.goal,
           instructions: params.instructions,
-          cwd: params.cwd,
-          repoRoot: params.repoRoot,
-          branchBase: params.branchBase,
-          timeoutMs: params.timeoutMs,
-          sednaSessionId: params.sednaSessionId,
-          sednaSpace: params.sednaSpace,
-          ...(Object.keys(metadata).length > 0 ? { metadata } : {}),
-        };
+          command: params.command,
+          args: params.args,
+          inTurn: true,
+        });
+        if (!safety.ok) {
+          return makeToolTextResult(
+            safety.error === "SELF_TERMINATION_BLOCKED"
+              ? {
+                  error: safety.error,
+                  taskId: safety.taskId,
+                  workerKind: safety.workerKind,
+                  reason: safety.reason,
+                  message: safety.message,
+                }
+              : {
+                  error: safety.error,
+                  workerKind: safety.workerKind,
+                  taskId: safety.taskId,
+                  failures: safety.failures,
+                  retryAfterMs: safety.retryAfterMs,
+                  message: safety.message,
+                },
+          );
+        }
+        const spec = buildWorkerTaskSpecFromParams(taskId, {
+          ...params,
+          workerKind,
+          herdrAgent: params.herdrAgent as HerdrAgentKind | undefined,
+        });
         const routingEntry = this.memory.routing.record({
           sessionId: this.sessionId,
           channel: this.channel,
@@ -2138,6 +2522,53 @@ export class ThinRouter {
           ...record,
           nextStep:
             "Task dispatched asynchronously. End this turn now and reply to the user. Do NOT call inspect_worker to wait — completion is pushed automatically.",
+        });
+      },
+    });
+
+    const dispatchBatchTool = defineTool({
+      name: "dispatch_batch",
+      label: "Dispatch Batch",
+      description:
+        "Dispatch 1..20 independent background worker tasks as a single parallel wave via TaskSupervisor. By default wakeMode is 'all' (synthesize one combined report after the whole wave finishes); use 'each' to wake after each task finishes.",
+      parameters: Type.Object({
+        goal: Type.Optional(Type.String({ description: "Optional high-level wave goal" })),
+        wakeMode: Type.Optional(
+          Type.Union([Type.Literal("all"), Type.Literal("each")], {
+            description: "Wave wakeup mode: 'all' (default) or 'each'",
+          }),
+        ),
+        tasks: Type.Array(DISPATCH_WORKER_PARAMS_SCHEMA, {
+          minItems: 1,
+          maxItems: 20,
+          description: "Batch of 1..20 worker tasks to dispatch together",
+        }),
+      }),
+      execute: async (_toolCallId, params) => {
+        const result = await this.dispatchBatch(
+          {
+            goal: params.goal,
+            wakeMode: params.wakeMode,
+            tasks: params.tasks.map((t) => ({
+              ...t,
+              workerKind: t.workerKind as WorkerKind,
+              herdrAgent: t.herdrAgent as HerdrAgentKind | undefined,
+            })),
+          },
+          { inTurn: true },
+        );
+        return makeToolTextResult({
+          ...(result.waveId ? { waveId: result.waveId } : {}),
+          wakeMode: result.wakeMode,
+          taskIds: result.taskIds,
+          records: result.records,
+          rejected: result.rejected,
+          confirmation: result.confirmation,
+          ...(result.taskIds.length === 0 ? { error: "ALL_TASKS_REJECTED" } : {}),
+          nextStep:
+            result.taskIds.length > 0
+              ? "Batch wave dispatched asynchronously. End this turn now and reply to the user. Do NOT call inspect_worker to wait — completion is pushed automatically."
+              : "All tasks in the batch were rejected before dispatch. Inform the user clearly.",
         });
       },
     });
@@ -2373,6 +2804,7 @@ export class ThinRouter {
       ledgerSearchTool,
       ledgerDrilldownTool,
       dispatchWorkerTool,
+      dispatchBatchTool,
       resumeBlockedTaskTool,
       messageWorkerTool,
       inspectWorkerTool,
@@ -2415,19 +2847,25 @@ export class ThinRouter {
    * dialogue reply using a restricted read-only toolset (no dispatch/message/write
    * tools) serialized on the same `turnQueue` as `handleMessage`.
    */
-  handleWorkerCompletion(updates: WorkerCompletionUpdate[]): Promise<RouterTurnResult | null> {
+  handleWorkerCompletion(
+    updates: WorkerCompletionUpdate[],
+    options?: HandleWorkerCompletionOptions,
+  ): Promise<RouterTurnResult | null> {
     if (updates.length === 0) {
       return Promise.resolve(null);
     }
-    const prompt = formatWorkerCompletionPrompt(updates);
-    const consumedTaskIds = updates.map((u) => u.taskId);
+    const prompt = formatWorkerCompletionPrompt(updates, options?.waveMeta);
+    const consumedTaskIds = Array.from(
+      new Set([...(options?.consumedTaskIds ?? []), ...updates.map((u) => u.taskId)]),
+    );
     const primaryTaskId = updates[0]?.taskId;
+    const waveSuffix = options?.waveMeta ? ` (wave:${options.waveMeta.waveId})` : "";
     const promptSummary = (
       updates.length === 1
         ? updates[0]?.goal?.trim() ||
           updates[0]?.summary.trim() ||
           `worker_callback:${primaryTaskId}`
-        : `worker_callback:${updates.length} tasks`
+        : `worker_callback:${updates.length} tasks${waveSuffix}`
     ).slice(0, 200);
 
     const next = this.turnQueue.then(() =>
@@ -2474,9 +2912,10 @@ export class ThinRouter {
     const title = (
       this.completionReport.titleTemplate ?? DEFAULT_COMPLETION_REPORT_TITLE
     ).replaceAll("{taskId}", ids);
+    const maxChars = Math.min(2000, 300 * updates.length);
     const sections = [
       `完成时间：${formatBeijingTime(now, this.completionReport.timeZone)}`,
-      truncateTaskBody(conclusion),
+      truncateTaskBody(conclusion, maxChars),
     ];
     const basisLine = formatReportBasisLine(response.completionReport);
     if (basisLine.length > 0) {
@@ -2582,6 +3021,9 @@ export class ThinRouter {
       }
       throw err;
     } finally {
+      if (isWorkerCallback && options?.consumedTaskIds && options.consumedTaskIds.length > 0) {
+        this.consumePendingWorkerUpdates(options.consumedTaskIds);
+      }
       this.activeTurnCount -= 1;
     }
 
@@ -2696,6 +3138,237 @@ export class ThinRouter {
       systemPrompt,
       l0Sha256: this.l0Snapshot.sha256,
       dispatchedTaskIds,
+    };
+  }
+
+  /**
+   * Shared pre-dispatch safety guard for `dispatch_worker` and `dispatch_batch`:
+   * checks daemon self-termination commands (headless) and CalmGuard circuit breaker.
+   * Records a `blocked` routing entry when rejected.
+   */
+  private checkDispatchSafety(params: {
+    taskId: string;
+    workerKind: WorkerKind;
+    goal: string;
+    instructions: string;
+    command?: string;
+    args?: string[];
+    inTurn?: boolean;
+  }): { ok: true } | ({ ok: false } & BatchDispatchRejectedTask) {
+    if (params.workerKind === "headless") {
+      const instrSelfTerm = detectDaemonSelfTermination(params.instructions);
+      const cmdSelfTerm = params.command
+        ? detectDaemonSelfTermination(`${params.command} ${(params.args ?? []).join(" ")}`)
+        : { blocked: false as const };
+      const selfTerm = instrSelfTerm.blocked ? instrSelfTerm : cmdSelfTerm;
+      if (selfTerm.blocked) {
+        const routingEntry = this.memory.routing.record({
+          sessionId: this.sessionId,
+          channel: this.channel,
+          promptSummary: params.goal,
+          routeType: "worker_dispatch",
+          workerKind: params.workerKind,
+          taskId: params.taskId,
+          reason: selfTerm.reason ?? "self_termination_blocked",
+          outcome: "blocked",
+        });
+        if (params.inTurn) {
+          this.turnDispatchedRecordIds.push(routingEntry.id);
+        }
+        return {
+          ok: false,
+          taskId: params.taskId,
+          workerKind: params.workerKind,
+          goal: params.goal,
+          error: "SELF_TERMINATION_BLOCKED",
+          reason: selfTerm.reason,
+          message:
+            "Cannot kill or restart pa-daemon from a worker because the worker runs inside pa-daemon and would terminate itself. Tell the user the build is ready and ask them to restart pa-daemon externally.",
+        };
+      }
+    }
+
+    const circuit = this.calm.checkCircuit(params.workerKind);
+    if (circuit.open) {
+      const reason = circuit.message ?? `circuit_open:${params.workerKind}`;
+      const routingEntry = this.memory.routing.record({
+        sessionId: this.sessionId,
+        channel: this.channel,
+        promptSummary: params.goal,
+        routeType: "worker_dispatch",
+        workerKind: params.workerKind,
+        taskId: params.taskId,
+        reason,
+        outcome: "blocked",
+      });
+      if (params.inTurn) {
+        this.turnDispatchedRecordIds.push(routingEntry.id);
+      }
+      return {
+        ok: false,
+        taskId: params.taskId,
+        workerKind: params.workerKind,
+        goal: params.goal,
+        error: "CIRCUIT_OPEN",
+        reason,
+        failures: circuit.failures,
+        retryAfterMs: circuit.retryAfterMs,
+        message: circuit.message ?? `Circuit breaker open for worker "${params.workerKind}"`,
+      };
+    }
+
+    return { ok: true };
+  }
+
+  /**
+   * Dispatches a batch of 1..20 worker tasks as a single wave via TaskSupervisor.
+   * Tasks blocked by self-termination or circuit-breaker checks are collected in
+   * `rejected[]` and excluded from `waveTotal` so the wave never deadlocks waiting
+   * for rejected tasks.
+   */
+  async dispatchBatch(
+    input: ThinRouterDispatchBatchInput,
+    options?: { inTurn?: boolean },
+  ): Promise<ThinRouterDispatchBatchResult> {
+    if (!this.supervisor) {
+      throw new Error("TaskSupervisor is not configured on ThinRouter");
+    }
+    const wakeMode: WaveWakeMode = input.wakeMode ?? "all";
+    const inTurn = options?.inTurn ?? false;
+    const acceptedSpecs: WorkerTaskSpec[] = [];
+    const rejected: BatchDispatchRejectedTask[] = [];
+
+    for (const rawTask of input.tasks) {
+      const taskId = rawTask.taskId ?? `task-${randomUUID().slice(0, 8)}`;
+      const safety = this.checkDispatchSafety({
+        taskId,
+        workerKind: rawTask.workerKind,
+        goal: rawTask.goal,
+        instructions: rawTask.instructions,
+        command: rawTask.command,
+        args: rawTask.args,
+        inTurn,
+      });
+      if (!safety.ok) {
+        const { ok: _ok, ...rejectedEntry } = safety;
+        rejected.push(rejectedEntry);
+        continue;
+      }
+      acceptedSpecs.push(buildWorkerTaskSpecFromParams(taskId, rawTask));
+    }
+
+    if (acceptedSpecs.length === 0) {
+      return {
+        wakeMode,
+        taskIds: [],
+        records: [],
+        rejected,
+        confirmation: `未派发任何任务（${rejected.length} 项被安全规则或熔断拦截）`,
+      };
+    }
+
+    const pendingRoutingIds: Array<{ taskId: string; routingId: string }> = [];
+    for (const spec of acceptedSpecs) {
+      const routingEntry = this.memory.routing.record({
+        sessionId: this.sessionId,
+        channel: this.channel,
+        promptSummary: spec.goal,
+        routeType: "worker_dispatch",
+        workerKind: spec.workerKind,
+        taskId: spec.taskId,
+        reason: `dispatch_batch:${spec.workerKind}:${spec.goal.slice(0, 80)}`,
+        outcome: "pending",
+      });
+      pendingRoutingIds.push({ taskId: spec.taskId, routingId: routingEntry.id });
+      if (inTurn) {
+        this.turnDispatchedRecordIds.push(routingEntry.id);
+      }
+      this.dispatchRecordIdByTaskId.set(spec.taskId, routingEntry.id);
+    }
+
+    let result: Awaited<ReturnType<TaskSupervisor["dispatchBatch"]>>;
+    try {
+      result = await this.supervisor.dispatchBatch({
+        waveId: input.waveId,
+        goal: input.goal,
+        wakeMode,
+        tasks: acceptedSpecs,
+      });
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : "dispatch_batch_failed";
+      for (const entry of pendingRoutingIds) {
+        this.memory.routing.updateOutcome(entry.routingId, {
+          outcome: "failed",
+          reason,
+        });
+        this.dispatchRecordIdByTaskId.delete(entry.taskId);
+      }
+      throw err;
+    }
+
+    const waveTotal = result.records.length;
+    const dispatchedSpecs: WorkerTaskSpec[] = result.records.map((record, idx) => {
+      const baseSpec = acceptedSpecs[idx] as WorkerTaskSpec;
+      const pending = pendingRoutingIds[idx];
+      if (pending && record.taskId !== baseSpec.taskId) {
+        this.dispatchRecordIdByTaskId.delete(baseSpec.taskId);
+        this.dispatchRecordIdByTaskId.set(record.taskId, pending.routingId);
+        this.memory.routing.updateOutcome(pending.routingId, {
+          outcome: "pending",
+          taskId: record.taskId,
+        });
+      }
+      return {
+        ...baseSpec,
+        taskId: record.taskId,
+        waveId: record.waveId ?? result.waveId,
+        wakeMode: record.wakeMode ?? result.wakeMode,
+        waveIndex: record.waveIndex ?? idx,
+        waveTotal: record.waveTotal ?? waveTotal,
+      };
+    });
+
+    // Synchronously notify wave & task callbacks before the turn exits (<50ms fast-exit binding).
+    this.onWaveDispatched?.({
+      waveId: result.waveId,
+      goal: input.goal,
+      wakeMode: result.wakeMode,
+      taskIds: result.taskIds,
+      specs: dispatchedSpecs,
+    });
+    for (let idx = 0; idx < result.records.length; idx += 1) {
+      const record = result.records[idx];
+      const spec = dispatchedSpecs[idx];
+      if (record && spec) {
+        this.onTaskDispatched?.(record, spec);
+        if (inTurn) {
+          this.turnDispatchedTaskIds.push(record.taskId);
+          this.turnDispatchedGoals.set(record.taskId, spec.goal);
+        }
+      }
+    }
+
+    const confirmation = formatDispatchConfirmation(
+      result.records.map((record, idx) => ({
+        taskId: record.taskId,
+        goal: dispatchedSpecs[idx]?.goal,
+      })),
+      {
+        ...this.dispatchConfirmation,
+        dedupeMode: "skip",
+        ...(rejected.length > 0
+          ? { suffix: `另有 ${rejected.length} 项任务被安全规则或熔断拦截，未派发。` }
+          : {}),
+      },
+    );
+
+    return {
+      waveId: result.waveId,
+      wakeMode: result.wakeMode,
+      taskIds: result.taskIds,
+      records: result.records,
+      rejected,
+      confirmation,
     };
   }
 
@@ -2974,11 +3647,29 @@ export class ThinRouter {
 
       if (isTerminal) {
         if (opts?.originalSpec) {
+          const originalSpec = opts.originalSpec;
           const nextTaskId = `${rootTaskId}-rework-${nextAttempt}`;
+          const hasWaveFields =
+            originalSpec.waveId !== undefined ||
+            originalSpec.wakeMode !== undefined ||
+            originalSpec.waveIndex !== undefined ||
+            originalSpec.waveTotal !== undefined;
           const reworkSpec: WorkerTaskSpec = {
-            ...opts.originalSpec,
+            ...originalSpec,
             taskId: nextTaskId,
-            instructions: `${opts.originalSpec.instructions}\n\n${reworkMessage}`,
+            instructions: `${originalSpec.instructions}\n\n${reworkMessage}`,
+            ...(originalSpec.waveId !== undefined ? { waveId: originalSpec.waveId } : {}),
+            ...(originalSpec.wakeMode !== undefined ? { wakeMode: originalSpec.wakeMode } : {}),
+            ...(originalSpec.waveIndex !== undefined ? { waveIndex: originalSpec.waveIndex } : {}),
+            ...(originalSpec.waveTotal !== undefined ? { waveTotal: originalSpec.waveTotal } : {}),
+            ...(hasWaveFields
+              ? {
+                  metadata: {
+                    ...(originalSpec.metadata ?? {}),
+                    reworkOfTaskId: originalSpec.taskId,
+                  },
+                }
+              : {}),
           };
           const reworkRouting = this.memory.routing.record({
             sessionId: this.sessionId,
@@ -3104,7 +3795,7 @@ export class ThinRouter {
       return [card];
     }
 
-    if (event.type === "progress") {
+    if (event.type === "progress" || event.type === "wave_settled") {
       return [];
     }
 

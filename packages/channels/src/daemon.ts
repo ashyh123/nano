@@ -15,7 +15,10 @@ import {
   type DreamRunRecord,
   type LayeredCard,
   LayeredCardSchema,
+  type ReceiptWorktreeSummary,
   type SednaWebhookEvent,
+  type WaveStatus,
+  type WaveWakeMode,
   type WorkerTaskSpec,
   WorkerTaskSpecSchema,
 } from "@pa/protocol";
@@ -49,6 +52,7 @@ import {
   computeExitReason,
   createWorkerCompletionCoalescer,
   findDreamRunFromExit,
+  formatCancelWaveCard,
   formatCronJobsBody,
   formatDiscardResultCard,
   formatDreamDiffBody,
@@ -61,11 +65,13 @@ import {
   formatPruneWorktreesBody,
   formatRecapBody,
   formatRoutesBody,
+  formatSettledInterruptedWavesCard,
   formatSlotsCard,
   formatTasksBody,
   formatWorktreesBody,
   loadDotEnv,
   mapExitEventToRouteOutcome,
+  parseCancelWaveCommand,
   parseCronAddArgs,
   parseDispatchArgs,
   parseMergeCommand,
@@ -436,9 +442,89 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
     : null;
 
   type ReplyTarget = (card: LayeredCard) => Promise<void>;
+  interface WaveDispatchedInfo {
+    waveId: string;
+    goal?: string;
+    wakeMode: WaveWakeMode;
+    taskIds: string[];
+    specs: WorkerTaskSpec[];
+  }
+  interface WaveCompletionMeta {
+    waveId: string;
+    goal?: string;
+    status?: WaveStatus;
+  }
+  interface WorkerCompletionOptions {
+    consumedTaskIds?: string[];
+    waveMeta?: WaveCompletionMeta;
+  }
+  type WorkerCompletionUpdateWithWave = WorkerCompletionUpdate & {
+    waveIndex?: number;
+    worktree?: ReceiptWorktreeSummary;
+  };
+  type ThinRouterOptionsWithWave = ConstructorParameters<typeof ThinRouter>[0] & {
+    onWaveDispatched?: (info: WaveDispatchedInfo) => void;
+  };
+  type ThinRouterWithWaveCompletion = {
+    handleWorkerCompletion: (
+      updates: WorkerCompletionUpdate[],
+      options?: WorkerCompletionOptions,
+    ) => ReturnType<ThinRouter["handleWorkerCompletion"]>;
+  };
+
+  const MAX_SETTLED_WAVES = 200;
   const taskReplyTargets = new Map<string, ReplyTarget>();
   const taskFeishuTargets = new Map<string, string>();
+  const waveReplyTargets = new Map<string, ReplyTarget>();
+  const waveFeishuTargets = new Map<string, string>();
+  const waveUpdates = new Map<string, Map<string, WorkerCompletionUpdateWithWave>>();
+  const waveTaskIdHistory = new Map<string, Set<string>>();
+  const settledWaveIds = new Set<string>();
   const dispatchedSpecs = new Map<string, WorkerTaskSpec>();
+
+  const markWaveSettled = (waveId: string): void => {
+    if (settledWaveIds.has(waveId)) {
+      settledWaveIds.delete(waveId);
+    }
+    settledWaveIds.add(waveId);
+    while (settledWaveIds.size > MAX_SETTLED_WAVES) {
+      const oldest = settledWaveIds.values().next().value;
+      if (oldest === undefined) {
+        break;
+      }
+      settledWaveIds.delete(oldest);
+    }
+  };
+
+  const recordWaveTaskHistory = (waveId: string, taskId: string): void => {
+    let set = waveTaskIdHistory.get(waveId);
+    if (!set) {
+      set = new Set();
+      waveTaskIdHistory.set(waveId, set);
+    }
+    set.add(taskId);
+  };
+
+  const storeWaveUpdate = (waveId: string, update: WorkerCompletionUpdateWithWave): void => {
+    let map = waveUpdates.get(waveId);
+    if (!map) {
+      map = new Map();
+      waveUpdates.set(waveId, map);
+    }
+    map.set(update.taskId, update);
+    recordWaveTaskHistory(waveId, update.taskId);
+  };
+
+  const withBatchHint = (card: LayeredCard, waveId?: string): LayeredCard => {
+    if (!waveId || card.body.includes(waveId)) {
+      return card;
+    }
+    return {
+      ...card,
+      body: `${card.body}\n\n所属批次：${waveId}`,
+    };
+  };
+
   interface InboundContext {
     reply: ReplyTarget;
     feishuReceiveId?: string;
@@ -470,7 +556,9 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
           headlessInitialDelayMs: 1200,
           sendCard: async (card, taskId) => {
             const target =
-              (taskId ? taskFeishuTargets.get(taskId) : undefined) ??
+              (taskId
+                ? (waveFeishuTargets.get(taskId) ?? taskFeishuTargets.get(taskId))
+                : undefined) ??
               feishu.getLastReceiveId() ??
               feishuOpts?.defaultReceiveId;
             if (!target) {
@@ -553,7 +641,7 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
   let dreamScheduler!: DreamScheduler;
 
   const activeNeedInputTaskIds = new Map<string, number>();
-  const router = new ThinRouter({
+  const routerOptions: ThinRouterOptionsWithWave = {
     memory,
     supervisor,
     ...(options.routerBackend ? { backend: options.routerBackend } : {}),
@@ -564,13 +652,54 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
     onActivity: () => {
       dreamScheduler?.recordUserActivity();
     },
+    onWaveDispatched: (info) => {
+      progressTracker?.registerWave(info.waveId, {
+        ...(info.goal ? { goal: info.goal } : {}),
+        taskIds: info.taskIds,
+        wakeMode: info.wakeMode,
+      });
+      for (const taskId of info.taskIds) {
+        recordWaveTaskHistory(info.waveId, taskId);
+      }
+      if (activeInboundContext) {
+        waveReplyTargets.set(info.waveId, activeInboundContext.reply);
+        if (activeInboundContext.feishuReceiveId) {
+          waveFeishuTargets.set(info.waveId, activeInboundContext.feishuReceiveId);
+        }
+        for (const taskId of info.taskIds) {
+          activeInboundContext.boundTaskIds.add(taskId);
+          taskReplyTargets.set(taskId, activeInboundContext.reply);
+          if (activeInboundContext.feishuReceiveId) {
+            taskFeishuTargets.set(taskId, activeInboundContext.feishuReceiveId);
+          }
+        }
+      }
+    },
     onTaskDispatched: (record, spec) => {
       dispatchedSpecs.set(record.taskId, spec);
+      const waveId = spec.waveId ?? record.waveId;
+      if (waveId) {
+        const waveRecord = supervisor.getWave(waveId);
+        progressTracker?.registerWave(waveId, {
+          ...(waveRecord?.goal ? { goal: waveRecord.goal } : { goal: spec.goal }),
+          taskIds: waveRecord?.taskIds ?? [record.taskId],
+          ...(spec.wakeMode || waveRecord?.wakeMode
+            ? { wakeMode: spec.wakeMode ?? waveRecord?.wakeMode }
+            : {}),
+        });
+        recordWaveTaskHistory(waveId, record.taskId);
+      }
       if (activeInboundContext) {
         activeInboundContext.boundTaskIds.add(record.taskId);
         taskReplyTargets.set(record.taskId, activeInboundContext.reply);
         if (activeInboundContext.feishuReceiveId) {
           taskFeishuTargets.set(record.taskId, activeInboundContext.feishuReceiveId);
+        }
+        if (waveId) {
+          waveReplyTargets.set(waveId, activeInboundContext.reply);
+          if (activeInboundContext.feishuReceiveId) {
+            waveFeishuTargets.set(waveId, activeInboundContext.feishuReceiveId);
+          }
         }
       }
     },
@@ -582,15 +711,18 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
           !isAutoAnswer ||
           router.calm.shouldSurfaceBackgroundEvent({ kind: "need_input_auto" }).surface
         ) {
-          void broadcastToIm(card);
+          const waveId = supervisor.getTask(card.taskId)?.waveId;
+          void broadcastToIm(withBatchHint(card, waveId));
         }
       }
     },
-  });
+  };
+  const router = new ThinRouter(routerOptions);
 
   async function deliverWorkerCompletionBatch(
     sendFn: ReplyTarget,
     batch: WorkerCompletionUpdate[],
+    completionOptions?: WorkerCompletionOptions,
   ): Promise<void> {
     const sendFallback = async (): Promise<void> => {
       for (const update of batch) {
@@ -607,7 +739,10 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
     };
 
     try {
-      const result = await router.handleWorkerCompletion(batch);
+      const result = await (router as ThinRouterWithWaveCompletion).handleWorkerCompletion(
+        batch,
+        completionOptions,
+      );
       if (!result?.reply.trim()) {
         await sendFallback();
         return;
@@ -1302,6 +1437,23 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
       return;
     }
 
+    if (line === "/cancel-wave" || line.startsWith("/cancel-wave ")) {
+      const parsed = parseCancelWaveCommand(line);
+      if (!parsed.ok) {
+        await sendReply(makeSystemCard(parsed.title, parsed.message));
+        return;
+      }
+      try {
+        const result = supervisor.cancelWave(parsed.waveId);
+        await sendReply(formatCancelWaveCard(result));
+      } catch (err) {
+        await sendReply(
+          makeSystemCard("Cancel Wave Failed", err instanceof Error ? err.message : String(err)),
+        );
+      }
+      return;
+    }
+
     if (line === "/discard" || line.startsWith("/discard ")) {
       const taskId = line.slice("/discard".length).trim();
       if (!taskId) {
@@ -1377,7 +1529,7 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
       await sendReply(
         makeSystemCard(
           "No LLM API Key Configured",
-          "Set an LLM API key for natural-language Router triage. Available commands: /slots, /recap, /new, /compact, /prompt-budget, /obelisk <query>, /approve <id>, /deny <id>, /resume <id> [answer...], /msg <id> <text>, /inspect <id>, /tasks, /worktrees [prune [--force]], /merge <taskId> [--strategy=squash|ff-only|merge], /discard <taskId>, /routes [limit], /dream [status|diff|rollback|now|proposals|approve|reject], /cron [list|add|del], /dispatch <pi|headless|sedna|cua|herdr|dreaming> [agent|force] <goal>.",
+          "Set an LLM API key for natural-language Router triage. Available commands: /slots, /recap, /new, /compact, /prompt-budget, /obelisk <query>, /approve <id>, /deny <id>, /resume <id> [answer...], /msg <id> <text>, /inspect <id>, /tasks, /cancel-wave <waveId>, /worktrees [prune [--force]], /merge <taskId> [--strategy=squash|ff-only|merge], /discard <taskId>, /routes [limit], /dream [status|diff|rollback|now|proposals|approve|reject], /cron [list|add|del], /dispatch <pi|headless|sedna|cua|herdr|dreaming> [agent|force] <goal>.",
         ),
       );
       return;
@@ -1394,6 +1546,13 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
         router.handleMessage(line, images.length > 0 ? { images } : undefined),
       );
       for (const taskId of result.dispatchedTaskIds) {
+        const waveId = supervisor.getTask(taskId)?.waveId;
+        if (waveId && !waveReplyTargets.has(waveId)) {
+          waveReplyTargets.set(waveId, reply);
+          if (feishuReceiveId) {
+            waveFeishuTargets.set(waveId, feishuReceiveId);
+          }
+        }
         if (boundTaskIds.has(taskId)) {
           continue;
         }
@@ -1428,7 +1587,7 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
         feishuOpts?.receiveIdType === "open_id" && msg.senderId !== "unknown"
           ? msg.senderId
           : extractFeishuChatId(msg);
-      log(`[pa-daemon] inbound channel=${msg.channel} len=${msg.text.length}`);
+      log(`inbound channel=${msg.channel} len=${msg.text.length}`);
       await handleInboundMessage(
         msg,
         async (card) => {
@@ -1520,6 +1679,113 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
 
   const socketClient = new SocketBusClient(supervisor.socketPath);
   socketClient.onEvent((event) => {
+    if (event.type === "wave_settled") {
+      if (settledWaveIds.has(event.waveId)) {
+        return;
+      }
+      markWaveSettled(event.waveId);
+      progressTracker?.onWaveSettled(event);
+
+      const replyTarget = waveReplyTargets.get(event.waveId) ?? broadcastToIm;
+      const updatesMap = waveUpdates.get(event.waveId);
+      const historyIds = waveTaskIdHistory.get(event.waveId);
+
+      waveReplyTargets.delete(event.waveId);
+      waveFeishuTargets.delete(event.waveId);
+      waveUpdates.delete(event.waveId);
+      waveTaskIdHistory.delete(event.waveId);
+
+      if (event.wakeMode !== "all") {
+        return;
+      }
+
+      const taskOrderIndex = new Map<string, number>();
+      event.taskIds.forEach((taskId, idx) => {
+        taskOrderIndex.set(taskId, idx);
+      });
+
+      const batch: WorkerCompletionUpdateWithWave[] = event.taskIds.map((taskId, idx) => {
+        const recorded = updatesMap?.get(taskId);
+        if (recorded) {
+          return recorded.waveIndex !== undefined ? recorded : { ...recorded, waveIndex: idx };
+        }
+        const task = supervisor.getTask(taskId);
+        const outcome =
+          task?.status === "completed"
+            ? "completed"
+            : task?.status === "blocked"
+              ? "blocked"
+              : task?.status === "cancelled"
+                ? "cancelled"
+                : task?.status === "interrupted"
+                  ? "interrupted"
+                  : "failed";
+        const fallbackUpdate: WorkerCompletionUpdateWithWave = {
+          taskId,
+          workerKind: task?.workerKind ?? "headless",
+          ...(task?.goal ? { goal: task.goal } : {}),
+          outcome,
+          durationMs: 0,
+          summary:
+            task?.receipt?.summary ??
+            task?.error ??
+            (task ? `Task status: ${task.status}` : `Task ${taskId} settled`),
+          waveIndex: task?.waveIndex ?? idx,
+          ...(task?.receipt?.verification.evidence
+            ? { evidence: task.receipt.verification.evidence }
+            : {}),
+          ...(task?.receipt?.fileTrails ? { fileTrails: task.receipt.fileTrails } : {}),
+          ...(task?.receipt?.worktree ? { worktree: task.receipt.worktree } : {}),
+        };
+        return fallbackUpdate;
+      });
+
+      batch.sort((a, b) => {
+        const idxA = a.waveIndex ?? taskOrderIndex.get(a.taskId) ?? Number.MAX_SAFE_INTEGER;
+        const idxB = b.waveIndex ?? taskOrderIndex.get(b.taskId) ?? Number.MAX_SAFE_INTEGER;
+        return idxA - idxB;
+      });
+
+      const consumedSet = new Set<string>(event.taskIds);
+      if (historyIds) {
+        for (const id of historyIds) {
+          consumedSet.add(id);
+        }
+      }
+      const consumedTaskIds = Array.from(consumedSet);
+      const waveMeta: WaveCompletionMeta = {
+        waveId: event.waveId,
+        ...(event.goal ? { goal: event.goal } : {}),
+        status: event.status,
+      };
+
+      if (canRunWorkerCompletionCallback()) {
+        void deliverWorkerCompletionBatch(replyTarget, batch, { consumedTaskIds, waveMeta });
+      } else {
+        const lines = [
+          event.goal ? `目标：${event.goal}` : undefined,
+          `状态：${event.status}（完成 ${event.completedCount} · 失败 ${event.failedCount} · 取消 ${event.cancelledCount} · 中断 ${event.interruptedCount}）`,
+          ...batch.map((u) => `- ${u.taskId} [${u.outcome}]: ${u.summary}`),
+        ].filter((line): line is string => Boolean(line));
+        const summaryCard = LayeredCardSchema.parse({
+          id: randomUUID(),
+          kind: "task",
+          title: `批次任务${event.status === "completed" ? "完成" : "结束"} (${event.completedCount}/${event.taskIds.length})`,
+          body: lines.join("\n"),
+          taskId: event.waveId,
+          status: event.status,
+          provenance: [],
+          createdAt: new Date().toISOString(),
+        });
+        options.onCard?.(summaryCard);
+        void replyTarget(summaryCard).catch((err) => {
+          log(
+            `[pa-daemon] wave summary send error: ${err instanceof Error ? err.message : String(err)}`,
+          );
+        });
+      }
+      return;
+    }
     if (event.type === "progress") {
       if (event.workerKind !== "dreaming") {
         progressTracker?.onProgress(event);
@@ -1562,6 +1828,11 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
       const originalSpec =
         dispatchedSpecs.get(event.taskId) ?? supervisor.getTaskSpec(event.taskId);
       dispatchedSpecs.delete(event.taskId);
+      const waveId = event.waveId ?? taskRecord?.waveId ?? originalSpec?.waveId;
+      const waveRecord = waveId ? supervisor.getWave(waveId) : undefined;
+      const wakeMode = taskRecord?.wakeMode ?? originalSpec?.wakeMode ?? waveRecord?.wakeMode;
+      const isWaveAll = Boolean(waveId && wakeMode === "all");
+      const waveIndex = taskRecord?.waveIndex ?? originalSpec?.waveIndex;
       const exitReason = computeExitReason(event);
       const isCancelledOrInterrupted = outcome === "cancelled" || outcome === "interrupted";
       const callbackEnabled = canRunWorkerCompletionCallback() && !isCancelledOrInterrupted;
@@ -1573,6 +1844,18 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
         outcome === "completed" &&
         event.durationMs < 1500 &&
         !hadLiveCard;
+      const buildWaveUpdate = (): WorkerCompletionUpdateWithWave => {
+        const base = buildWorkerCompletionUpdate(
+          event,
+          outcome,
+          exitReason,
+          taskGoal,
+        ) as WorkerCompletionUpdateWithWave;
+        if (waveIndex !== undefined) {
+          base.waveIndex = waveIndex;
+        }
+        return base;
+      };
       if (event.workerKind !== "dreaming") {
         progressTracker?.onExit(event, exitReason, event.receipt?.worktree);
       }
@@ -1614,8 +1897,15 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
         return;
       }
       if (isCancelledOrInterrupted) {
+        if (isWaveAll && waveId) {
+          storeWaveUpdate(waveId, buildWaveUpdate());
+        }
         taskReplyTargets.delete(event.taskId);
         taskFeishuTargets.delete(event.taskId);
+      }
+      if (isWaveAll && waveId && !isCancelledOrInterrupted) {
+        // Record update immediately so a concurrent wave_settled never misses this task's receipt.
+        storeWaveUpdate(waveId, buildWaveUpdate());
       }
       if (
         event.receipt &&
@@ -1634,6 +1924,9 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
               dispatchedSpecs.set(res.reworkTaskId, {
                 ...originalSpec,
                 taskId: res.reworkTaskId,
+                ...(waveId ? { waveId } : {}),
+                ...(wakeMode ? { wakeMode } : {}),
+                ...(waveIndex !== undefined ? { waveIndex } : {}),
               });
             }
             const isReworking =
@@ -1650,6 +1943,20 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
                   taskFeishuTargets.set(res.reworkTaskId, originFeishuTarget);
                   taskFeishuTargets.delete(event.taskId);
                 }
+              }
+              if (isWaveAll && waveId) {
+                recordWaveTaskHistory(waveId, event.taskId);
+                if (res.reworkTaskId) {
+                  waveUpdates.get(waveId)?.delete(event.taskId);
+                  recordWaveTaskHistory(waveId, res.reworkTaskId);
+                  progressTracker?.replaceWaveTask(waveId, event.taskId, res.reworkTaskId);
+                  supervisor.ackTaskSettled(event.taskId, {
+                    replacedByTaskId: res.reworkTaskId,
+                  });
+                } else {
+                  supervisor.ackTaskSettled(event.taskId);
+                }
+                return;
               }
               if (!callbackEnabled) {
                 for (const card of res.cards) {
@@ -1668,6 +1975,11 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
               return;
             }
             taskFeishuTargets.delete(event.taskId);
+            if (isWaveAll && waveId) {
+              taskReplyTargets.delete(event.taskId);
+              supervisor.ackTaskSettled(event.taskId);
+              return;
+            }
             if (callbackEnabled) {
               enqueueExitCompletion(
                 buildWorkerCompletionUpdate(event, outcome, exitReason, taskGoal),
@@ -1692,6 +2004,11 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
             log(
               `[pa-daemon] verifyReceiptWithRework error: ${err instanceof Error ? err.message : String(err)}`,
             );
+            if (isWaveAll && waveId) {
+              taskReplyTargets.delete(event.taskId);
+              supervisor.ackTaskSettled(event.taskId);
+              return;
+            }
             if (callbackEnabled) {
               enqueueExitCompletion(
                 buildWorkerCompletionUpdate(event, outcome, exitReason, taskGoal),
@@ -1701,6 +2018,11 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
         return;
       }
       taskFeishuTargets.delete(event.taskId);
+      if (isWaveAll && waveId) {
+        taskReplyTargets.delete(event.taskId);
+        supervisor.ackTaskSettled(event.taskId);
+        return;
+      }
       if (callbackEnabled) {
         enqueueExitCompletion(buildWorkerCompletionUpdate(event, outcome, exitReason, taskGoal));
         return;
@@ -1725,8 +2047,12 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
     if (progressTracker && event.type === "state" && event.workerKind !== "dreaming") {
       return;
     }
+    const blockWaveId =
+      event.type === "block"
+        ? (event.waveId ?? supervisor.getTask(event.taskId)?.waveId)
+        : undefined;
     for (const card of cards) {
-      void broadcastToIm(card);
+      void broadcastToIm(blockWaveId ? withBatchHint(card, blockWaveId) : card);
     }
   });
   await socketClient.connect();
@@ -1740,6 +2066,14 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
       makeSystemCard(
         `Recovered ${recovered.recoveredBlocked.length} Blocked Task(s)`,
         lines.join("\n"),
+      ),
+    );
+  }
+  if (recovered.settledInterruptedWaves.length > 0) {
+    await broadcastCard(
+      formatSettledInterruptedWavesCard(
+        recovered.settledInterruptedWaves,
+        (taskId) => supervisor.getTask(taskId)?.status,
       ),
     );
   }
@@ -1761,6 +2095,10 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
       completionCoalescer.close();
       taskReplyTargets.clear();
       taskFeishuTargets.clear();
+      waveReplyTargets.clear();
+      waveFeishuTargets.clear();
+      waveUpdates.clear();
+      waveTaskIdHistory.clear();
       progressTracker?.close();
       cronScheduler.stop();
       dreamScheduler.stop();
@@ -1810,6 +2148,7 @@ export async function runDaemon(options: DaemonOptions = {}): Promise<DaemonRunt
     enableCronScheduler: true,
     startImAdapters: true,
     ...options,
+    repoRoot: options.repoRoot ?? (process.env.PA_REPO_ROOT?.trim() || process.cwd()),
     logger,
   });
 

@@ -568,7 +568,7 @@ describe("git-worktree & HerdrAdapter", () => {
     await autoSup.start();
 
     try {
-      const doneSpec = await autoSup.dispatch({
+      await autoSup.dispatch({
         taskId: "wt-auto-done",
         workerKind: "pi",
         goal: "Auto-clean completed",
@@ -577,24 +577,24 @@ describe("git-worktree & HerdrAdapter", () => {
       });
       const doneRec = await autoSup.waitForTask("wt-auto-done");
       expect(doneRec.status).toBe("completed");
-      expect(doneSpec.worktreePath).toBeDefined();
-      expect(fs.existsSync(doneSpec.worktreePath ?? "")).toBe(false);
+      expect(doneRec.worktreePath).toBeDefined();
+      expect(fs.existsSync(doneRec.worktreePath ?? "")).toBe(false);
 
-      const cancelSpec = await autoSup.dispatch({
+      await autoSup.dispatch({
         taskId: "wt-auto-cancel",
         workerKind: "pi",
         goal: "Auto-clean cancelled",
         instructions: "wait for cancel",
         repoRoot,
       });
-      await viWaitFor(() => autoSup.getTask("wt-auto-cancel")?.status === "running");
+      await viWaitFor(() => Boolean(autoSup.getTask("wt-auto-cancel")?.worktreePath));
       autoSup.cancelTask("wt-auto-cancel", "cancel test");
       const cancelRec = await autoSup.waitForTask("wt-auto-cancel");
       expect(cancelRec.status).toBe("cancelled");
-      expect(cancelSpec.worktreePath).toBeDefined();
-      expect(fs.existsSync(cancelSpec.worktreePath ?? "")).toBe(false);
+      expect(cancelRec.worktreePath).toBeDefined();
+      expect(fs.existsSync(cancelRec.worktreePath ?? "")).toBe(false);
 
-      const failSpec = await autoSup.dispatch({
+      await autoSup.dispatch({
         taskId: "wt-auto-fail",
         workerKind: "pi",
         goal: "Preserve failed worktree",
@@ -603,10 +603,10 @@ describe("git-worktree & HerdrAdapter", () => {
       });
       const failRec = await autoSup.waitForTask("wt-auto-fail");
       expect(failRec.status).toBe("failed");
-      expect(failSpec.worktreePath).toBeDefined();
-      expect(fs.existsSync(failSpec.worktreePath ?? "")).toBe(true);
+      expect(failRec.worktreePath).toBeDefined();
+      expect(fs.existsSync(failRec.worktreePath ?? "")).toBe(true);
       expect(await autoSup.cleanupWorktree("wt-auto-fail")).toBe(true);
-      expect(fs.existsSync(failSpec.worktreePath ?? "")).toBe(false);
+      expect(fs.existsSync(failRec.worktreePath ?? "")).toBe(false);
     } finally {
       await autoSup.stop();
     }
@@ -641,7 +641,7 @@ describe("git-worktree & HerdrAdapter", () => {
     await errSup.start();
 
     try {
-      const errSpec = await errSup.dispatch({
+      await errSup.dispatch({
         taskId: "wt-err-ignore",
         workerKind: "pi",
         goal: "Ignore cleanup failure on exit",
@@ -650,8 +650,8 @@ describe("git-worktree & HerdrAdapter", () => {
       });
       const errRec = await errSup.waitForTask("wt-err-ignore");
       expect(errRec.status).toBe("completed");
-      if (errSpec.worktreePath) {
-        await originalRemove(repoRoot, errSpec.worktreePath);
+      if (errRec.worktreePath) {
+        await originalRemove(repoRoot, errRec.worktreePath);
       }
     } finally {
       await errSup.stop();
@@ -1432,6 +1432,7 @@ describe("TaskSupervisor worktree lifecycle", () => {
         instructions: "edit readme",
         repoRoot,
       });
+      await viWaitFor(() => Boolean(sup.getTask("auto-conflict")?.worktreePath));
       fs.writeFileSync(readmePath, "# init\nmain-branch\n", "utf8");
       await execFileAsync("git", ["-C", repoRoot, "add", "README.md"]);
       await execFileAsync("git", ["-C", repoRoot, "commit", "-m", "main conflict edit"]);

@@ -628,6 +628,7 @@ describe("ThinRouter", () => {
       "ledger_search",
       "ledger_drilldown",
       "dispatch_worker",
+      "dispatch_batch",
       "message_worker",
       "inspect_worker",
       "resume_blocked_task",

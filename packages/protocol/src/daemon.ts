@@ -1,6 +1,8 @@
 import { z } from "zod";
 import {
   HerdrAgentKindSchema,
+  type WaveWakeMode,
+  WaveWakeModeSchema,
   WorkerKindSchema,
   type WorktreeMergeStrategy,
   WorktreeMergeStrategySchema,
@@ -9,6 +11,8 @@ import {
 } from "./receipts.js";
 
 export {
+  type WaveWakeMode,
+  WaveWakeModeSchema,
   type WorktreeMergeStrategy,
   WorktreeMergeStrategySchema,
   type WorktreeState,
@@ -84,6 +88,10 @@ export const DurableTaskRecordSchema = z.object({
   worktreeBaseRef: z.string().optional(),
   worktreeMergedCommit: z.string().optional(),
   sednaSessionId: z.string().optional(),
+  waveId: z.string().min(1).optional(),
+  wakeMode: WaveWakeModeSchema.optional(),
+  waveIndex: z.number().int().nonnegative().optional(),
+  waveTotal: z.number().int().positive().optional(),
   specJson: z.string().optional(),
   receiptJson: z.string().optional(),
   error: z.string().optional(),
@@ -91,6 +99,28 @@ export const DurableTaskRecordSchema = z.object({
   updatedAt: z.string().min(1),
 });
 export type DurableTaskRecord = z.infer<typeof DurableTaskRecordSchema>;
+
+export const WaveStatusSchema = z.enum([
+  "active",
+  "completed",
+  "partial_failed",
+  "cancelled",
+  "interrupted",
+]);
+export type WaveStatus = z.infer<typeof WaveStatusSchema>;
+
+export const DurableWaveRecordSchema = z.object({
+  waveId: z.string().min(1),
+  goal: z.string().optional(),
+  wakeMode: WaveWakeModeSchema,
+  totalCount: z.number().int().positive(),
+  status: WaveStatusSchema,
+  taskIds: z.array(z.string()),
+  createdAt: z.string(),
+  updatedAt: z.string(),
+  settledAt: z.string().optional(),
+});
+export type DurableWaveRecord = z.infer<typeof DurableWaveRecordSchema>;
 
 export const CronActionKindSchema = z.enum(["router_prompt", "worker_dispatch", "heartbeat"]);
 export type CronActionKind = z.infer<typeof CronActionKindSchema>;

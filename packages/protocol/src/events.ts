@@ -1,5 +1,6 @@
 import { z } from "zod";
-import { WorkerDoneReceiptSchema, WorkerKindSchema } from "./receipts.js";
+import { WaveStatusSchema } from "./daemon.js";
+import { WaveWakeModeSchema, WorkerDoneReceiptSchema, WorkerKindSchema } from "./receipts.js";
 
 export const StateEventSchema = z.object({
   type: z.literal("state"),
@@ -7,6 +8,7 @@ export const StateEventSchema = z.object({
   workerKind: WorkerKindSchema,
   phase: z.enum(["queued", "starting", "running", "verifying", "resumed"]),
   summary: z.string().min(1),
+  waveId: z.string().optional(),
   timestamp: z.string().min(1),
 });
 export type StateEvent = z.infer<typeof StateEventSchema>;
@@ -28,6 +30,7 @@ export const BlockEventSchema = z.object({
   tabId: z.string().optional(),
   paneId: z.string().optional(),
   resumeHint: z.string().min(1),
+  waveId: z.string().optional(),
   timestamp: z.string().min(1),
 });
 export type BlockEvent = z.infer<typeof BlockEventSchema>;
@@ -78,6 +81,7 @@ export const ProgressEventSchema = z.object({
   workerKind: WorkerKindSchema,
   kind: ProgressKindSchema,
   text: z.string().min(1),
+  waveId: z.string().optional(),
   timestamp: z.string().min(1),
 });
 export type ProgressEvent = z.infer<typeof ProgressEventSchema>;
@@ -90,14 +94,32 @@ export const ExitEventSchema = z.object({
   receipt: WorkerDoneReceiptSchema.optional(),
   stderr: z.string().optional(),
   durationMs: z.number().nonnegative(),
+  waveId: z.string().optional(),
   timestamp: z.string().min(1),
 });
 export type ExitEvent = z.infer<typeof ExitEventSchema>;
+
+export const WaveSettledEventSchema = z.object({
+  type: z.literal("wave_settled"),
+  waveId: z.string().min(1),
+  wakeMode: WaveWakeModeSchema,
+  status: WaveStatusSchema,
+  goal: z.string().optional(),
+  taskIds: z.array(z.string()),
+  completedCount: z.number().int().nonnegative(),
+  failedCount: z.number().int().nonnegative(),
+  cancelledCount: z.number().int().nonnegative(),
+  interruptedCount: z.number().int().nonnegative(),
+  durationMs: z.number().nonnegative(),
+  timestamp: z.string(),
+});
+export type WaveSettledEvent = z.infer<typeof WaveSettledEventSchema>;
 
 export const SocketEventSchema = z.discriminatedUnion("type", [
   StateEventSchema,
   BlockEventSchema,
   ProgressEventSchema,
   ExitEventSchema,
+  WaveSettledEventSchema,
 ]);
 export type SocketEvent = z.infer<typeof SocketEventSchema>;

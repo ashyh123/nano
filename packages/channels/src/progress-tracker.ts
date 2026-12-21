@@ -8,6 +8,9 @@ import {
   type ProgressEvent,
   type ReceiptWorktreeSummary,
   type StateEvent,
+  type WaveSettledEvent,
+  type WaveStatus,
+  type WaveWakeMode,
   type WorkerKind,
 } from "@pa/protocol";
 
@@ -16,6 +19,8 @@ const MAX_TOOL_STEPS = 6;
 const MAX_CARD_BODY_BYTES = 2400;
 const MAX_GOAL_BYTES = 400;
 const MAX_NOTE_BYTES = 400;
+const MAX_WAVE_LINE_NOTE_BYTES = 80;
+const MAX_WAVE_VISIBLE_TASKS = 8;
 const MAX_THINKING_BYTES = 700;
 const MAX_OUTPUT_BYTES = 1000;
 const MAX_CLOSED_TASKS = 200;
@@ -41,6 +46,75 @@ const ROBOTIC_STATUS_PREFIXES: readonly RegExp[] = [
 ];
 
 type TrackerPhase = "running" | "blocked" | "completed" | "failed";
+type WaveSubtaskPhase = "queued" | "running" | "blocked" | "completed" | "failed";
+
+const WAVE_PHASE_PRIORITY: Record<WaveSubtaskPhase, number> = {
+  blocked: 0,
+  running: 1,
+  failed: 2,
+  queued: 3,
+  completed: 4,
+};
+
+const WAVE_PHASE_ICONS: Record<WaveSubtaskPhase, string> = {
+  blocked: "⏸",
+  running: "⏳",
+  failed: "✗",
+  queued: "·",
+  completed: "✓",
+};
+
+const WAVE_PHASE_LABELS: Record<WaveSubtaskPhase, string> = {
+  blocked: "待确认",
+  running: "进行中",
+  failed: "失败",
+  queued: "排队",
+  completed: "已完成",
+};
+
+interface TrackedWaveSubtask {
+  taskId: string;
+  order: number;
+  workerKind?: WorkerKind;
+  goal?: string;
+  phase: WaveSubtaskPhase;
+  statusNote?: string;
+  startedAt?: number;
+  finishedAt?: number;
+}
+
+interface TrackedWaveState {
+  waveId: string;
+  goal?: string;
+  wakeMode?: WaveWakeMode;
+  taskOrder: string[];
+  tasks: Map<string, TrackedWaveSubtask>;
+  replacedTaskIds: Set<string>;
+  settledStatus?: WaveStatus;
+  settledCounts?: {
+    total: number;
+    completed: number;
+    failed: number;
+    cancelled: number;
+    interrupted: number;
+  };
+  startedAt: number;
+  finishedAt?: number;
+  messageId?: string;
+  createPromise?: Promise<string | undefined>;
+  opChain: Promise<void>;
+  dirty: boolean;
+  closed: boolean;
+  lastSentAt: number;
+  timer: ReturnType<typeof setTimeout> | null;
+  delayTimer: ReturnType<typeof setTimeout> | null;
+}
+
+export interface RegisterWaveInput {
+  goal?: string;
+  taskIds: readonly string[];
+  wakeMode?: WaveWakeMode;
+}
 
 interface TrackedTaskState {
   taskId: string;
@@ -294,9 +368,193 @@ function buildProgressCard(entry: TrackedTaskState): LayeredCard {
   });
 }
 
+function computeWaveCounts(wave: TrackedWaveState): {
+  total: number;
+  completed: number;
+  running: number;
+  blocked: number;
+  failed: number;
+  queued: number;
+  cancelled: number;
+  interrupted: number;
+} {
+  if (wave.settledCounts) {
+    return {
+      total: wave.settledCounts.total,
+      completed: wave.settledCounts.completed,
+      running: 0,
+      blocked: 0,
+      failed: wave.settledCounts.failed,
+      queued: 0,
+      cancelled: wave.settledCounts.cancelled,
+      interrupted: wave.settledCounts.interrupted,
+    };
+  }
+  let completed = 0;
+  let running = 0;
+  let blocked = 0;
+  let failed = 0;
+  let queued = 0;
+  for (const task of wave.tasks.values()) {
+    switch (task.phase) {
+      case "completed":
+        completed += 1;
+        break;
+      case "running":
+        running += 1;
+        break;
+      case "blocked":
+        blocked += 1;
+        break;
+      case "failed":
+        failed += 1;
+        break;
+      case "queued":
+        queued += 1;
+        break;
+    }
+  }
+  return {
+    total: wave.tasks.size,
+    completed,
+    running,
+    blocked,
+    failed,
+    queued,
+    cancelled: 0,
+    interrupted: 0,
+  };
+}
+
+function compactSingleLine(raw: string): string {
+  return raw.replace(/\s+/g, " ").trim();
+}
+
+function buildWaveTitleAndStatus(wave: TrackedWaveState): { title: string; status: string } {
+  const counts = computeWaveCounts(wave);
+  if (wave.closed) {
+    if (counts.total > 0 && counts.completed === counts.total) {
+      return {
+        title: `已完成 · 批次任务 (${counts.total}/${counts.total})`,
+        status: "completed",
+      };
+    }
+    if (counts.completed > 0) {
+      return {
+        title: `部分完成 · 批次任务 (${counts.completed}/${counts.total})`,
+        status: wave.settledStatus ?? "partial_failed",
+      };
+    }
+    return {
+      title: `遇到问题 · 批次任务 (0/${counts.total})`,
+      status: wave.settledStatus ?? "failed",
+    };
+  }
+  return {
+    title: `进行中 · 批次任务 (${counts.completed}/${counts.total})`,
+    status: counts.blocked > 0 ? "blocked" : "running",
+  };
+}
+
+function formatWaveBody(wave: TrackedWaveState): string {
+  const counts = computeWaveCounts(wave);
+  const statParts: string[] = [];
+  if (counts.completed > 0) statParts.push(`完成 ${counts.completed}`);
+  if (counts.running > 0) statParts.push(`进行中 ${counts.running}`);
+  if (counts.blocked > 0) statParts.push(`待确认 ${counts.blocked}`);
+  if (counts.failed > 0) statParts.push(`失败 ${counts.failed}`);
+  if (counts.cancelled > 0) statParts.push(`已取消 ${counts.cancelled}`);
+  if (counts.interrupted > 0) statParts.push(`中断 ${counts.interrupted}`);
+  if (counts.queued > 0) statParts.push(`排队 ${counts.queued}`);
+  const statsLine =
+    statParts.length > 0 ? `**进度** ${statParts.join(" · ")}` : `**进度** 0/${counts.total}`;
+
+  const elapsedMs = (wave.finishedAt ?? Date.now()) - wave.startedAt;
+  const elapsedPrefix = wave.closed ? "用时" : "已用时";
+  const footer = `#${wave.waveId} · ${elapsedPrefix} ${formatElapsed(elapsedMs)}`;
+
+  const sorted = Array.from(wave.tasks.values()).sort((a, b) => {
+    const prioDiff = WAVE_PHASE_PRIORITY[a.phase] - WAVE_PHASE_PRIORITY[b.phase];
+    return prioDiff !== 0 ? prioDiff : a.order - b.order;
+  });
+
+  const formatSubtaskLine = (task: TrackedWaveSubtask, noteMaxBytes: number): string => {
+    const icon = WAVE_PHASE_ICONS[task.phase];
+    const phaseLabel = WAVE_PHASE_LABELS[task.phase];
+    const rawNote = task.statusNote ? compactSingleLine(cleanStatusNote(task.statusNote)) : "";
+    const fallbackGoal = task.goal ? compactSingleLine(task.goal) : "";
+    const detail = noteMaxBytes > 0 ? truncateHeadUtf8(rawNote || fallbackGoal, noteMaxBytes) : "";
+    const roleTag = task.workerKind ? `${workerRoleLabel(task.workerKind)} ` : "";
+    return detail.length > 0
+      ? `${icon} \`${task.taskId}\` ${roleTag}${phaseLabel}：${detail}`
+      : `${icon} \`${task.taskId}\` ${roleTag}${phaseLabel}`;
+  };
+
+  const assemble = (goalMaxBytes: number, visibleCount: number, noteMaxBytes: number): string => {
+    const sections: string[] = [];
+    if (wave.goal && wave.goal.trim().length > 0 && goalMaxBytes > 0) {
+      sections.push(`**目标**\n${truncateHeadUtf8(compactSingleLine(wave.goal), goalMaxBytes)}`);
+    }
+    sections.push(statsLine);
+    if (sorted.length > 0) {
+      const cap = Math.min(visibleCount, sorted.length);
+      const lines = sorted.slice(0, cap).map((task) => formatSubtaskLine(task, noteMaxBytes));
+      const folded = sorted.length - cap;
+      if (folded > 0) {
+        lines.push(`+${folded} 项已折叠`);
+      }
+      sections.push(lines.join("\n"));
+    }
+    sections.push(footer);
+    return sections.join("\n\n");
+  };
+
+  let body = assemble(MAX_GOAL_BYTES, MAX_WAVE_VISIBLE_TASKS, MAX_WAVE_LINE_NOTE_BYTES);
+  if (Buffer.byteLength(body, "utf8") <= MAX_CARD_BODY_BYTES) {
+    return body;
+  }
+
+  for (const [goalBytes, noteBytes] of [
+    [240, 48],
+    [160, 28],
+    [120, 0],
+    [0, 0],
+  ] as const) {
+    body = assemble(goalBytes, MAX_WAVE_VISIBLE_TASKS, noteBytes);
+    if (Buffer.byteLength(body, "utf8") <= MAX_CARD_BODY_BYTES) {
+      return body;
+    }
+  }
+
+  for (let visible = MAX_WAVE_VISIBLE_TASKS - 1; visible >= 0; visible -= 1) {
+    body = assemble(0, visible, 0);
+    if (Buffer.byteLength(body, "utf8") <= MAX_CARD_BODY_BYTES) {
+      return body;
+    }
+  }
+
+  return truncateTailUtf8(body, MAX_CARD_BODY_BYTES);
+}
+
+function buildWaveProgressCard(wave: TrackedWaveState): LayeredCard {
+  const { title, status } = buildWaveTitleAndStatus(wave);
+  const body = formatWaveBody(wave) || title;
+  return LayeredCardSchema.parse({
+    id: randomUUID(),
+    kind: "task",
+    title,
+    body,
+    taskId: wave.waveId,
+    status,
+    provenance: [],
+    createdAt: new Date().toISOString(),
+  });
+}
+
 /**
- * Tracks live worker progress events per task and renders throttled, in-place
- * interactive progress cards via a single `sendCard` followed by `updateCard`.
+ * Tracks live worker progress events per task (or aggregated per wave) and
+ * renders throttled, in-place interactive progress cards via a single
+ * `sendCard` followed by `updateCard`.
  */
 export class TaskProgressTracker {
   private readonly sendCardFn: (card: LayeredCard, taskId?: string) => Promise<string | undefined>;
@@ -305,7 +563,11 @@ export class TaskProgressTracker {
   private readonly headlessInitialDelayMs: number;
   private readonly onError?: (err: unknown) => void;
   private readonly tasks = new Map<string, TrackedTaskState>();
+  private readonly waves = new Map<string, TrackedWaveState>();
+  private readonly taskToWaveId = new Map<string, string>();
   private readonly hadLiveCardTaskIds = new Set<string>();
+  private readonly hadLiveCardWaveIds = new Set<string>();
+  private readonly closedWaveIds = new Set<string>();
   private disposed = false;
 
   constructor(options: TaskProgressTrackerOptions) {
@@ -316,8 +578,97 @@ export class TaskProgressTracker {
     this.onError = options.onError;
   }
 
+  registerWave(waveId: string, info: RegisterWaveInput): void {
+    if (this.disposed || !waveId) {
+      return;
+    }
+    const wave = this.getOrCreateWave(waveId);
+    if (info.goal && info.goal.trim().length > 0 && !wave.goal) {
+      wave.goal = info.goal.trim();
+    }
+    if (info.wakeMode && !wave.wakeMode) {
+      wave.wakeMode = info.wakeMode;
+    }
+    for (const taskId of info.taskIds) {
+      if (!taskId) continue;
+      this.taskToWaveId.set(taskId, waveId);
+      if (wave.replacedTaskIds.has(taskId)) {
+        continue;
+      }
+      if (!wave.tasks.has(taskId)) {
+        wave.tasks.set(taskId, {
+          taskId,
+          order: wave.taskOrder.length,
+          phase: "queued",
+        });
+        wave.taskOrder.push(taskId);
+      }
+    }
+  }
+
+  replaceWaveTask(waveId: string, oldTaskId: string, newTaskId: string): void {
+    if (this.disposed || !waveId || !oldTaskId || !newTaskId) {
+      return;
+    }
+    const wave = this.getOrCreateWave(waveId);
+    this.taskToWaveId.set(oldTaskId, waveId);
+    this.taskToWaveId.set(newTaskId, waveId);
+    wave.replacedTaskIds.add(oldTaskId);
+
+    const existing = wave.tasks.get(oldTaskId);
+    const orderIdx = wave.taskOrder.indexOf(oldTaskId);
+    const order = existing?.order ?? (orderIdx >= 0 ? orderIdx : wave.taskOrder.length);
+    if (orderIdx >= 0) {
+      wave.taskOrder[orderIdx] = newTaskId;
+    } else if (!wave.taskOrder.includes(newTaskId)) {
+      wave.taskOrder.push(newTaskId);
+    }
+    wave.tasks.delete(oldTaskId);
+    wave.tasks.set(newTaskId, {
+      taskId: newTaskId,
+      order,
+      ...(existing?.workerKind ? { workerKind: existing.workerKind } : {}),
+      ...(existing?.goal ? { goal: existing.goal } : {}),
+      phase: "queued",
+      statusNote: "返工重试中",
+    });
+
+    if (!wave.closed && (wave.createPromise || wave.messageId)) {
+      wave.dirty = true;
+      this.scheduleWaveFlush(wave);
+    }
+  }
+
   onState(event: StateEvent, goal?: string): void {
     if (this.disposed || event.workerKind === "dreaming") {
+      return;
+    }
+    const waveId = this.resolveWaveId(event.taskId, event.waveId);
+    if (waveId) {
+      const wave = this.getOrCreateWave(waveId);
+      if (wave.replacedTaskIds.has(event.taskId)) {
+        return;
+      }
+      const subtask = this.getOrCreateWaveSubtask(wave, event.taskId, event.workerKind);
+      subtask.workerKind = event.workerKind;
+      if (goal && goal.trim().length > 0) {
+        subtask.goal = goal.trim();
+      }
+      if (!wave.closed && subtask.phase !== "completed" && subtask.phase !== "failed") {
+        if (event.phase === "queued") {
+          subtask.phase = "queued";
+        } else {
+          if (subtask.phase === "blocked") {
+            subtask.statusNote = undefined;
+          }
+          subtask.phase = "running";
+          subtask.startedAt = subtask.startedAt ?? Date.now();
+        }
+        wave.dirty = true;
+        if (wave.createPromise || wave.messageId) {
+          this.scheduleWaveFlush(wave);
+        }
+      }
       return;
     }
     const entry = this.getOrCreate(event.taskId, event.workerKind);
@@ -335,6 +686,29 @@ export class TaskProgressTracker {
 
   onProgress(event: ProgressEvent): void {
     if (this.disposed || event.workerKind === "dreaming") {
+      return;
+    }
+    const waveId = this.resolveWaveId(event.taskId, event.waveId);
+    if (waveId) {
+      const wave = this.getOrCreateWave(waveId);
+      if (wave.closed || wave.replacedTaskIds.has(event.taskId)) {
+        return;
+      }
+      const subtask = this.getOrCreateWaveSubtask(wave, event.taskId, event.workerKind);
+      subtask.workerKind = event.workerKind;
+      if (subtask.phase === "blocked") {
+        subtask.statusNote = undefined;
+      }
+      if (subtask.phase !== "completed" && subtask.phase !== "failed") {
+        subtask.phase = "running";
+      }
+      subtask.startedAt = subtask.startedAt ?? Date.now();
+      const text = compactSingleLine(event.text);
+      if (text.length > 0) {
+        subtask.statusNote = truncateHeadUtf8(text, MAX_WAVE_LINE_NOTE_BYTES);
+      }
+      wave.dirty = true;
+      this.scheduleWaveFlush(wave);
       return;
     }
     const entry = this.getOrCreate(event.taskId, event.workerKind);
@@ -381,6 +755,27 @@ export class TaskProgressTracker {
     if (this.disposed || event.workerKind === "dreaming") {
       return;
     }
+    const waveId = this.resolveWaveId(event.taskId, event.waveId);
+    if (waveId) {
+      const wave = this.getOrCreateWave(waveId);
+      if (wave.replacedTaskIds.has(event.taskId)) {
+        return;
+      }
+      const subtask = this.getOrCreateWaveSubtask(wave, event.taskId, event.workerKind);
+      subtask.workerKind = event.workerKind;
+      subtask.phase = "blocked";
+      subtask.statusNote = event.reason;
+      wave.dirty = true;
+      const hadDeferredCreate = wave.delayTimer !== null;
+      this.clearWaveTimer(wave);
+      if (wave.createPromise || wave.messageId) {
+        this.enqueueWaveFlush(wave);
+      } else if (hadDeferredCreate) {
+        wave.lastSentAt = Date.now();
+        this.startCreateWave(wave);
+      }
+      return;
+    }
     const entry = this.tasks.get(event.taskId);
     if (!entry) {
       return;
@@ -401,6 +796,36 @@ export class TaskProgressTracker {
 
   onExit(event: ExitEvent, summary?: string, worktree?: ReceiptWorktreeSummary): void {
     if (this.disposed || event.workerKind === "dreaming") {
+      return;
+    }
+    const waveId = this.resolveWaveId(event.taskId, event.waveId);
+    if (waveId) {
+      const wave = this.getOrCreateWave(waveId);
+      if (wave.replacedTaskIds.has(event.taskId)) {
+        return;
+      }
+      const subtask = this.getOrCreateWaveSubtask(wave, event.taskId, event.workerKind);
+      subtask.workerKind = event.workerKind;
+      subtask.finishedAt = subtask.finishedAt ?? Date.now();
+      if (event.receipt?.status === "blocked") {
+        subtask.phase = "blocked";
+      } else if (
+        event.exitCode !== 0 ||
+        event.receipt?.status === "failed" ||
+        (event.receipt !== undefined && !event.receipt.verification.passed)
+      ) {
+        subtask.phase = "failed";
+      } else {
+        subtask.phase = "completed";
+      }
+      const finalNote = summary?.trim() || event.receipt?.summary?.trim() || event.stderr?.trim();
+      if (finalNote) {
+        subtask.statusNote = compactSingleLine(finalNote);
+      }
+      wave.dirty = true;
+      if (!wave.closed && (wave.createPromise || wave.messageId)) {
+        this.scheduleWaveFlush(wave);
+      }
       return;
     }
     const entry = this.tasks.get(event.taskId);
@@ -442,9 +867,67 @@ export class TaskProgressTracker {
     this.pruneClosedTasks();
   }
 
+  onWaveSettled(event: WaveSettledEvent): void {
+    if (this.disposed) {
+      return;
+    }
+    const wave = this.getOrCreateWave(event.waveId);
+    if (event.goal && event.goal.trim().length > 0 && !wave.goal) {
+      wave.goal = event.goal.trim();
+    }
+    wave.wakeMode = event.wakeMode;
+    for (const taskId of event.taskIds) {
+      this.taskToWaveId.set(taskId, event.waveId);
+      if (!wave.tasks.has(taskId) && !wave.replacedTaskIds.has(taskId)) {
+        wave.tasks.set(taskId, {
+          taskId,
+          order: wave.taskOrder.length,
+          phase: event.status === "completed" ? "completed" : "failed",
+        });
+        wave.taskOrder.push(taskId);
+      }
+    }
+    wave.settledStatus = event.status;
+    wave.settledCounts = {
+      total: Math.max(event.taskIds.length, wave.tasks.size),
+      completed: event.completedCount,
+      failed: event.failedCount,
+      cancelled: event.cancelledCount,
+      interrupted: event.interruptedCount,
+    };
+    wave.closed = true;
+    wave.finishedAt = wave.finishedAt ?? Date.now();
+    this.clearWaveTimer(wave);
+    this.recordBoundedSet(this.closedWaveIds, event.waveId);
+    if (wave.messageId || wave.createPromise) {
+      this.recordBoundedSet(this.hadLiveCardWaveIds, event.waveId);
+      for (const taskId of wave.taskOrder) {
+        this.recordLiveCard(taskId);
+      }
+      for (const oldTaskId of wave.replacedTaskIds) {
+        this.recordLiveCard(oldTaskId);
+      }
+    }
+    wave.dirty = true;
+    if (wave.createPromise || wave.messageId) {
+      this.enqueueWaveFlush(wave);
+    }
+    this.pruneClosedWaves();
+  }
+
   hasMessage(taskId: string): boolean {
     if (this.hadLiveCardTaskIds.has(taskId)) {
       return true;
+    }
+    const waveId = this.taskToWaveId.get(taskId);
+    if (waveId) {
+      if (this.hadLiveCardWaveIds.has(waveId) || this.closedWaveIds.has(waveId)) {
+        return true;
+      }
+      const wave = this.waves.get(waveId);
+      if (wave?.messageId || wave?.createPromise || wave?.closed) {
+        return true;
+      }
     }
     const entry = this.tasks.get(taskId);
     return Boolean(entry?.messageId || entry?.createPromise);
@@ -454,6 +937,193 @@ export class TaskProgressTracker {
     this.disposed = true;
     for (const entry of this.tasks.values()) {
       this.clearTimer(entry);
+    }
+    for (const wave of this.waves.values()) {
+      this.clearWaveTimer(wave);
+    }
+  }
+
+  private resolveWaveId(taskId: string, eventWaveId?: string): string | undefined {
+    if (eventWaveId && eventWaveId.trim().length > 0) {
+      const normalized = eventWaveId.trim();
+      this.taskToWaveId.set(taskId, normalized);
+      return normalized;
+    }
+    return this.taskToWaveId.get(taskId);
+  }
+
+  private getOrCreateWave(waveId: string): TrackedWaveState {
+    const existing = this.waves.get(waveId);
+    if (existing) {
+      return existing;
+    }
+    const created: TrackedWaveState = {
+      waveId,
+      taskOrder: [],
+      tasks: new Map(),
+      replacedTaskIds: new Set(),
+      startedAt: Date.now(),
+      opChain: Promise.resolve(),
+      dirty: false,
+      closed: false,
+      lastSentAt: 0,
+      timer: null,
+      delayTimer: null,
+    };
+    this.waves.set(waveId, created);
+    return created;
+  }
+
+  private getOrCreateWaveSubtask(
+    wave: TrackedWaveState,
+    taskId: string,
+    workerKind: WorkerKind,
+  ): TrackedWaveSubtask {
+    const existing = wave.tasks.get(taskId);
+    if (existing) {
+      return existing;
+    }
+    const created: TrackedWaveSubtask = {
+      taskId,
+      order: wave.taskOrder.length,
+      workerKind,
+      phase: "running",
+      startedAt: Date.now(),
+    };
+    wave.tasks.set(taskId, created);
+    if (!wave.taskOrder.includes(taskId)) {
+      wave.taskOrder.push(taskId);
+    }
+    this.taskToWaveId.set(taskId, wave.waveId);
+    return created;
+  }
+
+  private clearWaveTimer(wave: TrackedWaveState): void {
+    if (wave.timer !== null) {
+      clearTimeout(wave.timer);
+      wave.timer = null;
+    }
+    if (wave.delayTimer !== null) {
+      clearTimeout(wave.delayTimer);
+      wave.delayTimer = null;
+    }
+  }
+
+  private recordBoundedSet(set: Set<string>, value: string): void {
+    if (set.has(value)) {
+      set.delete(value);
+    }
+    set.add(value);
+    while (set.size > MAX_CLOSED_TASKS) {
+      const oldest = set.values().next().value;
+      if (oldest === undefined) {
+        break;
+      }
+      set.delete(oldest);
+    }
+  }
+
+  private scheduleWaveFlush(wave: TrackedWaveState): void {
+    if (this.disposed || wave.closed) {
+      return;
+    }
+    if (!wave.createPromise) {
+      wave.lastSentAt = Date.now();
+      this.startCreateWave(wave);
+      return;
+    }
+    if (wave.timer !== null) {
+      return;
+    }
+    const elapsed = Date.now() - wave.lastSentAt;
+    const delay = Math.max(0, this.throttleMs - elapsed);
+    wave.timer = setTimeout(() => {
+      wave.timer = null;
+      if (this.disposed || wave.closed || !wave.dirty) {
+        return;
+      }
+      wave.lastSentAt = Date.now();
+      this.enqueueWaveFlush(wave);
+    }, delay);
+    if (typeof wave.timer.unref === "function") {
+      wave.timer.unref();
+    }
+  }
+
+  private startCreateWave(wave: TrackedWaveState): void {
+    const card = buildWaveProgressCard(wave);
+    wave.dirty = false;
+    const createPromise = (async (): Promise<string | undefined> => {
+      try {
+        const messageId = await this.sendCardFn(card, wave.waveId);
+        if (messageId) {
+          wave.messageId = messageId;
+          this.recordBoundedSet(this.hadLiveCardWaveIds, wave.waveId);
+          for (const taskId of wave.taskOrder) {
+            this.recordLiveCard(taskId);
+          }
+          for (const oldTaskId of wave.replacedTaskIds) {
+            this.recordLiveCard(oldTaskId);
+          }
+        } else {
+          wave.createPromise = undefined;
+        }
+        return messageId;
+      } catch (err) {
+        wave.createPromise = undefined;
+        this.onError?.(err);
+        return undefined;
+      }
+    })();
+    wave.createPromise = createPromise;
+    wave.opChain = wave.opChain.then(async () => {
+      await createPromise;
+    });
+  }
+
+  private enqueueWaveFlush(wave: TrackedWaveState): void {
+    wave.opChain = wave.opChain.then(async () => {
+      if (this.disposed && !wave.closed) {
+        return;
+      }
+      if (wave.createPromise) {
+        await wave.createPromise;
+      }
+      if (!wave.messageId || !wave.dirty) {
+        return;
+      }
+      const card = buildWaveProgressCard(wave);
+      wave.dirty = false;
+      try {
+        await this.updateCardFn(wave.messageId, card);
+      } catch (err) {
+        this.onError?.(err);
+      }
+    });
+  }
+
+  private pruneClosedWaves(): void {
+    if (this.waves.size <= MAX_CLOSED_TASKS) {
+      return;
+    }
+    for (const [id, wave] of this.waves) {
+      if (this.waves.size <= MAX_CLOSED_TASKS) {
+        break;
+      }
+      if (wave.closed) {
+        this.clearWaveTimer(wave);
+        this.waves.delete(id);
+        for (const taskId of wave.taskOrder) {
+          if (this.taskToWaveId.get(taskId) === id) {
+            this.taskToWaveId.delete(taskId);
+          }
+        }
+        for (const oldTaskId of wave.replacedTaskIds) {
+          if (this.taskToWaveId.get(oldTaskId) === id) {
+            this.taskToWaveId.delete(oldTaskId);
+          }
+        }
+      }
     }
   }
 

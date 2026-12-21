@@ -15,6 +15,7 @@ import {
 import {
   type CronJob,
   type DreamRunRecord,
+  type DurableWaveRecord,
   type ExitEvent,
   type HerdrAgentKind,
   type LayeredCard,
@@ -45,6 +46,7 @@ import {
   type WorkerCompletionUpdate,
 } from "@pa/router";
 import {
+  type CancelWaveResult,
   type DiscardWorktreeResult,
   defaultSocketPath,
   HerdrAdapter,
@@ -769,6 +771,80 @@ export function formatMergeResultCard(result: WorktreeMergeResult): LayeredCard 
   });
 }
 
+export type ParsedCancelWaveCommand =
+  { ok: true; waveId: string } | { ok: false; title: string; message: string };
+
+export function parseCancelWaveCommand(line: string): ParsedCancelWaveCommand {
+  const usage: ParsedCancelWaveCommand = {
+    ok: false,
+    title: "Usage",
+    message: "Usage: /cancel-wave <waveId>",
+  };
+  const trimmed = line.trim();
+  const rest =
+    trimmed === "/cancel-wave"
+      ? ""
+      : trimmed.startsWith("/cancel-wave ")
+        ? trimmed.slice("/cancel-wave".length).trim()
+        : trimmed;
+  if (!rest) {
+    return usage;
+  }
+  const tokens = rest.split(/\s+/).filter(Boolean);
+  if (tokens.length !== 1 || !tokens[0]) {
+    return usage;
+  }
+  return { ok: true, waveId: tokens[0] };
+}
+
+export function formatCancelWaveCard(result: CancelWaveResult): LayeredCard {
+  const lines = [
+    `WaveId: ${result.waveId}`,
+    `Status: ${result.status}`,
+    result.cancelledTaskIds.length > 0
+      ? `CancelledTasks (${result.cancelledTaskIds.length}): ${result.cancelledTaskIds.join(", ")}`
+      : "CancelledTasks: none",
+  ];
+  return LayeredCardSchema.parse({
+    id: randomUUID(),
+    kind: "task",
+    title:
+      result.status === "cancelled"
+        ? `Wave Cancelled (${result.waveId})`
+        : `Wave Cancel Result (${result.waveId})`,
+    body: lines.join("\n"),
+    status: result.status,
+    provenance: [],
+    createdAt: new Date().toISOString(),
+  });
+}
+
+export function formatSettledInterruptedWavesCard(
+  waves: DurableWaveRecord[],
+  getTaskStatus: (taskId: string) => TaskStatus | undefined,
+): LayeredCard {
+  const lines = waves.map((wave) => {
+    let completed = 0;
+    let interrupted = 0;
+    let failed = 0;
+    let cancelled = 0;
+    for (const taskId of wave.taskIds) {
+      const status = getTaskStatus(taskId);
+      if (status === "completed") completed += 1;
+      else if (status === "interrupted") interrupted += 1;
+      else if (status === "failed") failed += 1;
+      else if (status === "cancelled") cancelled += 1;
+    }
+    const extraParts: string[] = [];
+    if (failed > 0) extraParts.push(`失败 ${failed}`);
+    if (cancelled > 0) extraParts.push(`已取消 ${cancelled}`);
+    const extra = extraParts.length > 0 ? `，${extraParts.join("，")}` : "";
+    const goalSuffix = wave.goal ? ` — ${wave.goal}` : "";
+    return `- ${wave.waveId} [${wave.status}] 已完成 ${completed}/${wave.totalCount}，中断 ${interrupted}${extra}${goalSuffix}`;
+  });
+  return makeSystemCard(`Recovered ${waves.length} Interrupted Wave(s)`, lines.join("\n"));
+}
+
 export function formatDiscardResultCard(result: DiscardWorktreeResult): LayeredCard {
   let title: string;
   let status: string;
@@ -1129,6 +1205,14 @@ export async function createCliRuntime(options: CliChannelOptions = {}): Promise
       makeSystemCard(
         `Recovered ${recovery.recoveredBlocked.length} Blocked Task(s)`,
         lines.join("\n"),
+      ),
+    );
+  }
+  if (recovery.settledInterruptedWaves.length > 0) {
+    await channel.sendCard(
+      formatSettledInterruptedWavesCard(
+        recovery.settledInterruptedWaves,
+        (taskId) => supervisor.getTask(taskId)?.status,
       ),
     );
   }
@@ -2045,6 +2129,23 @@ export async function createCliRuntime(options: CliChannelOptions = {}): Promise
       return true;
     }
 
+    if (line === "/cancel-wave" || line.startsWith("/cancel-wave ")) {
+      const parsed = parseCancelWaveCommand(line);
+      if (!parsed.ok) {
+        await channel.sendCard(makeSystemCard(parsed.title, parsed.message));
+        return true;
+      }
+      try {
+        const result = supervisor.cancelWave(parsed.waveId);
+        await channel.sendCard(formatCancelWaveCard(result));
+      } catch (err) {
+        await channel.sendCard(
+          makeSystemCard("Cancel Wave Failed", err instanceof Error ? err.message : String(err)),
+        );
+      }
+      return true;
+    }
+
     if (line === "/discard" || line.startsWith("/discard ")) {
       const taskId = line.slice("/discard".length).trim();
       if (!taskId) {
@@ -2116,7 +2217,7 @@ export async function createCliRuntime(options: CliChannelOptions = {}): Promise
       await channel.sendCard(
         makeSystemCard(
           "No LLM API Key Configured",
-          "Set DEEPSEEK_API_KEY, ANTHROPIC_API_KEY, OPENAI_API_KEY, GEMINI_API_KEY, or OPENROUTER_API_KEY for natural-language Router triage.\nYou can still use /slots, /recap, /tasks, /worktrees [prune [--force]], /merge <taskId> [--strategy=squash|ff-only|merge], /discard <taskId>, /routes [limit], /dream, /cron, /prompt-budget, /obelisk <query>, /resume <taskId> [answer...], /msg <id> <text>, /inspect <id>, /sedna, /ledger <query>, /dispatch <pi|headless|sedna|cua|herdr|dreaming> [agent|force] <goal>, and /quit.",
+          "Set DEEPSEEK_API_KEY, ANTHROPIC_API_KEY, OPENAI_API_KEY, GEMINI_API_KEY, or OPENROUTER_API_KEY for natural-language Router triage.\nYou can still use /slots, /recap, /tasks, /cancel-wave <waveId>, /worktrees [prune [--force]], /merge <taskId> [--strategy=squash|ff-only|merge], /discard <taskId>, /routes [limit], /dream, /cron, /prompt-budget, /obelisk <query>, /resume <taskId> [answer...], /msg <id> <text>, /inspect <id>, /sedna, /ledger <query>, /dispatch <pi|headless|sedna|cua|herdr|dreaming> [agent|force] <goal>, and /quit.",
         ),
       );
       return true;
@@ -2168,14 +2269,14 @@ export async function runCli(options: CliChannelOptions = {}): Promise<void> {
     await runtime.channel.sendCard(
       makeSystemCard(
         "Personal Agent CLI (Offline Triage Mode)",
-        "No LLM API key detected (DEEPSEEK_API_KEY / ANTHROPIC_API_KEY / OPENAI_API_KEY / GEMINI_API_KEY / OPENROUTER_API_KEY).\nCommands available: /slots, /recap, /tasks, /worktrees [prune [--force]], /merge <taskId> [--strategy=squash|ff-only|merge], /discard <taskId>, /routes [limit], /new, /compact, /dream [status|diff|rollback|now|proposals|approve|reject], /cron [list|add|del], /prompt-budget, /obelisk <query>, /approve <id>, /deny <id>, /resume <id> [answer...], /msg <id> <text>, /inspect <id>, /herdr, /sedna, /ledger <query>, /dispatch <pi|headless|sedna|cua|herdr|dreaming> [agent|force] <goal>, /quit.",
+        "No LLM API key detected (DEEPSEEK_API_KEY / ANTHROPIC_API_KEY / OPENAI_API_KEY / GEMINI_API_KEY / OPENROUTER_API_KEY).\nCommands available: /slots, /recap, /tasks, /cancel-wave <waveId>, /worktrees [prune [--force]], /merge <taskId> [--strategy=squash|ff-only|merge], /discard <taskId>, /routes [limit], /new, /compact, /dream [status|diff|rollback|now|proposals|approve|reject], /cron [list|add|del], /prompt-budget, /obelisk <query>, /approve <id>, /deny <id>, /resume <id> [answer...], /msg <id> <text>, /inspect <id>, /herdr, /sedna, /ledger <query>, /dispatch <pi|headless|sedna|cua|herdr|dreaming> [agent|force] <goal>, /quit.",
       ),
     );
   } else {
     await runtime.channel.sendCard(
       makeSystemCard(
         "Personal Agent CLI Ready",
-        "Commands: /slots, /recap, /tasks, /worktrees [prune [--force]], /merge <taskId> [--strategy=squash|ff-only|merge], /discard <taskId>, /routes [limit], /new, /compact, /dream [status|diff|rollback|now|proposals|approve|reject], /cron [list|add|del], /prompt-budget, /obelisk <query>, /approve <id>, /deny <id>, /resume <id> [answer...], /msg <id> <text>, /inspect <id>, /herdr, /sedna, /ledger <query>, /dispatch <pi|headless|sedna|cua|herdr|dreaming> [agent|force] <goal>, /quit.",
+        "Commands: /slots, /recap, /tasks, /cancel-wave <waveId>, /worktrees [prune [--force]], /merge <taskId> [--strategy=squash|ff-only|merge], /discard <taskId>, /routes [limit], /new, /compact, /dream [status|diff|rollback|now|proposals|approve|reject], /cron [list|add|del], /prompt-budget, /obelisk <query>, /approve <id>, /deny <id>, /resume <id> [answer...], /msg <id> <text>, /inspect <id>, /herdr, /sedna, /ledger <query>, /dispatch <pi|headless|sedna|cua|herdr|dreaming> [agent|force] <goal>, /quit.",
       ),
     );
   }

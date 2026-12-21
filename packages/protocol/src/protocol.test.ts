@@ -1,7 +1,11 @@
 import { describe, expect, it } from "vitest";
 import {
+  BatchDispatchSpecSchema,
+  BlockEventSchema,
   CompletionReportSchema,
   DurableTaskRecordSchema,
+  DurableWaveRecordSchema,
+  ExitEventSchema,
   L2RollingRecapSchema,
   LayeredCardSchema,
   MemoryWriteBudgetConfigSchema,
@@ -12,6 +16,10 @@ import {
   RouteTypeSchema,
   RoutingRecordSchema,
   SocketEventSchema,
+  StateEventSchema,
+  WaveSettledEventSchema,
+  WaveStatusSchema,
+  WaveWakeModeSchema,
   WorkerDoneReceiptSchema,
   WorkerKindSchema,
   WorkerTaskSpecSchema,
@@ -426,6 +434,282 @@ describe("@pa/protocol", () => {
       ReceiptWorktreeSummarySchema.parse({
         ...receiptWorktree,
         state: "orphan",
+      }),
+    ).toThrow();
+  });
+
+  it("validates WaveWakeModeSchema, WaveStatusSchema, and BatchDispatchSpecSchema boundaries", () => {
+    expect(WaveWakeModeSchema.options).toEqual(["each", "all"]);
+    expect(WaveStatusSchema.options).toEqual([
+      "active",
+      "completed",
+      "partial_failed",
+      "cancelled",
+      "interrupted",
+    ]);
+
+    expect(() => WaveWakeModeSchema.parse("none")).toThrow();
+    expect(() => WaveStatusSchema.parse("failed")).toThrow();
+
+    const makeTask = (index: number) => ({
+      taskId: `task-wave-${index}`,
+      workerKind: "pi" as const,
+      goal: `Goal ${index}`,
+      instructions: `Instructions ${index}`,
+    });
+
+    const defaultBatch = BatchDispatchSpecSchema.parse({
+      tasks: [makeTask(0)],
+    });
+    expect(defaultBatch.wakeMode).toBe("all");
+    expect(defaultBatch.waveId).toBeUndefined();
+    expect(defaultBatch.goal).toBeUndefined();
+
+    const fullBatch = BatchDispatchSpecSchema.parse({
+      waveId: "wave-1",
+      goal: "Ship wave feature",
+      wakeMode: "each",
+      tasks: Array.from({ length: 20 }, (_, i) => ({
+        ...makeTask(i),
+        waveId: "wave-1",
+        wakeMode: "each" as const,
+        waveIndex: i,
+        waveTotal: 20,
+      })),
+    });
+    expect(fullBatch.tasks).toHaveLength(20);
+    expect(fullBatch.tasks[0]?.waveIndex).toBe(0);
+    expect(fullBatch.tasks[19]?.waveTotal).toBe(20);
+
+    expect(() => BatchDispatchSpecSchema.parse({ tasks: [] })).toThrow();
+    expect(() =>
+      BatchDispatchSpecSchema.parse({
+        tasks: Array.from({ length: 21 }, (_, i) => makeTask(i)),
+      }),
+    ).toThrow();
+    expect(() =>
+      BatchDispatchSpecSchema.parse({
+        waveId: "",
+        tasks: [makeTask(0)],
+      }),
+    ).toThrow();
+    expect(() =>
+      WorkerTaskSpecSchema.parse({
+        ...makeTask(0),
+        waveId: "",
+      }),
+    ).toThrow();
+    expect(() =>
+      WorkerTaskSpecSchema.parse({
+        ...makeTask(0),
+        waveIndex: -1,
+      }),
+    ).toThrow();
+    expect(() =>
+      WorkerTaskSpecSchema.parse({
+        ...makeTask(0),
+        waveIndex: 0.5,
+      }),
+    ).toThrow();
+    expect(() =>
+      WorkerTaskSpecSchema.parse({
+        ...makeTask(0),
+        waveTotal: 0,
+      }),
+    ).toThrow();
+    expect(() =>
+      WorkerTaskSpecSchema.parse({
+        ...makeTask(0),
+        waveTotal: 1.5,
+      }),
+    ).toThrow();
+  });
+
+  it("validates wave fields on DurableTaskRecord and DurableWaveRecordSchema", () => {
+    const taskWithWave = DurableTaskRecordSchema.parse({
+      taskId: "task-wave-record",
+      workerKind: "pi",
+      goal: "Run wave member",
+      status: "queued",
+      waveId: "wave-42",
+      wakeMode: "all",
+      waveIndex: 0,
+      waveTotal: 3,
+      createdAt: "2026-12-21T04:00:00.000Z",
+      updatedAt: "2026-12-21T04:00:00.000Z",
+    });
+    expect(taskWithWave.waveId).toBe("wave-42");
+    expect(taskWithWave.wakeMode).toBe("all");
+    expect(taskWithWave.waveIndex).toBe(0);
+    expect(taskWithWave.waveTotal).toBe(3);
+
+    expect(() =>
+      DurableTaskRecordSchema.parse({
+        ...taskWithWave,
+        waveId: "",
+      }),
+    ).toThrow();
+    expect(() =>
+      DurableTaskRecordSchema.parse({
+        ...taskWithWave,
+        waveIndex: -1,
+      }),
+    ).toThrow();
+    expect(() =>
+      DurableTaskRecordSchema.parse({
+        ...taskWithWave,
+        waveTotal: 0,
+      }),
+    ).toThrow();
+
+    const activeWave = DurableWaveRecordSchema.parse({
+      waveId: "wave-42",
+      goal: "Parallel audit",
+      wakeMode: "all",
+      totalCount: 3,
+      status: "active",
+      taskIds: ["t-1", "t-2", "t-3"],
+      createdAt: "2026-12-21T04:00:00.000Z",
+      updatedAt: "2026-12-21T04:00:00.000Z",
+    });
+    expect(activeWave.settledAt).toBeUndefined();
+
+    const settledWave = DurableWaveRecordSchema.parse({
+      ...activeWave,
+      status: "partial_failed",
+      settledAt: "2026-12-21T04:05:00.000Z",
+    });
+    expect(settledWave.status).toBe("partial_failed");
+
+    expect(() =>
+      DurableWaveRecordSchema.parse({
+        ...activeWave,
+        waveId: "",
+      }),
+    ).toThrow();
+    expect(() =>
+      DurableWaveRecordSchema.parse({
+        ...activeWave,
+        totalCount: 0,
+      }),
+    ).toThrow();
+    expect(() =>
+      DurableWaveRecordSchema.parse({
+        ...activeWave,
+        status: "unknown",
+      }),
+    ).toThrow();
+  });
+
+  it("validates optional waveId on socket events and WaveSettledEventSchema in SocketEventSchema", () => {
+    const timestamp = "2026-12-21T04:10:00.000Z";
+
+    expect(
+      StateEventSchema.parse({
+        type: "state",
+        taskId: "t-1",
+        workerKind: "pi",
+        phase: "running",
+        summary: "Working",
+        waveId: "wave-9",
+        timestamp,
+      }).waveId,
+    ).toBe("wave-9");
+
+    expect(
+      BlockEventSchema.parse({
+        type: "block",
+        taskId: "t-1",
+        workerKind: "sedna",
+        blockKind: "need_input",
+        reason: "Need confirmation",
+        resumeHint: "Reply yes",
+        waveId: "wave-9",
+        timestamp,
+      }).waveId,
+    ).toBe("wave-9");
+
+    expect(
+      ProgressEventSchema.parse({
+        type: "progress",
+        taskId: "t-1",
+        workerKind: "pi",
+        kind: "status",
+        text: "Halfway done",
+        waveId: "wave-9",
+        timestamp,
+      }).waveId,
+    ).toBe("wave-9");
+
+    expect(
+      ExitEventSchema.parse({
+        type: "exit",
+        taskId: "t-1",
+        workerKind: "pi",
+        exitCode: 0,
+        durationMs: 1200,
+        waveId: "wave-9",
+        timestamp,
+      }).waveId,
+    ).toBe("wave-9");
+
+    const settled = WaveSettledEventSchema.parse({
+      type: "wave_settled",
+      waveId: "wave-9",
+      wakeMode: "all",
+      status: "completed",
+      goal: "Ship wave 9",
+      taskIds: ["t-1", "t-2"],
+      completedCount: 2,
+      failedCount: 0,
+      cancelledCount: 0,
+      interruptedCount: 0,
+      durationMs: 4200,
+      timestamp,
+    });
+    expect(settled.type).toBe("wave_settled");
+
+    const parsedUnion = SocketEventSchema.parse(settled);
+    expect(parsedUnion.type).toBe("wave_settled");
+    if (parsedUnion.type === "wave_settled") {
+      expect(parsedUnion.completedCount).toBe(2);
+      expect(parsedUnion.status).toBe("completed");
+    }
+
+    expect(() =>
+      WaveSettledEventSchema.parse({
+        ...settled,
+        waveId: "",
+      }),
+    ).toThrow();
+    expect(() =>
+      WaveSettledEventSchema.parse({
+        ...settled,
+        completedCount: -1,
+      }),
+    ).toThrow();
+    expect(() =>
+      WaveSettledEventSchema.parse({
+        ...settled,
+        failedCount: 1.5,
+      }),
+    ).toThrow();
+    expect(() =>
+      WaveSettledEventSchema.parse({
+        ...settled,
+        cancelledCount: -1,
+      }),
+    ).toThrow();
+    expect(() =>
+      WaveSettledEventSchema.parse({
+        ...settled,
+        interruptedCount: -1,
+      }),
+    ).toThrow();
+    expect(() =>
+      WaveSettledEventSchema.parse({
+        ...settled,
+        durationMs: -1,
       }),
     ).toThrow();
   });

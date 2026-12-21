@@ -19,6 +19,9 @@ export type WorktreeState = z.infer<typeof WorktreeStateSchema>;
 export const WorktreeMergeStrategySchema = z.enum(["squash", "ff-only", "merge"]);
 export type WorktreeMergeStrategy = z.infer<typeof WorktreeMergeStrategySchema>;
 
+export const WaveWakeModeSchema = z.enum(["each", "all"]);
+export type WaveWakeMode = z.infer<typeof WaveWakeModeSchema>;
+
 export const WorkerTaskSpecSchema = z.object({
   taskId: z.string().min(1),
   workerKind: WorkerKindSchema,
@@ -33,9 +36,21 @@ export const WorkerTaskSpecSchema = z.object({
   sednaSessionId: z.string().optional(),
   sednaSpace: z.string().optional(),
   timeoutMs: z.number().int().positive().optional(),
+  waveId: z.string().min(1).optional(),
+  wakeMode: WaveWakeModeSchema.optional(),
+  waveIndex: z.number().int().nonnegative().optional(),
+  waveTotal: z.number().int().positive().optional(),
   metadata: z.record(z.unknown()).optional(),
 });
 export type WorkerTaskSpec = z.infer<typeof WorkerTaskSpecSchema>;
+
+export const BatchDispatchSpecSchema = z.object({
+  waveId: z.string().min(1).optional(),
+  goal: z.string().optional(),
+  wakeMode: WaveWakeModeSchema.default("all"),
+  tasks: z.array(WorkerTaskSpecSchema).min(1).max(20),
+});
+export type BatchDispatchSpec = z.infer<typeof BatchDispatchSpecSchema>;
 
 export const ArtifactSchema = z.object({
   kind: z.enum(["file", "git_branch", "sedna_space", "url", "data"]),
