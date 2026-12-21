@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  CompletionReportSchema,
   L2RollingRecapSchema,
   LayeredCardSchema,
   MemoryWriteBudgetConfigSchema,
@@ -84,6 +85,32 @@ describe("@pa/protocol", () => {
       createdAt: "2026-12-17T10:00:00.000Z",
     });
     expect(recap.ledgerSessionId).toBe("sess-1");
+  });
+
+  it("validates optional structured CompletionReport fields on WorkerDoneReceipt", () => {
+    expect(CompletionReportSchema.parse({})).toEqual({});
+    expect(
+      CompletionReportSchema.parse({ metricName: "本周提交数", baseline: "上周", change: "+12%" }),
+    ).toEqual({ metricName: "本周提交数", baseline: "上周", change: "+12%" });
+
+    const receipt = WorkerDoneReceiptSchema.parse({
+      taskId: "task-3",
+      workerKind: "pi",
+      status: "completed",
+      summary: "done",
+      verification: { passed: true, evidence: "ok" },
+      report: { metricName: "提交数", baseline: "上周", change: "+3" },
+    });
+    expect(receipt.report?.metricName).toBe("提交数");
+
+    const withoutReport = WorkerDoneReceiptSchema.parse({
+      taskId: "task-4",
+      workerKind: "headless",
+      status: "completed",
+      summary: "done",
+      verification: { passed: true, evidence: "ok" },
+    });
+    expect(withoutReport.report).toBeUndefined();
   });
 
   it("rejects malformed WorkerDoneReceipt", () => {

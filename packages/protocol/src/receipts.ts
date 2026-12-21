@@ -36,6 +36,21 @@ export const FileTrailSchema = z.object({
 });
 export type FileTrail = z.infer<typeof FileTrailSchema>;
 
+/**
+ * Structured completion-report fields for the fixed「核验汇报」template.
+ * Filled by the reporting LLM (or worker) via structured output, not free text.
+ * All fields are optional: tasks without numeric data may leave them empty.
+ */
+export const CompletionReportSchema = z.object({
+  /** 口径名称 — data source / metric definition (e.g. "本周提交数"). */
+  metricName: z.string().optional(),
+  /** 对比基线 — comparison baseline (e.g. "上周同期"). */
+  baseline: z.string().optional(),
+  /** 变化 — delta vs baseline (e.g. "+12%"). */
+  change: z.string().optional(),
+});
+export type CompletionReport = z.infer<typeof CompletionReportSchema>;
+
 export const WorkerDoneReceiptSchema = z.object({
   taskId: z.string().min(1),
   workerKind: WorkerKindSchema,
@@ -49,5 +64,6 @@ export const WorkerDoneReceiptSchema = z.object({
   fileTrails: z.array(FileTrailSchema).default([]),
   ledgerSessionId: z.string().optional(),
   nextActions: z.array(z.string()).default([]),
+  report: CompletionReportSchema.optional(),
 });
 export type WorkerDoneReceipt = z.infer<typeof WorkerDoneReceiptSchema>;

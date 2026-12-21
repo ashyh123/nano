@@ -123,10 +123,12 @@ describe("ThinRouter.handleWorkerCompletion", () => {
     expect(r1.reply).toBe("First reply");
     expect(seenMessages[0]).toBe("user-1");
     expect(rCb).not.toBeNull();
-    expect(rCb?.reply).toBe("代码审查完成了，没有发现阻塞问题。");
+    expect(rCb?.reply).toContain("代码审查完成了，没有发现阻塞问题。");
+    expect(rCb?.reply).toContain("✅ 后台任务 #task-cb-1 核验汇报");
+    expect(rCb?.reply).toContain("完成时间：");
     expect(rCb?.cards).toHaveLength(1);
     expect(rCb?.cards[0]?.kind).toBe("dialogue");
-    expect(rCb?.cards[0]?.body).toBe("代码审查完成了，没有发现阻塞问题。");
+    expect(rCb?.cards[0]?.body).toContain("代码审查完成了，没有发现阻塞问题。");
     expect(r2.reply).toBe("Second reply");
 
     expect(events).toEqual([

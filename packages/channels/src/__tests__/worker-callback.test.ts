@@ -229,12 +229,13 @@ describe("Worker -> Router real-time completion callbacks", () => {
       expect(feishuMock.posts).toHaveLength(2);
       expect(feishuMock.posts[0]).toMatchObject({
         msgType: "text",
-        content: JSON.stringify({ text: "好的，我这就去查一下版本。" }),
+        content: JSON.stringify({
+          text: "已派发 #cb-fast-hd-1：Check node version，完成后把结果发回这里\n好的，我这就去查一下版本。",
+        }),
       });
-      expect(feishuMock.posts[1]).toMatchObject({
-        msgType: "text",
-        content: JSON.stringify({ text: "查好了：当前版本是 v22.12.0" }),
-      });
+      expect(feishuMock.posts[1]).toMatchObject({ msgType: "text" });
+      expect(feishuMock.posts[1]?.content).toContain("✅ 后台任务 #cb-fast-hd-1 核验汇报");
+      expect(feishuMock.posts[1]?.content).toContain("当前版本是 v22.12.0");
       expect(feishuMock.posts.some((p) => p.content.includes("任务完成"))).toBe(false);
       expect(feishuMock.posts.some((p) => p.content.includes("已记录"))).toBe(false);
       expect(feishuMock.posts.some((p) => p.content.includes("Memory Provenance"))).toBe(false);
@@ -458,7 +459,7 @@ describe("Worker -> Router real-time completion callbacks", () => {
           replies.some(
             (c) =>
               c.kind === "task" &&
-              c.title === "任务完成" &&
+              c.title.includes("核验汇报") &&
               c.body.includes("backup finished cleanly"),
           ),
         "fallback [Task] card delivered after router error",
@@ -580,7 +581,7 @@ describe("Worker -> Router real-time completion callbacks", () => {
         "fast headless exit card stays visible when callback is disabled",
       );
 
-      expect(feishuMock.posts.some((p) => p.content.includes("任务完成"))).toBe(true);
+      expect(feishuMock.posts.some((p) => p.content.includes("核验汇报"))).toBe(true);
     } finally {
       await runtime.stop();
     }
@@ -669,7 +670,9 @@ describe("Worker -> Router real-time completion callbacks", () => {
 
       await waitForCondition(
         () =>
-          outputs.some((o) => o.includes("[Task] 任务完成") && o.includes("fallback-cli-output")),
+          outputs.some(
+            (o) => o.includes("[Task] ✅ 后台任务") && o.includes("fallback-cli-output"),
+          ),
         "CLI prints fallback [Task] card on callback error",
       );
     } finally {

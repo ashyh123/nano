@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import type { EventDispatcher } from "@larksuiteoapi/node-sdk";
 import type { BlockEvent, ExitEvent, LayeredCard, ProgressEvent, StateEvent } from "@pa/protocol";
+import type { RouterModelBackend } from "@pa/router";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ChannelInboundMessage } from "./adapter.js";
 import { createDaemonRuntime } from "./daemon.js";
@@ -2032,8 +2033,15 @@ describe("FeishuAdapter", () => {
     fs.writeFileSync(path.join(l0Dir, "profile.md"), "# Profile\nTest", "utf8");
     fs.writeFileSync(path.join(l0Dir, "rules.md"), "# Rules\nTest", "utf8");
 
-    const prevKey = process.env.DEEPSEEK_API_KEY;
-    process.env.DEEPSEEK_API_KEY = "test-key-presence";
+    // Deterministic mock backend: worker-completion callbacks never touch the real LLM
+    // network. A fake env key previously made the failed-headless step hit the real
+    // DeepSeek backend and time out; throwing here exercises the deterministic fallback
+    // path (buildWorkerCompletionFallbackCard) instead.
+    const routerBackend: RouterModelBackend = {
+      async runTurn() {
+        throw new Error("mock router backend offline (deterministic)");
+      },
+    };
     const feishuPosts: Array<{ msgType: string; content: string }> = [];
     const feishuPatches: Array<{ url: string; content: string }> = [];
     const emittedCards: LayeredCard[] = [];
@@ -2061,6 +2069,7 @@ describe("FeishuAdapter", () => {
       dataDir: path.join(tmpDir, "data"),
       socketPath: sockPath,
       startImAdapters: false,
+      routerBackend,
       onCard: (card) => emittedCards.push(card),
       feishu: {
         appId: "cli_presence_filter",
@@ -2258,14 +2267,9 @@ describe("FeishuAdapter", () => {
       );
       await new Promise((resolve) => setTimeout(resolve, 60));
       expect(feishuPosts).toHaveLength(1);
-      expect(feishuPosts[0]?.content).toContain("正在处理 · 代码助手");
+      expect(feishuPosts[0]?.content).toContain("进行中 · 代码助手");
       expect(feishuPosts.some((p) => p.content.includes("已记录"))).toBe(false);
     } finally {
-      if (prevKey === undefined) {
-        delete process.env.DEEPSEEK_API_KEY;
-      } else {
-        process.env.DEEPSEEK_API_KEY = prevKey;
-      }
       await runtime.stop();
       if (fs.existsSync(sockPath)) {
         fs.rmSync(sockPath, { force: true });
@@ -2359,10 +2363,11 @@ describe("TaskProgressTracker", () => {
     // Even with 10 rapid deltas while sendCard is in-flight, only ONE sendCard is called.
     expect(sent).toHaveLength(1);
     expect(tracker.hasMessage("task-1")).toBe(true);
-    expect(sent[0]?.title).toBe("正在处理 · 代码助手");
+    expect(sent[0]?.title).toBe("进行中 · 代码助手");
     expect(sent[0]?.body).toContain("**任务**\n实现流式进度卡片");
     expect(sent[0]?.body).toContain("💭 思路");
     expect(sent[0]?.body).toContain("已用时 0 秒");
+    expect(sent[0]?.body).toContain("#task-1 · 代码助手 · 进行中");
     expect(sent[0]?.body).not.toContain("⚙️ 正在做");
     expect(sent[0]?.body).not.toContain("📤 现场进展");
 
@@ -2460,14 +2465,14 @@ describe("TaskProgressTracker", () => {
     await Promise.resolve();
     expect(updated).toHaveLength(1);
     expect(updated[0]?.messageId).toBe("om_block_1");
-    expect(updated[0]?.card.title).toBe("等你确认 · 代码助手");
+    expect(updated[0]?.card.title).toBe("待确认 · 代码助手");
     expect(updated[0]?.card.body).toContain("需要确认部署");
 
     // Resume clears block reason and updates back to running on next throttle tick
     tracker.onProgress(makeProgress({ taskId: "t-block", kind: "output", text: "deploying" }));
     await vi.advanceTimersByTimeAsync(1500);
     expect(updated).toHaveLength(2);
-    expect(updated[1]?.card.title).toBe("正在处理 · 代码助手");
+    expect(updated[1]?.card.title).toBe("进行中 · 代码助手");
     expect(updated[1]?.card.body).not.toContain("需要确认部署");
 
     // onExit clears any pending timer and immediately flushes terminal state
@@ -2480,8 +2485,9 @@ describe("TaskProgressTracker", () => {
     await Promise.resolve();
     expect(updated).toHaveLength(3);
     expect(updated[2]?.messageId).toBe("om_block_1");
-    expect(updated[2]?.card.title).toBe("遇到问题 · 代码助手");
+    expect(updated[2]?.card.title).toBe("失败 · 代码助手");
     expect(updated[2]?.card.body).toContain("部署超时");
+    expect(updated[2]?.card.body).toContain("#t-block · 代码助手 · 失败");
     expect(updated[2]?.card.body).toContain("用时 ");
     expect(updated[2]?.card.body).not.toContain("已用时 ");
     expect(tracker.hasMessage("t-block")).toBe(true);
@@ -2544,7 +2550,7 @@ describe("TaskProgressTracker", () => {
     expect(sent).toHaveLength(0);
     await vi.advanceTimersByTimeAsync(1);
     expect(sent).toHaveLength(1);
-    expect(sent[0]?.title).toBe("正在处理 · 终端任务");
+    expect(sent[0]?.title).toBe("进行中 · 终端任务");
     expect(sent[0]?.body).toContain("已用时 1 秒");
     await Promise.resolve();
     await Promise.resolve();
@@ -2571,7 +2577,7 @@ describe("TaskProgressTracker", () => {
     );
     tracker.onBlock(makeBlock({ taskId: "hd-block", workerKind: "headless", reason: "确认删除" }));
     expect(sent).toHaveLength(2);
-    expect(sent[1]?.title).toBe("等你确认 · 终端任务");
+    expect(sent[1]?.title).toBe("待确认 · 终端任务");
     expect(sent[1]?.body).toContain("**等待原因**\n确认删除");
 
     // 4. Failed sendCard clears createPromise so hasMessage() returns false

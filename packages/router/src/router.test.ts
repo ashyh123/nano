@@ -18,6 +18,10 @@ import { buildDreamConsolidationPrompt, extractJsonFromLlmOutput } from "./dream
 import {
   buildAutoCompactionRecap,
   DEFAULT_ROUTER_RUNTIME_SKELETON,
+  formatBeijingTime,
+  formatCompletionReport,
+  formatDispatchConfirmation,
+  formatReportBasisLine,
   hasConfiguredLlmKey,
   PiRouterModelBackend,
   presentTaskProgress,
@@ -220,9 +224,11 @@ describe("ThinRouter", () => {
     const cards = router.socketEventToCards(exitEvent);
     expect(cards.map((c) => c.kind)).toEqual(["task", "memory"]);
     expect(cards[0]?.status).toBe("verified");
-    expect(cards[0]?.title).toBe("任务完成");
+    expect(cards[0]?.title).toBe("✅ 后台任务 #task-verify-1 核验汇报");
+    expect(cards[0]?.body).toContain("完成时间：");
     expect(cards[0]?.body).toContain("Implemented feature X");
     expect(cards[0]?.body).toContain("改动 1 个文件");
+    expect(cards[0]?.body).not.toContain("口径与基线");
     expect(cards[1]?.title).toBe("已记录");
     expect(cards[1]?.provenance[0]?.layer).toBe("L3_LEDGER");
 
@@ -417,6 +423,83 @@ describe("ThinRouter", () => {
     expect(failExit).toHaveLength(1);
     expect(failExit[0]?.title).toBe("任务失败");
     expect(failExit[0]?.body).toBe("遇到点问题，可以再试一次");
+  });
+
+  it("applies the fixed dispatch-confirmation template by default and disables it via config", async () => {
+    supervisor.registerRunner("headless", {
+      async execute(spec) {
+        return {
+          taskId: spec.taskId,
+          workerKind: spec.workerKind,
+          status: "completed",
+          summary: "ok",
+          artifacts: [],
+          verification: { passed: true, evidence: "ok" },
+          fileTrails: [],
+          nextActions: [],
+        };
+      },
+    });
+
+    const backend: RouterModelBackend = {
+      async runTurn(ctx) {
+        const dispatchTool = ctx.tools.find((t) => t.name === "dispatch_worker");
+        await dispatchTool?.execute(
+          "call-dc-1",
+          {
+            taskId: "task-dc-1",
+            workerKind: "headless",
+            goal: "Check version",
+            instructions: "echo v1",
+          },
+          undefined,
+          undefined,
+          {} as never,
+        );
+        return { text: "自由发挥的确认文案" };
+      },
+    };
+
+    const onRouter = new ThinRouter({ memory, supervisor, backend });
+    const onResult = await onRouter.handleMessage("查一下版本");
+    expect(onResult.reply).toBe(
+      "已派发 #task-dc-1：Check version，完成后把结果发回这里\n自由发挥的确认文案",
+    );
+    expect(onResult.dispatchedTaskIds).toContain("task-dc-1");
+
+    const offRouter = new ThinRouter({
+      memory,
+      supervisor,
+      backend,
+      dispatchConfirmation: { enabled: false },
+    });
+    const offResult = await offRouter.handleMessage("查一下版本");
+    expect(offResult.reply).toBe("自由发挥的确认文案");
+  });
+
+  it("disables the completion-report template via config and falls back to the legacy title", () => {
+    const receipt: WorkerDoneReceipt = {
+      taskId: "task-cr-1",
+      workerKind: "pi",
+      status: "completed",
+      summary: "Implemented feature",
+      artifacts: [],
+      verification: { passed: true, evidence: "ok" },
+      fileTrails: [],
+      nextActions: [],
+    };
+
+    const off = new ThinRouter({ memory, supervisor, completionReport: { enabled: false } });
+    const offCards = off.verifyReceipt(receipt);
+    expect(offCards[0]?.title).toBe("任务完成");
+
+    const on = new ThinRouter({ memory, supervisor });
+    const onCards = on.verifyReceipt({
+      ...receipt,
+      report: { metricName: "用例数", baseline: "昨天", change: "+2" },
+    });
+    expect(onCards[0]?.title).toBe("✅ 后台任务 #task-cr-1 核验汇报");
+    expect(onCards[0]?.body).toContain("口径与基线：口径：用例数；对比基线：昨天；变化：+2");
   });
 
   it("archives pre-compaction transcript to L3 and stores validated 6-part L2RollingRecap", () => {
@@ -2598,5 +2681,142 @@ describe("ThinRouter", () => {
       await expect(failing.backend.runTurn(baseCtx)).rejects.toThrow(err.message);
       expect(failing.prompt).toHaveBeenCalledTimes(1);
     }
+  });
+});
+
+describe("P0 fixed templates (dispatch confirmation + completion report)", () => {
+  it("renders the fixed completion report with Beijing time and 口径/基线 declaration line", () => {
+    const report = formatCompletionReport({
+      taskId: "task-1",
+      summary: "完成 12 个文件",
+      completedAt: "2026-12-20T08:30:00.000Z",
+      fileTrails: [{ path: "src/a.ts", changeType: "create" }],
+      report: { metricName: "本周提交数", baseline: "上周同期", change: "+12%" },
+    });
+    expect(report.title).toBe("✅ 后台任务 #task-1 核验汇报");
+    expect(report.body).toContain("完成时间：");
+    expect(report.body).toContain("完成 12 个文件，改动 1 个文件");
+    expect(report.body).toContain("口径与基线：口径：本周提交数；对比基线：上周同期；变化：+12%");
+  });
+
+  it("degrades the 口径与基线 line when report fields are absent", () => {
+    const report = formatCompletionReport({ taskId: "task-2", summary: "已整理完周报" });
+    expect(report.title).toBe("✅ 后台任务 #task-2 核验汇报");
+    expect(report.body).toContain("完成时间：");
+    expect(report.body).toContain("已整理完周报");
+    expect(report.body).not.toContain("口径与基线");
+  });
+
+  it("formats 口径/基线 partial fields and strips internal prefixes", () => {
+    expect(formatReportBasisLine({ metricName: "本周提交数", baseline: "上周" })).toBe(
+      "口径与基线：口径：本周提交数；对比基线：上周",
+    );
+    expect(formatReportBasisLine({})).toBe("");
+    expect(formatReportBasisLine(undefined)).toBe("");
+
+    const stripped = formatCompletionReport({
+      taskId: "task-3",
+      summary: "Sedna task completed after handoff in session s-9",
+    });
+    expect(stripped.body).toContain("已完成");
+  });
+
+  it("formats the dispatch confirmation with a fixed template and goal fallback", () => {
+    expect(formatDispatchConfirmation([{ taskId: "t-9", goal: "跑测试" }])).toBe(
+      "已派发 #t-9：跑测试，完成后把结果发回这里",
+    );
+    expect(formatDispatchConfirmation([{ taskId: "t-10" }])).toBe(
+      "已派发 #t-10：处理中，完成后把结果发回这里",
+    );
+    expect(
+      formatDispatchConfirmation([
+        { taskId: "t-a", goal: "A" },
+        { taskId: "t-b", goal: "B" },
+      ]),
+    ).toBe("已派发 #t-a：A，完成后把结果发回这里\n已派发 #t-b：B，完成后把结果发回这里");
+  });
+
+  it("appends the LLM text as a supplementary line unless empty or duplicating the template", () => {
+    expect(
+      formatDispatchConfirmation([{ taskId: "t-9", goal: "跑测试" }], {
+        llmText: "好的，有结果同步给你。",
+      }),
+    ).toBe("已派发 #t-9：跑测试，完成后把结果发回这里\n好的，有结果同步给你。");
+
+    // Empty / whitespace LLM text is omitted.
+    expect(formatDispatchConfirmation([{ taskId: "t-9", goal: "跑测试" }], { llmText: "" })).toBe(
+      "已派发 #t-9：跑测试，完成后把结果发回这里",
+    );
+    expect(formatDispatchConfirmation([{ taskId: "t-9", goal: "跑测试" }], { llmText: "  " })).toBe(
+      "已派发 #t-9：跑测试，完成后把结果发回这里",
+    );
+
+    // LLM text identical to the rendered template (or a single line) is omitted.
+    expect(
+      formatDispatchConfirmation([{ taskId: "t-9", goal: "跑测试" }], {
+        llmText: "已派发 #t-9：跑测试，完成后把结果发回这里",
+      }),
+    ).toBe("已派发 #t-9：跑测试，完成后把结果发回这里");
+
+    // LLM text that already echoes the template prefix is omitted.
+    expect(
+      formatDispatchConfirmation([{ taskId: "t-9", goal: "跑测试" }], {
+        llmText: "已派发 #t-9：跑测试，完成后把结果发回这里。预计五分钟。",
+      }),
+    ).toBe("已派发 #t-9：跑测试，完成后把结果发回这里");
+
+    // appendLlmText: false disables the supplement entirely.
+    expect(
+      formatDispatchConfirmation([{ taskId: "t-9", goal: "跑测试" }], {
+        appendLlmText: false,
+        llmText: "好的，有结果同步给你。",
+      }),
+    ).toBe("已派发 #t-9：跑测试，完成后把结果发回这里");
+  });
+
+  it("dedupeMode controls how the LLM text is treated", () => {
+    const body = "已派发 #t-9：跑测试，完成后把结果发回这里";
+    // "always" appends verbatim even when it duplicates the rendered body.
+    expect(
+      formatDispatchConfirmation([{ taskId: "t-9", goal: "跑测试" }], {
+        dedupeMode: "always",
+        llmText: body,
+      }),
+    ).toBe(`${body}\n${body}`);
+    // "skip" never appends the supplementary reply.
+    expect(
+      formatDispatchConfirmation([{ taskId: "t-9", goal: "跑测试" }], {
+        dedupeMode: "skip",
+        llmText: "好的，有结果同步给你。",
+      }),
+    ).toBe(body);
+    // "exact" (default) omits only exact/template-duplicating replies.
+    expect(
+      formatDispatchConfirmation([{ taskId: "t-9", goal: "跑测试" }], {
+        dedupeMode: "exact",
+        llmText: "好的，有结果同步给你。",
+      }),
+    ).toBe(`${body}\n好的，有结果同步给你。`);
+  });
+
+  it("supports configurable/custom templates and title", () => {
+    const custom = formatCompletionReport(
+      { taskId: "t-x", summary: "完成", report: { change: "+3" } },
+      { titleTemplate: "核验 #{taskId}" },
+    );
+    expect(custom.title).toBe("核验 #t-x");
+    expect(custom.body).toContain("变化：+3");
+
+    expect(
+      formatDispatchConfirmation([{ taskId: "t-y", goal: "g" }], {
+        lineTemplate: "DISPATCHED {taskId} ({goal})",
+      }),
+    ).toBe("DISPATCHED t-y (g)");
+  });
+
+  it("formats Beijing time deterministically", () => {
+    const beijing = formatBeijingTime("2026-12-20T00:00:00.000Z");
+    expect(beijing).toContain("2026/12/20");
+    expect(beijing).toContain("08:00:00");
   });
 });

@@ -3,12 +3,12 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { MemoryStore, MemoryWriteBoundError, WriteBudgetTracker } from "@pa/memory";
+import { MemoryStore, MemoryWriteBoundError, ObeliskAdapter, WriteBudgetTracker } from "@pa/memory";
 import type { LayeredCard, ProgressEvent, SocketEvent } from "@pa/protocol";
 import { CalmGuard, type RouterModelBackend, ThinRouter } from "@pa/router";
 import { SocketBusClient, TaskSupervisor } from "@pa/supervisor";
 import { type ExecFn, SednaRunner, SednaWorker } from "@pa/workers";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   createCliRuntime,
   findDreamRunFromExit,
@@ -21,7 +21,17 @@ import { formatLayeredCard } from "./formatter.js";
 describe("End-to-End Pipeline (CLI/Router -> T2 Socket -> SednaWorker -> handOff -> L1/L2/L3)", () => {
   const tempDirs: string[] = [];
 
+  beforeEach(() => {
+    // Isolate e2e dreaming/runtime tests from slow live host `obelisk --build` scans.
+    vi.spyOn(ObeliskAdapter.prototype, "rebuildIndex").mockResolvedValue({
+      ok: true,
+      detail: "stubbed in e2e",
+    });
+    vi.spyOn(ObeliskAdapter.prototype, "listSessionsAfter").mockResolvedValue([]);
+  });
+
   afterEach(() => {
+    vi.restoreAllMocks();
     while (tempDirs.length > 0) {
       const dir = tempDirs.pop();
       if (dir) {
@@ -154,7 +164,8 @@ describe("End-to-End Pipeline (CLI/Router -> T2 Socket -> SednaWorker -> handOff
         const taskCard = taskCards[0];
         expect(taskCard?.kind).toBe("task");
         if (taskCard) {
-          expect(formatLayeredCard(taskCard)).toContain("[Task] 任务完成");
+          expect(formatLayeredCard(taskCard)).toContain("[Task] ✅ 后台任务 #e2e-sedna-1 核验汇报");
+          expect(formatLayeredCard(taskCard)).toContain("完成时间：");
           expect(formatLayeredCard(taskCard)).toContain("已完成");
         }
       }
@@ -1930,7 +1941,7 @@ describe("End-to-End Pipeline (CLI/Router -> T2 Socket -> SednaWorker -> handOff
       }
 
       const progressPosts = feishuPosts.filter((p) =>
-        String(p.content ?? "").includes("正在处理 · 代码助手"),
+        String(p.content ?? "").includes("进行中 · 代码助手"),
       );
       expect(progressPosts).toHaveLength(1);
       expect(feishuPatches.length).toBeGreaterThanOrEqual(1);
@@ -1953,7 +1964,7 @@ describe("End-to-End Pipeline (CLI/Router -> T2 Socket -> SednaWorker -> handOff
         feishuPosts.every(
           (p) =>
             !String(p.content ?? "").includes("Analyzing repo") ||
-            String(p.content ?? "").includes("正在处理 · 代码助手"),
+            String(p.content ?? "").includes("进行中 · 代码助手"),
         ),
       ).toBe(true);
       expect(feishuPosts.some((p) => String(p.content ?? "").includes("已记录"))).toBe(false);

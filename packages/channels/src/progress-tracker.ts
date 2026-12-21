@@ -157,18 +157,14 @@ function cleanStatusNote(raw: string): string {
   return out;
 }
 
-function phaseTitlePrefix(phase: TrackerPhase): string {
-  switch (phase) {
-    case "running":
-      return "正在处理";
-    case "blocked":
-      return "等你确认";
-    case "completed":
-      return "已完成";
-    case "failed":
-      return "遇到问题";
-  }
-}
+// Single canonical status wording shared by the card title and the meta status
+// line, so progress cards never mix synonyms like "正在处理"/"进行中".
+const PHASE_STATUS_LABELS: Record<TrackerPhase, string> = {
+  running: "进行中",
+  blocked: "待确认",
+  completed: "已完成",
+  failed: "失败",
+};
 
 function formatCardBody(entry: TrackedTaskState): string {
   const headerSections: string[] = [];
@@ -184,9 +180,25 @@ function formatCardBody(entry: TrackedTaskState): string {
     }
   }
 
+  // 元信息行：任务编号 · worker 角色 · 状态（缺失字段自动省略）。
+  const metaParts: string[] = [];
+  if (entry.taskId.trim().length > 0) {
+    metaParts.push(`#${entry.taskId}`);
+  }
+  const roleLabel = workerRoleLabel(entry.workerKind);
+  if (roleLabel) {
+    metaParts.push(roleLabel);
+  }
+  const statusLabel = PHASE_STATUS_LABELS[entry.phase];
+  if (statusLabel) {
+    metaParts.push(statusLabel);
+  }
+  const metaLine = metaParts.join(" · ");
+
   const elapsedMs = (entry.finishedAt ?? Date.now()) - entry.startedAt;
   const elapsedPrefix = entry.phase === "running" || entry.phase === "blocked" ? "已用时" : "用时";
-  const footer = `${elapsedPrefix} ${formatElapsed(elapsedMs)}`;
+  const elapsedLine = `${elapsedPrefix} ${formatElapsed(elapsedMs)}`;
+  const footer = metaLine.length > 0 ? `${metaLine}\n${elapsedLine}` : elapsedLine;
 
   let toolSteps = [...entry.toolSteps];
   let thinking = entry.thinkingTail;
@@ -243,7 +255,7 @@ function formatCardBody(entry: TrackedTaskState): string {
 
 function buildProgressCard(entry: TrackedTaskState): LayeredCard {
   const role = workerRoleLabel(entry.workerKind);
-  const title = `${phaseTitlePrefix(entry.phase)} · ${role}`;
+  const title = `${PHASE_STATUS_LABELS[entry.phase]} · ${role}`;
   const body = formatCardBody(entry) || title;
   return LayeredCardSchema.parse({
     id: randomUUID(),

@@ -31,6 +31,7 @@ import {
 } from "@pa/memory";
 import {
   type BlockEvent,
+  type CompletionReport,
   type DreamRunRecord,
   type HerdrAgentKind,
   type LayeredCard,
@@ -252,6 +253,8 @@ export interface RouterModelResponse {
   text: string;
   provenance?: MemoryProvenance[];
   dispatchedTaskIds?: string[];
+  /** Structured 口径/基线 fields filled by the reporting LLM. */
+  completionReport?: CompletionReport;
 }
 
 export interface RouterModelBackend {
@@ -288,6 +291,10 @@ export interface ThinRouterOptions {
   maxOnlineWritesPerTurn?: number;
   sessionId?: string;
   channel?: string;
+  /** Fixed dispatch-confirmation template config (default enabled). */
+  dispatchConfirmation?: DispatchConfirmationConfig;
+  /** Fixed completion-report template config (default enabled). */
+  completionReport?: CompletionReportConfig;
 }
 
 export interface DreamCompletionResult {
@@ -311,6 +318,8 @@ export interface WorkerCompletionUpdate {
   fileTrails?: Array<{ path: string; changeType: string }>;
   artifacts?: string[];
   nextActions?: string[];
+  /** Structured 口径/基线 fields carried from the worker receipt. */
+  report?: CompletionReport;
 }
 
 export interface RecordSupervisorExitOptions {
@@ -638,7 +647,8 @@ export class PiRouterModelBackend implements RouterModelBackend {
         await session.prompt(ctx.userMessage);
       }
       const text = session.getLastAssistantText() ?? "";
-      return { text };
+      const completionReport = extractCompletionReportFromText(text);
+      return completionReport ? { text, completionReport } : { text };
     } finally {
       if (needsToolSwitch) {
         session.setActiveToolsByName(previousActiveTools);
@@ -1022,6 +1032,188 @@ function formatDuration(durationMs: number): string {
 }
 
 /**
+ * Configuration for the fixed dispatch-confirmation template (派发确认模板).
+ * Disable via `enabled: false` to restore free-form LLM confirmation text.
+ */
+export type DispatchConfirmationDedupeMode = "exact" | "always" | "skip";
+
+export interface DispatchConfirmationConfig {
+  enabled?: boolean;
+  /** Per-task line template. Placeholders `{taskId}` and `{goal}` are replaced. */
+  lineTemplate?: string;
+  /** Optional suffix appended once after the dispatched lines (never deduped). */
+  suffix?: string;
+  /**
+   * @deprecated Use `dedupeMode: "skip"` instead.
+   * Append the LLM's free-form reply as a supplementary line after the fixed template.
+   */
+  appendLlmText?: boolean;
+  /**
+   * How the LLM's free-form reply (`llmText`) is treated relative to the fixed
+   * dispatch lines:
+   * - `"exact"` (default): omit the reply only when it exactly matches a rendered
+   *   line or the full body, or already contains the full body.
+   * - `"always"`: append the reply verbatim without any dedupe.
+   * - `"skip"`: never append the reply (fixed lines + `suffix` only).
+   */
+  dedupeMode?: DispatchConfirmationDedupeMode;
+}
+
+/**
+ * Configuration for the fixed completion-report template (完成汇报模板).
+ * Disable via `enabled: false` to fall back to the legacy copy.
+ */
+export interface CompletionReportConfig {
+  enabled?: boolean;
+  /** IANA timezone for the `完成时间` line. Defaults to `Asia/Shanghai` (北京时间). */
+  timeZone?: string;
+  /** Report title template. Placeholder `{taskId}` is replaced. */
+  titleTemplate?: string;
+}
+
+const DEFAULT_COMPLETION_REPORT_TIMEZONE = "Asia/Shanghai";
+const DEFAULT_DISPATCH_CONFIRMATION_LINE = "已派发 #{taskId}：{goal}，完成后把结果发回这里";
+const DEFAULT_COMPLETION_REPORT_TITLE = "✅ 后台任务 #{taskId} 核验汇报";
+
+/**
+ * Formats a timestamp (or `now`) as 北京时间 in a fixed, locale-stable layout.
+ */
+export function formatBeijingTime(
+  iso?: string,
+  timeZone = DEFAULT_COMPLETION_REPORT_TIMEZONE,
+): string {
+  const date = iso ? new Date(iso) : new Date();
+  if (Number.isNaN(date.getTime())) {
+    return new Date().toISOString();
+  }
+  try {
+    return new Intl.DateTimeFormat("zh-CN", {
+      timeZone,
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+      second: "2-digit",
+      hourCycle: "h23",
+    }).format(date);
+  } catch {
+    return date.toISOString();
+  }
+}
+
+/**
+ * Renders the `口径与基线` declaration line from structured report fields.
+ * Returns an empty string when no field is present (允许退化/为空).
+ */
+export function formatReportBasisLine(report?: CompletionReport): string {
+  if (!report) {
+    return "";
+  }
+  const parts: string[] = [];
+  if (report.metricName?.trim()) {
+    parts.push(`口径：${report.metricName.trim()}`);
+  }
+  if (report.baseline?.trim()) {
+    parts.push(`对比基线：${report.baseline.trim()}`);
+  }
+  if (report.change?.trim()) {
+    parts.push(`变化：${report.change.trim()}`);
+  }
+  return parts.length > 0 ? `口径与基线：${parts.join("；")}` : "";
+}
+
+export interface FormatCompletionReportInput {
+  taskId: string;
+  /** 数据要点/结论 — the human-facing conclusion. */
+  summary?: string;
+  /** ISO completion timestamp; defaults to `now`. */
+  completedAt?: string;
+  fileTrails?: Array<{ path: string; changeType: string }>;
+  /** Structured 口径/基线 fields. */
+  report?: CompletionReport;
+}
+
+/**
+ * Renders the fixed background-task completion report:
+ * title 「✅ 后台任务 #<id> 核验汇报」 + 完成时间（北京时间） + 结论 + 口径与基线声明行.
+ */
+export function formatCompletionReport(
+  input: FormatCompletionReportInput,
+  config: CompletionReportConfig = {},
+): { title: string; body: string } {
+  const title = (config.titleTemplate ?? DEFAULT_COMPLETION_REPORT_TITLE).replaceAll(
+    "{taskId}",
+    input.taskId,
+  );
+  const timeZone = config.timeZone ?? DEFAULT_COMPLETION_REPORT_TIMEZONE;
+
+  const completedAtLine = `完成时间：${formatBeijingTime(input.completedAt, timeZone)}`;
+  const fileCount = input.fileTrails?.length ?? 0;
+  const fileNote = fileCount > 0 ? `，改动 ${fileCount} 个文件` : "";
+  const conclusion = truncateTaskBody(firstMeaningful(input.summary) || "已完成");
+  const dataPointLine = `${conclusion}${fileNote}`;
+
+  const sections = [completedAtLine, dataPointLine];
+  const basisLine = formatReportBasisLine(input.report);
+  if (basisLine.length > 0) {
+    sections.push(basisLine);
+  }
+
+  return { title, body: sections.join("\n") };
+}
+
+export interface DispatchConfirmationEntry {
+  taskId: string;
+  goal?: string;
+}
+
+export interface FormatDispatchConfirmationOptions extends DispatchConfirmationConfig {
+  /** Free-form supplementary reply text appended after the fixed dispatch lines. */
+  llmText?: string;
+}
+
+/**
+ * Renders the fixed dispatch-confirmation message (派发确认模板).
+ *
+ * The LLM's free-form reply is passed as `options.llmText` (not a positional
+ * argument) and is appended according to `options.dedupeMode`. Pass a fixed
+ * `options.suffix` instead of free-form text to avoid paraphrase duplication
+ * of the dispatched lines.
+ */
+export function formatDispatchConfirmation(
+  dispatches: readonly DispatchConfirmationEntry[],
+  options: FormatDispatchConfirmationOptions = {},
+): string {
+  const lineTemplate = options.lineTemplate ?? DEFAULT_DISPATCH_CONFIRMATION_LINE;
+  const lines = dispatches.map((entry) =>
+    lineTemplate
+      .replaceAll("{taskId}", entry.taskId)
+      .replaceAll("{goal}", entry.goal?.trim() || "处理中"),
+  );
+  const body = lines.join("\n");
+  const suffix = options.suffix?.trim();
+
+  const dedupeMode = options.dedupeMode ?? (options.appendLlmText === false ? "skip" : "exact");
+  const supplement = options.llmText?.trim();
+  const appendSupplement =
+    dedupeMode !== "skip" &&
+    supplement !== undefined &&
+    supplement.length > 0 &&
+    (dedupeMode === "always" ||
+      (supplement !== body && !lines.includes(supplement) && !supplement.includes(body)));
+
+  const parts = [body];
+  if (appendSupplement && supplement) {
+    parts.push(supplement);
+  }
+  if (suffix) {
+    parts.push(suffix);
+  }
+  return parts.join("\n");
+}
+
+/**
  * Renders a worker-done receipt as a user-facing, Chinese progress sentence.
  * Internal terms (`worker`, `headless`, `pi`, `sedna`, `herdr`, `verified`,
  * `receipt`, `exit code`, …) are never surfaced to the user.
@@ -1052,7 +1244,7 @@ export function presentTaskProgress(receipt: {
     return { title: "任务失败", body: truncateTaskBody(`${reason}${fileNote}`) };
   }
 
-  const reason = firstMeaningful(receipt.summary, receipt.verification.evidence) || "正在处理中";
+  const reason = firstMeaningful(receipt.summary, receipt.verification.evidence) || "进行中";
   return { title: "进行中", body: truncateTaskBody(`${reason}${fileNote}`) };
 }
 
@@ -1096,11 +1288,12 @@ function formatWorkerCompletionPrompt(updates: readonly WorkerCompletionUpdate[]
       : `[后台任务批量完成通知 (${updates.length} 项) / Worker Completion Callback]`;
 
   const instructions = [
-    "请直接向用户自然地汇报以下后台任务结果，使用简洁、口语化的中文（如果用户上下文是英文则匹配其语言）。",
+    "请直接向用户汇报以下后台任务结果，使用简洁、口语化的中文（如果用户上下文是英文则匹配其语言）。",
     "要求：",
     "- 直接说清结果、关键发现或改动；不要输出原始 JSON、内部术语（worker、receipt 等）或工具名，除非排查问题需要否则不要堆砌原始 taskId。",
     "- 如果任务失败、超时、被取消或被中断，请清楚说明原因，并询问用户是否需要重试或调整方案。",
     "- 如果有多项任务完成，请合并为一条条理清晰的回复覆盖全部任务。",
+    '- 只需输出一条简短的结论（数据要点/结论）；若任务产出了数值/指标类结果，请在结论后追加一个 JSON 块声明口径与基线：{"metricName":"口径名称","baseline":"对比基线","change":"变化"}；无数值数据则不要输出 JSON。',
     "- 如需补充上下文，仅可使用只读工具查询记忆或任务状态，不要再次派发任务或向 worker 发消息。",
   ].join("\n");
 
@@ -1115,6 +1308,12 @@ function formatWorkerCompletionPrompt(updates: readonly WorkerCompletionUpdate[]
       lines.push(`- Duration: ${formatDuration(u.durationMs)}`);
     }
     lines.push(`- Summary: ${u.summary.trim() || u.outcome}`);
+    if (u.report) {
+      const basisLine = formatReportBasisLine(u.report);
+      if (basisLine.length > 0) {
+        lines.push(`- ${basisLine}`);
+      }
+    }
     if (u.evidence?.trim()) {
       lines.push(`- Evidence:\n${capCallbackText(u.evidence, WORKER_CALLBACK_EVIDENCE_MAX_CHARS)}`);
     }
@@ -1144,6 +1343,34 @@ function formatWorkerCompletionPrompt(updates: readonly WorkerCompletionUpdate[]
   return [header, "", instructions, "", ...blocks].join("\n");
 }
 
+/**
+ * Best-effort extraction of a structured `{metricName, baseline, change}` JSON
+ * block from LLM output so 口径/基线 can be rendered as protocol fields instead
+ * of free text.
+ */
+function extractCompletionReportFromText(text: string): CompletionReport | undefined {
+  const match = text.match(/\{[\s\S]*?"(?:metricName|baseline|change)"[\s\S]*?\}/);
+  if (!match) {
+    return undefined;
+  }
+  try {
+    const parsed = JSON.parse(match[0]) as Record<string, unknown>;
+    const metricName = typeof parsed.metricName === "string" ? parsed.metricName.trim() : undefined;
+    const baseline = typeof parsed.baseline === "string" ? parsed.baseline.trim() : undefined;
+    const change = typeof parsed.change === "string" ? parsed.change.trim() : undefined;
+    if (!metricName && !baseline && !change) {
+      return undefined;
+    }
+    return {
+      ...(metricName ? { metricName } : {}),
+      ...(baseline ? { baseline } : {}),
+      ...(change ? { change } : {}),
+    };
+  } catch {
+    return undefined;
+  }
+}
+
 export class ThinRouter {
   readonly memory: MemoryStore;
   readonly supervisor?: TaskSupervisor;
@@ -1155,6 +1382,8 @@ export class ThinRouter {
   private readonly onTaskDispatched?: (record: TaskRecord, spec: WorkerTaskSpec) => void;
   private readonly writeBudgetTracker: WriteBudgetTracker;
   private readonly channel: string;
+  private readonly dispatchConfirmation: DispatchConfirmationConfig;
+  private readonly completionReport: CompletionReportConfig;
   private sessionId: string;
   private pinnedZoneB: RenderDreamedZoneBResult;
   private pendingMemoryRefresh = false;
@@ -1163,6 +1392,7 @@ export class ThinRouter {
   private turnUsedMemoryRecall = false;
   private readonly turnProvenance: MemoryProvenance[] = [];
   private readonly turnDispatchedTaskIds: string[] = [];
+  private readonly turnDispatchedGoals = new Map<string, string>();
   private readonly turnDispatchedRecordIds: string[] = [];
   private readonly reworkAttempts = new Map<string, number>();
   private readonly reworkRootByTaskId = new Map<string, string>();
@@ -1190,6 +1420,8 @@ export class ThinRouter {
     this.onTaskDispatched = options.onTaskDispatched;
     this.writeBudgetTracker = new WriteBudgetTracker(options.maxOnlineWritesPerTurn);
     this.channel = options.channel ?? "router";
+    this.dispatchConfirmation = options.dispatchConfirmation ?? {};
+    this.completionReport = options.completionReport ?? {};
     this.sessionId = options.sessionId ?? `router-${randomUUID().slice(0, 8)}`;
     this.pinnedZoneB = options.memory.renderZoneB();
     this.backend =
@@ -1203,6 +1435,14 @@ export class ThinRouter {
           this.emitCompactionCard(compaction);
         },
       });
+  }
+
+  private isDispatchConfirmationEnabled(): boolean {
+    return this.dispatchConfirmation.enabled !== false;
+  }
+
+  private isCompletionReportEnabled(): boolean {
+    return this.completionReport.enabled !== false;
   }
 
   private emitCompactionCard(compaction: RecordCompactionResult): void {
@@ -1859,6 +2099,7 @@ export class ThinRouter {
           record.taskId !== spec.taskId ? { ...spec, taskId: record.taskId } : spec;
         this.onTaskDispatched?.(record, dispatchedSpec);
         this.turnDispatchedTaskIds.push(record.taskId);
+        this.turnDispatchedGoals.set(record.taskId, spec.goal);
         return makeToolTextResult({
           ...record,
           nextStep:
@@ -2077,10 +2318,53 @@ export class ThinRouter {
         consumedTaskIds,
         primaryTaskId,
         promptSummary,
+        workerUpdates: updates,
       }),
     );
     this.turnQueue = next.catch(() => {});
     return next;
+  }
+
+  /**
+   * Renders the fixed completion report (核验汇报) for the worker-callback path.
+   * Uses the LLM conclusion as the 数据要点/结论 and the structured report fields
+   * (from the LLM or the worker receipt) for the 口径与基线 declaration line.
+   */
+  private renderWorkerCompletionReport(
+    updates: readonly WorkerCompletionUpdate[],
+    response: RouterModelResponse,
+    now: string,
+    primaryTaskId?: string,
+  ): string {
+    const conclusion = firstMeaningful(response.text, updates[0]?.summary) || "已完成";
+    if (updates.length <= 1) {
+      const update = updates[0];
+      const report = formatCompletionReport(
+        {
+          taskId: primaryTaskId ?? update?.taskId ?? "unknown",
+          summary: conclusion,
+          completedAt: now,
+          fileTrails: update?.fileTrails,
+          report: response.completionReport ?? update?.report,
+        },
+        this.completionReport,
+      );
+      return `${report.title}\n${report.body}`;
+    }
+
+    const ids = updates.map((u) => `#${u.taskId}`).join("、");
+    const title = (
+      this.completionReport.titleTemplate ?? DEFAULT_COMPLETION_REPORT_TITLE
+    ).replaceAll("{taskId}", ids);
+    const sections = [
+      `完成时间：${formatBeijingTime(now, this.completionReport.timeZone)}`,
+      truncateTaskBody(conclusion),
+    ];
+    const basisLine = formatReportBasisLine(response.completionReport);
+    if (basisLine.length > 0) {
+      sections.push(basisLine);
+    }
+    return `${title}\n${sections.join("\n")}`;
   }
 
   private async runSerializedTurn(
@@ -2091,11 +2375,13 @@ export class ThinRouter {
       primaryTaskId?: string;
       promptSummary?: string;
       images?: RouterImageAttachment[];
+      workerUpdates?: WorkerCompletionUpdate[];
     },
   ): Promise<RouterTurnResult> {
     const mode = options?.mode ?? "user";
     const isWorkerCallback = mode === "worker_callback";
     const images = options?.images && options.images.length > 0 ? options.images : undefined;
+    const updates = options?.workerUpdates ?? [];
 
     this.onActivity?.();
     this.refreshMemorySnapshotIfIdle();
@@ -2103,6 +2389,7 @@ export class ThinRouter {
     this.turnUsedMemoryRecall = false;
     this.turnProvenance.length = 0;
     this.turnDispatchedTaskIds.length = 0;
+    this.turnDispatchedGoals.clear();
     this.turnDispatchedRecordIds.length = 0;
     this.activeTurnCount += 1;
     this.turnCounter += 1;
@@ -2184,11 +2471,28 @@ export class ThinRouter {
     const cards: LayeredCard[] = [];
     const now = new Date().toISOString();
 
+    const dispatchedTaskIds = Array.from(
+      new Set([...this.turnDispatchedTaskIds, ...(response.dispatchedTaskIds ?? [])]),
+    );
+
+    let reply = response.text;
+    if (dispatchedTaskIds.length > 0 && this.isDispatchConfirmationEnabled()) {
+      reply = formatDispatchConfirmation(
+        dispatchedTaskIds.map((taskId) => ({
+          taskId,
+          goal: this.turnDispatchedGoals.get(taskId),
+        })),
+        { ...this.dispatchConfirmation, llmText: response.text },
+      );
+    } else if (isWorkerCallback && this.isCompletionReportEnabled()) {
+      reply = this.renderWorkerCompletionReport(updates, response, now, options?.primaryTaskId);
+    }
+
     const dialogueCard = LayeredCardSchema.parse({
       id: randomUUID(),
       kind: "dialogue",
       title: "Router Reply",
-      body: response.text,
+      body: reply,
       provenance: [],
       createdAt: now,
     });
@@ -2208,10 +2512,6 @@ export class ThinRouter {
       cards.push(memoryCard);
       this.emitCard(memoryCard);
     }
-
-    const dispatchedTaskIds = Array.from(
-      new Set([...this.turnDispatchedTaskIds, ...(response.dispatchedTaskIds ?? [])]),
-    );
 
     if (this.turnDispatchedRecordIds.length === 0) {
       if (isWorkerCallback) {
@@ -2261,7 +2561,7 @@ export class ThinRouter {
     }
 
     return {
-      reply: response.text,
+      reply,
       cards,
       systemPromptPrefix,
       systemPrompt,
@@ -2338,12 +2638,27 @@ export class ThinRouter {
     const verified = receipt.status === "completed" && receipt.verification.passed;
 
     const progress = presentTaskProgress(receipt);
+    const report =
+      verified && this.isCompletionReportEnabled()
+        ? formatCompletionReport(
+            {
+              taskId: receipt.taskId,
+              summary: receipt.summary,
+              completedAt: now,
+              fileTrails: receipt.fileTrails,
+              report: receipt.report,
+            },
+            this.completionReport,
+          )
+        : null;
+    const title = report?.title ?? progress.title;
+    const body = report?.body ?? progress.body;
 
     const taskCard = LayeredCardSchema.parse({
       id: randomUUID(),
       kind: "task",
-      title: progress.title,
-      body: progress.body,
+      title,
+      body,
       taskId: receipt.taskId,
       status: verified ? "verified" : receipt.status,
       provenance: [],

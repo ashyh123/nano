@@ -31,6 +31,7 @@ import {
 import {
   CalmGuard,
   createDeepSeekDreamPatchGenerator,
+  formatCompletionReport,
   hasConfiguredLlmKey,
   presentTaskProgress,
   type RouterModelBackend,
@@ -192,6 +193,7 @@ export function buildWorkerCompletionUpdate(
     ...(event.receipt?.nextActions && event.receipt.nextActions.length > 0
       ? { nextActions: event.receipt.nextActions }
       : {}),
+    ...(event.receipt?.report ? { report: event.receipt.report } : {}),
   };
 }
 
@@ -211,11 +213,22 @@ export function buildWorkerCompletionFallbackCard(update: WorkerCompletionUpdate
     fileTrails: update.fileTrails ?? [],
     summary: update.summary,
   });
+
+  const report =
+    update.outcome === "completed"
+      ? formatCompletionReport({
+          taskId: update.taskId,
+          summary: update.summary,
+          fileTrails: update.fileTrails ?? [],
+          report: update.report,
+        })
+      : null;
+
   return LayeredCardSchema.parse({
     id: randomUUID(),
     kind: "task",
-    title: progress.title,
-    body: progress.body,
+    title: report?.title ?? progress.title,
+    body: report?.body ?? progress.body,
     taskId: update.taskId,
     status: statusForReceipt,
     provenance: [],
