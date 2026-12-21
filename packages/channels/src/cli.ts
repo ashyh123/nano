@@ -23,10 +23,15 @@ import {
   MemoryProvenanceSchema,
   type ProgressEvent,
   type ProgressKind,
+  type ReceiptWorktreeSummary,
   type RouteOutcome,
   type WorkerInspectResult,
   type WorkerTaskSpec,
   WorkerTaskSpecSchema,
+  type WorktreeMergeResult,
+  type WorktreeMergeStrategy,
+  WorktreeMergeStrategySchema,
+  type WorktreeSummary,
 } from "@pa/protocol";
 import {
   CalmGuard,
@@ -40,8 +45,10 @@ import {
   type WorkerCompletionUpdate,
 } from "@pa/router";
 import {
+  type DiscardWorktreeResult,
   defaultSocketPath,
   HerdrAdapter,
+  type PruneOrphanWorktreesResult,
   SocketBusClient,
   type TaskStatus,
   TaskSupervisor,
@@ -166,6 +173,10 @@ export function computeExitReason(event: ExitEvent): string {
     : summaryPart || evidencePart || event.stderr?.trim() || `exitCode=${event.exitCode}`;
 }
 
+type WorkerCompletionUpdateWithWorktree = WorkerCompletionUpdate & {
+  worktree?: ReceiptWorktreeSummary;
+};
+
 export function buildWorkerCompletionUpdate(
   event: ExitEvent,
   outcome: SupervisorExitOutcome,
@@ -177,7 +188,7 @@ export function buildWorkerCompletionUpdate(
       ? `${artifact.location} — ${artifact.description.trim()}`
       : artifact.location,
   );
-  return {
+  const update: WorkerCompletionUpdateWithWorktree = {
     taskId: event.taskId,
     workerKind: event.workerKind,
     ...(goal && goal.trim().length > 0 ? { goal: goal.trim() } : {}),
@@ -194,7 +205,9 @@ export function buildWorkerCompletionUpdate(
       ? { nextActions: event.receipt.nextActions }
       : {}),
     ...(event.receipt?.report ? { report: event.receipt.report } : {}),
+    ...(event.receipt?.worktree ? { worktree: event.receipt.worktree } : {}),
   };
+  return update;
 }
 
 export function buildWorkerCompletionFallbackCard(update: WorkerCompletionUpdate): LayeredCard {
@@ -301,6 +314,7 @@ export interface CliChannelOptions {
   dbPath?: string;
   l0Dir?: string;
   socketPath?: string;
+  repoRoot?: string;
   routerSessionDir?: string;
   workerSessionDir?: string;
   color?: boolean;
@@ -548,9 +562,260 @@ export function resolveSessionDirs(options: {
   };
 }
 
+export type ParsedWorktreesCommand =
+  | { ok: true; action: "list" }
+  | { ok: true; action: "prune"; force: boolean }
+  | { ok: false; title: string; message: string };
+
+export function parseWorktreesCommand(line: string): ParsedWorktreesCommand {
+  const trimmed = line.trim();
+  const rest =
+    trimmed === "/worktrees"
+      ? ""
+      : trimmed.startsWith("/worktrees ")
+        ? trimmed.slice("/worktrees".length).trim()
+        : trimmed;
+  if (!rest) {
+    return { ok: true, action: "list" };
+  }
+  const tokens = rest.split(/\s+/).filter(Boolean);
+  if (tokens[0] === "prune") {
+    if (tokens.length === 1) {
+      return { ok: true, action: "prune", force: false };
+    }
+    if (tokens.length === 2 && tokens[1] === "--force") {
+      return { ok: true, action: "prune", force: true };
+    }
+  }
+  return {
+    ok: false,
+    title: "Usage",
+    message: "Usage: /worktrees [prune [--force]]",
+  };
+}
+
+export function formatWorktreesBody(items: WorktreeSummary[]): string {
+  if (items.length === 0) {
+    return "No active or managed worktrees found.";
+  }
+  return items
+    .map(
+      (item) =>
+        `- [${item.state}] ${item.taskId ?? "(orphan)"} branch=${item.branch ?? "n/a"} ahead=${item.aheadCount} dirty=${item.dirty} files=${item.changedFilesCount} path=${item.worktreePath}`,
+    )
+    .join("\n");
+}
+
+export function formatPruneWorktreesBody(res: PruneOrphanWorktreesResult): string {
+  if (res.pruned.length === 0 && res.skippedDirty.length === 0) {
+    return "No orphan worktrees to prune.";
+  }
+  const lines: string[] = [];
+  if (res.pruned.length > 0) {
+    lines.push(`Pruned (${res.pruned.length}):`);
+    for (const wtPath of res.pruned) {
+      lines.push(`- ${wtPath}`);
+    }
+  } else {
+    lines.push("Pruned (0): none");
+  }
+  if (res.skippedDirty.length > 0) {
+    lines.push(
+      `Skipped dirty (${res.skippedDirty.length}): (use /worktrees prune --force to remove)`,
+    );
+    for (const wtPath of res.skippedDirty) {
+      lines.push(`- ${wtPath}`);
+    }
+  }
+  return lines.join("\n");
+}
+
+export type ParsedMergeCommand =
+  | { ok: true; taskId: string; strategy?: WorktreeMergeStrategy }
+  | { ok: false; title: string; message: string };
+
+export function parseMergeCommand(line: string): ParsedMergeCommand {
+  const usage: ParsedMergeCommand = {
+    ok: false,
+    title: "Usage",
+    message: "Usage: /merge <taskId> [--strategy=squash|ff-only|merge]",
+  };
+  const trimmed = line.trim();
+  const rest =
+    trimmed === "/merge"
+      ? ""
+      : trimmed.startsWith("/merge ")
+        ? trimmed.slice("/merge".length).trim()
+        : trimmed;
+  if (!rest) {
+    return usage;
+  }
+
+  const tokens = rest.split(/\s+/).filter(Boolean);
+  let taskId: string | undefined;
+  let strategy: WorktreeMergeStrategy | undefined;
+
+  for (let i = 0; i < tokens.length; i += 1) {
+    const token = tokens[i];
+    if (!token) continue;
+    if (token.startsWith("--strategy=")) {
+      const rawStrategy = token.slice("--strategy=".length);
+      const parsedStrategy = WorktreeMergeStrategySchema.safeParse(rawStrategy);
+      if (!parsedStrategy.success) {
+        return {
+          ok: false,
+          title: "Invalid Strategy",
+          message: `Unsupported merge strategy "${rawStrategy}". Use squash, ff-only, or merge.`,
+        };
+      }
+      strategy = parsedStrategy.data;
+      continue;
+    }
+    if (token === "--strategy") {
+      const rawStrategy = tokens[i + 1];
+      if (!rawStrategy) {
+        return usage;
+      }
+      const parsedStrategy = WorktreeMergeStrategySchema.safeParse(rawStrategy);
+      if (!parsedStrategy.success) {
+        return {
+          ok: false,
+          title: "Invalid Strategy",
+          message: `Unsupported merge strategy "${rawStrategy}". Use squash, ff-only, or merge.`,
+        };
+      }
+      strategy = parsedStrategy.data;
+      i += 1;
+      continue;
+    }
+    if (token.startsWith("-")) {
+      return usage;
+    }
+    if (taskId !== undefined) {
+      return usage;
+    }
+    taskId = token;
+  }
+
+  if (!taskId) {
+    return usage;
+  }
+  return strategy ? { ok: true, taskId, strategy } : { ok: true, taskId };
+}
+
+export function formatMergeResultCard(result: WorktreeMergeResult): LayeredCard {
+  let title: string;
+  let status: string;
+  const lines: string[] = [result.message];
+
+  switch (result.status) {
+    case "merged": {
+      const isAlreadyMerged = result.message.toLowerCase().includes("already merged");
+      title = isAlreadyMerged ? "Worktree Already Merged" : "Worktree Merged";
+      status = "completed";
+      if (result.strategy) lines.push(`Strategy: ${result.strategy}`);
+      if (result.branch) lines.push(`Branch: ${result.branch}`);
+      if (result.targetBranch) lines.push(`Target: ${result.targetBranch}`);
+      if (result.commitSha) lines.push(`Commit: ${result.commitSha}`);
+      lines.push(`Cleaned: ${result.cleaned}`);
+      break;
+    }
+    case "no_changes":
+      title = "Worktree Has No Changes";
+      status = "completed";
+      lines.push(`Cleaned: ${result.cleaned}`);
+      break;
+    case "conflict":
+      title = "Worktree Merge Conflict";
+      status = "blocked";
+      if (result.conflictedFiles.length > 0) {
+        lines.push("Conflicted files:");
+        for (const file of result.conflictedFiles) {
+          lines.push(`- ${file}`);
+        }
+      }
+      lines.push(`Resolve conflicts in the worktree or run /discard ${result.taskId}.`);
+      break;
+    case "dirty_main_repo":
+      title = "Main Repo Dirty";
+      status = "blocked";
+      lines.push("Commit or stash changes in the main repo before merging.");
+      break;
+    case "missing_worktree":
+      title = result.message.toLowerCase().includes("already discarded")
+        ? "Worktree Already Discarded"
+        : "Worktree Not Found";
+      status = "failed";
+      break;
+    case "error":
+      title = "Worktree Merge Failed";
+      status = "failed";
+      break;
+    default: {
+      const _exhaustive: never = result.status;
+      return _exhaustive;
+    }
+  }
+
+  return LayeredCardSchema.parse({
+    id: randomUUID(),
+    kind: "task",
+    title,
+    body: lines.join("\n"),
+    taskId: result.taskId,
+    status,
+    provenance: [],
+    createdAt: new Date().toISOString(),
+  });
+}
+
+export function formatDiscardResultCard(result: DiscardWorktreeResult): LayeredCard {
+  let title: string;
+  let status: string;
+
+  switch (result.status) {
+    case "discarded":
+      title = "Worktree Discarded";
+      status = "discarded";
+      break;
+    case "already_discarded":
+      title = "Worktree Already Discarded";
+      status = "discarded";
+      break;
+    case "already_merged":
+      title = "Worktree Already Merged";
+      status = "merged";
+      break;
+    case "missing_worktree":
+      title = "Worktree Not Found";
+      status = "failed";
+      break;
+    case "error":
+      title = "Worktree Discard Failed";
+      status = "failed";
+      break;
+    default: {
+      const _exhaustive: never = result.status;
+      return _exhaustive;
+    }
+  }
+
+  return LayeredCardSchema.parse({
+    id: randomUUID(),
+    kind: "task",
+    title,
+    body: result.message,
+    taskId: result.taskId,
+    status,
+    provenance: [],
+    createdAt: new Date().toISOString(),
+  });
+}
+
 export function parseDispatchArgs(
   rawRest: string,
   cwd: string = process.cwd(),
+  repoRoot?: string,
 ): ParsedDispatchCommand {
   const rest = rawRest.trim();
   const spaceIdx = rest.indexOf(" ");
@@ -621,6 +886,7 @@ export function parseDispatchArgs(
   }
 
   const taskId = `${kind}-${randomUUID().slice(0, 8)}`;
+  const normalizedRepoRoot = repoRoot?.trim() || undefined;
   return {
     ok: true,
     spec: {
@@ -630,6 +896,9 @@ export function parseDispatchArgs(
       goal,
       instructions: goal,
       cwd,
+      ...(normalizedRepoRoot && (kind === "pi" || kind === "herdr")
+        ? { repoRoot: normalizedRepoRoot }
+        : {}),
     },
   };
 }
@@ -814,6 +1083,7 @@ export async function createCliRuntime(options: CliChannelOptions = {}): Promise
   const dbPath = options.dbPath ?? path.join(dataDir, "memory.db");
   const l0Dir = options.l0Dir ?? path.join(dataDir, "l0");
   const socketPath = options.socketPath ?? defaultSocketPath("pa-cli");
+  const repoRoot = options.repoRoot?.trim() || undefined;
 
   const { routerSessionDir, workerSessionDir } = resolveSessionDirs({
     dataDir: options.dataDir,
@@ -1715,8 +1985,88 @@ export async function createCliRuntime(options: CliChannelOptions = {}): Promise
       return true;
     }
 
+    if (line === "/worktrees" || line.startsWith("/worktrees ")) {
+      const parsed = parseWorktreesCommand(line);
+      if (!parsed.ok) {
+        await channel.sendCard(makeSystemCard(parsed.title, parsed.message));
+        return true;
+      }
+      if (parsed.action === "list") {
+        try {
+          const items = await supervisor.listWorktrees(repoRoot);
+          await channel.sendCard(makeSystemCard("Worktrees", formatWorktreesBody(items)));
+        } catch (err) {
+          await channel.sendCard(
+            makeSystemCard(
+              "Worktrees List Failed",
+              err instanceof Error ? err.message : String(err),
+            ),
+          );
+        }
+        return true;
+      }
+      if (!repoRoot) {
+        await channel.sendCard(
+          makeSystemCard(
+            "Worktree Prune Unavailable",
+            "No repoRoot configured. Set options.repoRoot before running /worktrees prune.",
+          ),
+        );
+        return true;
+      }
+      try {
+        const res = await supervisor.pruneWorktrees(repoRoot, { force: parsed.force });
+        await channel.sendCard(makeSystemCard("Worktrees Pruned", formatPruneWorktreesBody(res)));
+      } catch (err) {
+        await channel.sendCard(
+          makeSystemCard("Worktree Prune Failed", err instanceof Error ? err.message : String(err)),
+        );
+      }
+      return true;
+    }
+
+    if (line === "/merge" || line.startsWith("/merge ")) {
+      const parsed = parseMergeCommand(line);
+      if (!parsed.ok) {
+        await channel.sendCard(makeSystemCard(parsed.title, parsed.message));
+        return true;
+      }
+      try {
+        const result = await supervisor.mergeWorktree(
+          parsed.taskId,
+          parsed.strategy ? { strategy: parsed.strategy } : {},
+        );
+        await channel.sendCard(formatMergeResultCard(result));
+      } catch (err) {
+        await channel.sendCard(
+          makeSystemCard("Worktree Merge Failed", err instanceof Error ? err.message : String(err)),
+        );
+      }
+      return true;
+    }
+
+    if (line === "/discard" || line.startsWith("/discard ")) {
+      const taskId = line.slice("/discard".length).trim();
+      if (!taskId) {
+        await channel.sendCard(makeSystemCard("Usage", "/discard <taskId>"));
+        return true;
+      }
+      try {
+        const result = await supervisor.discardWorktree(taskId);
+        await channel.sendCard(formatDiscardResultCard(result));
+      } catch (err) {
+        await channel.sendCard(
+          makeSystemCard(
+            "Worktree Discard Failed",
+            err instanceof Error ? err.message : String(err),
+          ),
+        );
+      }
+      return true;
+    }
+
     if (line === "/dispatch" || line.startsWith("/dispatch ")) {
-      const parsed = parseDispatchArgs(line.slice("/dispatch".length), process.cwd());
+      const parsed = parseDispatchArgs(line.slice("/dispatch".length), process.cwd(), repoRoot);
       if (!parsed.ok) {
         await channel.sendCard(makeSystemCard(parsed.title, parsed.message));
         return true;
@@ -1766,7 +2116,7 @@ export async function createCliRuntime(options: CliChannelOptions = {}): Promise
       await channel.sendCard(
         makeSystemCard(
           "No LLM API Key Configured",
-          "Set DEEPSEEK_API_KEY, ANTHROPIC_API_KEY, OPENAI_API_KEY, GEMINI_API_KEY, or OPENROUTER_API_KEY for natural-language Router triage.\nYou can still use /slots, /recap, /tasks, /routes [limit], /dream, /cron, /prompt-budget, /obelisk <query>, /resume <taskId> [answer...], /msg <id> <text>, /inspect <id>, /sedna, /ledger <query>, /dispatch <pi|headless|sedna|cua|herdr|dreaming> [agent|force] <goal>, and /quit.",
+          "Set DEEPSEEK_API_KEY, ANTHROPIC_API_KEY, OPENAI_API_KEY, GEMINI_API_KEY, or OPENROUTER_API_KEY for natural-language Router triage.\nYou can still use /slots, /recap, /tasks, /worktrees [prune [--force]], /merge <taskId> [--strategy=squash|ff-only|merge], /discard <taskId>, /routes [limit], /dream, /cron, /prompt-budget, /obelisk <query>, /resume <taskId> [answer...], /msg <id> <text>, /inspect <id>, /sedna, /ledger <query>, /dispatch <pi|headless|sedna|cua|herdr|dreaming> [agent|force] <goal>, and /quit.",
         ),
       );
       return true;
@@ -1818,14 +2168,14 @@ export async function runCli(options: CliChannelOptions = {}): Promise<void> {
     await runtime.channel.sendCard(
       makeSystemCard(
         "Personal Agent CLI (Offline Triage Mode)",
-        "No LLM API key detected (DEEPSEEK_API_KEY / ANTHROPIC_API_KEY / OPENAI_API_KEY / GEMINI_API_KEY / OPENROUTER_API_KEY).\nCommands available: /slots, /recap, /tasks, /routes [limit], /new, /compact, /dream [status|diff|rollback|now|proposals|approve|reject], /cron [list|add|del], /prompt-budget, /obelisk <query>, /approve <id>, /deny <id>, /resume <id> [answer...], /msg <id> <text>, /inspect <id>, /herdr, /sedna, /ledger <query>, /dispatch <pi|headless|sedna|cua|herdr|dreaming> [agent|force] <goal>, /quit.",
+        "No LLM API key detected (DEEPSEEK_API_KEY / ANTHROPIC_API_KEY / OPENAI_API_KEY / GEMINI_API_KEY / OPENROUTER_API_KEY).\nCommands available: /slots, /recap, /tasks, /worktrees [prune [--force]], /merge <taskId> [--strategy=squash|ff-only|merge], /discard <taskId>, /routes [limit], /new, /compact, /dream [status|diff|rollback|now|proposals|approve|reject], /cron [list|add|del], /prompt-budget, /obelisk <query>, /approve <id>, /deny <id>, /resume <id> [answer...], /msg <id> <text>, /inspect <id>, /herdr, /sedna, /ledger <query>, /dispatch <pi|headless|sedna|cua|herdr|dreaming> [agent|force] <goal>, /quit.",
       ),
     );
   } else {
     await runtime.channel.sendCard(
       makeSystemCard(
         "Personal Agent CLI Ready",
-        "Commands: /slots, /recap, /tasks, /routes [limit], /new, /compact, /dream [status|diff|rollback|now|proposals|approve|reject], /cron [list|add|del], /prompt-budget, /obelisk <query>, /approve <id>, /deny <id>, /resume <id> [answer...], /msg <id> <text>, /inspect <id>, /herdr, /sedna, /ledger <query>, /dispatch <pi|headless|sedna|cua|herdr|dreaming> [agent|force] <goal>, /quit.",
+        "Commands: /slots, /recap, /tasks, /worktrees [prune [--force]], /merge <taskId> [--strategy=squash|ff-only|merge], /discard <taskId>, /routes [limit], /new, /compact, /dream [status|diff|rollback|now|proposals|approve|reject], /cron [list|add|del], /prompt-budget, /obelisk <query>, /approve <id>, /deny <id>, /resume <id> [answer...], /msg <id> <text>, /inspect <id>, /herdr, /sedna, /ledger <query>, /dispatch <pi|headless|sedna|cua|herdr|dreaming> [agent|force] <goal>, /quit.",
       ),
     );
   }

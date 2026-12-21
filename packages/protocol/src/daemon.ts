@@ -1,5 +1,59 @@
 import { z } from "zod";
-import { HerdrAgentKindSchema, WorkerKindSchema } from "./receipts.js";
+import {
+  HerdrAgentKindSchema,
+  WorkerKindSchema,
+  type WorktreeMergeStrategy,
+  WorktreeMergeStrategySchema,
+  type WorktreeState,
+  WorktreeStateSchema,
+} from "./receipts.js";
+
+export {
+  type WorktreeMergeStrategy,
+  WorktreeMergeStrategySchema,
+  type WorktreeState,
+  WorktreeStateSchema,
+};
+
+export const WorktreeMergeStatusSchema = z.enum([
+  "merged",
+  "no_changes",
+  "conflict",
+  "dirty_main_repo",
+  "missing_worktree",
+  "error",
+]);
+export type WorktreeMergeStatus = z.infer<typeof WorktreeMergeStatusSchema>;
+
+export const WorktreeMergeResultSchema = z.object({
+  taskId: z.string(),
+  ok: z.boolean(),
+  status: WorktreeMergeStatusSchema,
+  strategy: WorktreeMergeStrategySchema.optional(),
+  repoRoot: z.string().optional(),
+  worktreePath: z.string().optional(),
+  branch: z.string().optional(),
+  targetBranch: z.string().optional(),
+  commitSha: z.string().optional(),
+  autoCommitted: z.boolean().optional(),
+  conflictedFiles: z.array(z.string()).default([]),
+  cleaned: z.boolean().default(false),
+  message: z.string(),
+});
+export type WorktreeMergeResult = z.infer<typeof WorktreeMergeResultSchema>;
+
+export const WorktreeSummarySchema = z.object({
+  taskId: z.string().optional(),
+  repoRoot: z.string(),
+  worktreePath: z.string(),
+  branch: z.string().optional(),
+  state: z.union([WorktreeStateSchema, z.literal("orphan")]),
+  dirty: z.boolean(),
+  aheadCount: z.number().int().nonnegative(),
+  changedFilesCount: z.number().int().nonnegative(),
+  updatedAt: z.string().optional(),
+});
+export type WorktreeSummary = z.infer<typeof WorktreeSummarySchema>;
 
 export const DurableTaskStatusSchema = z.enum([
   "queued",
@@ -23,6 +77,12 @@ export const DurableTaskRecordSchema = z.object({
   blockReason: z.string().optional(),
   worktreePath: z.string().optional(),
   worktreeBranch: z.string().optional(),
+  repoRoot: z.string().optional(),
+  worktreeBackend: z.enum(["herdr", "git"]).optional(),
+  worktreeWorkspaceId: z.string().optional(),
+  worktreeState: WorktreeStateSchema.optional(),
+  worktreeBaseRef: z.string().optional(),
+  worktreeMergedCommit: z.string().optional(),
   sednaSessionId: z.string().optional(),
   specJson: z.string().optional(),
   receiptJson: z.string().optional(),

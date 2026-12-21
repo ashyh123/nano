@@ -8,6 +8,7 @@ import {
   type WorkerKind,
   type WorkerMessage,
   WorkerMessageSchema,
+  type WorktreeState,
 } from "@pa/protocol";
 
 const SUPERVISOR_SCHEMA_SQL = `
@@ -22,6 +23,12 @@ CREATE TABLE IF NOT EXISTS supervisor_tasks (
   block_reason TEXT,
   worktree_path TEXT,
   worktree_branch TEXT,
+  repo_root TEXT,
+  worktree_backend TEXT,
+  worktree_workspace_id TEXT,
+  worktree_state TEXT,
+  worktree_base_ref TEXT,
+  worktree_merged_commit TEXT,
   sedna_session_id TEXT,
   spec_json TEXT,
   receipt_json TEXT,
@@ -65,6 +72,12 @@ export interface DurableTaskInput {
   blockReason?: string;
   worktreePath?: string;
   worktreeBranch?: string;
+  repoRoot?: string;
+  worktreeBackend?: "herdr" | "git" | "git-worktree";
+  worktreeWorkspaceId?: string;
+  worktreeState?: WorktreeState;
+  worktreeBaseRef?: string;
+  worktreeMergedCommit?: string;
   sednaSessionId?: string;
   specJson?: string;
   receiptJson?: string;
@@ -78,8 +91,27 @@ export interface UpsertTaskExtra {
   idempotencyKey?: string;
   herdrAgent?: HerdrAgentKind;
   blockKind?: string;
+  repoRoot?: string;
+  worktreeBackend?: "herdr" | "git" | "git-worktree";
+  worktreeWorkspaceId?: string;
+  worktreeState?: WorktreeState;
+  worktreeBaseRef?: string;
+  worktreeMergedCommit?: string;
   specJson?: string;
   receiptJson?: string;
+}
+
+export interface WorktreeStatePatch {
+  repoRoot?: string;
+  worktreePath?: string;
+  worktreeBranch?: string;
+  worktreeBackend?: "herdr" | "git" | "git-worktree";
+  worktreeWorkspaceId?: string;
+  worktreeState?: WorktreeState;
+  worktreeBaseRef?: string;
+  worktreeMergedCommit?: string;
+  receiptJson?: string;
+  updatedAt?: string;
 }
 
 export interface SupervisorEventRecord {
@@ -102,6 +134,12 @@ interface TaskRow {
   block_reason: string | null;
   worktree_path: string | null;
   worktree_branch: string | null;
+  repo_root: string | null;
+  worktree_backend: string | null;
+  worktree_workspace_id: string | null;
+  worktree_state: string | null;
+  worktree_base_ref: string | null;
+  worktree_merged_commit: string | null;
   sedna_session_id: string | null;
   spec_json: string | null;
   receipt_json: string | null;
@@ -127,7 +165,29 @@ interface MessageRow {
   created_at: string;
 }
 
+const WORKTREE_MIGRATION_COLUMNS: ReadonlyArray<{ name: string; definition: string }> = [
+  { name: "repo_root", definition: "TEXT" },
+  { name: "worktree_backend", definition: "TEXT" },
+  { name: "worktree_workspace_id", definition: "TEXT" },
+  { name: "worktree_state", definition: "TEXT" },
+  { name: "worktree_base_ref", definition: "TEXT" },
+  { name: "worktree_merged_commit", definition: "TEXT" },
+];
+
+function normalizeWorktreeBackendForDb(
+  backend?: "herdr" | "git" | "git-worktree" | string | null,
+): "herdr" | "git" | null {
+  if (backend === "herdr") {
+    return "herdr";
+  }
+  if (backend === "git" || backend === "git-worktree") {
+    return "git";
+  }
+  return null;
+}
+
 function rowToTask(row: TaskRow): DurableTaskRecord {
+  const worktreeBackend = normalizeWorktreeBackendForDb(row.worktree_backend) ?? undefined;
   return DurableTaskRecordSchema.parse({
     taskId: row.task_id,
     idempotencyKey: row.idempotency_key ?? undefined,
@@ -139,6 +199,12 @@ function rowToTask(row: TaskRow): DurableTaskRecord {
     blockReason: row.block_reason ?? undefined,
     worktreePath: row.worktree_path ?? undefined,
     worktreeBranch: row.worktree_branch ?? undefined,
+    repoRoot: row.repo_root ?? undefined,
+    worktreeBackend,
+    worktreeWorkspaceId: row.worktree_workspace_id ?? undefined,
+    worktreeState: row.worktree_state ?? undefined,
+    worktreeBaseRef: row.worktree_base_ref ?? undefined,
+    worktreeMergedCommit: row.worktree_merged_commit ?? undefined,
     sednaSessionId: row.sedna_session_id ?? undefined,
     specJson: row.spec_json ?? undefined,
     receiptJson: row.receipt_json ?? undefined,
@@ -181,6 +247,19 @@ export class DurableTaskStore {
 
   constructor(dbPath: string) {
     this.db = openSqliteDb(dbPath, SUPERVISOR_SCHEMA_SQL);
+    this.ensureWorktreeColumns();
+  }
+
+  private ensureWorktreeColumns(): void {
+    const columns = this.db.prepare(`PRAGMA table_info(supervisor_tasks)`).all() as Array<{
+      name: string;
+    }>;
+    const existing = new Set(columns.map((c) => c.name));
+    for (const col of WORKTREE_MIGRATION_COLUMNS) {
+      if (!existing.has(col.name)) {
+        this.db.exec(`ALTER TABLE supervisor_tasks ADD COLUMN ${col.name} ${col.definition}`);
+      }
+    }
   }
 
   upsertTask(record: DurableTaskInput, extra?: UpsertTaskExtra): DurableTaskRecord {
@@ -202,6 +281,12 @@ export class DurableTaskStore {
           block_reason,
           worktree_path,
           worktree_branch,
+          repo_root,
+          worktree_backend,
+          worktree_workspace_id,
+          worktree_state,
+          worktree_base_ref,
+          worktree_merged_commit,
           sedna_session_id,
           spec_json,
           receipt_json,
@@ -219,6 +304,12 @@ export class DurableTaskStore {
           @blockReason,
           @worktreePath,
           @worktreeBranch,
+          @repoRoot,
+          @worktreeBackend,
+          @worktreeWorkspaceId,
+          @worktreeState,
+          @worktreeBaseRef,
+          @worktreeMergedCommit,
           @sednaSessionId,
           @specJson,
           @receiptJson,
@@ -236,6 +327,12 @@ export class DurableTaskStore {
           block_reason = excluded.block_reason,
           worktree_path = COALESCE(excluded.worktree_path, supervisor_tasks.worktree_path),
           worktree_branch = COALESCE(excluded.worktree_branch, supervisor_tasks.worktree_branch),
+          repo_root = COALESCE(excluded.repo_root, supervisor_tasks.repo_root),
+          worktree_backend = COALESCE(excluded.worktree_backend, supervisor_tasks.worktree_backend),
+          worktree_workspace_id = COALESCE(excluded.worktree_workspace_id, supervisor_tasks.worktree_workspace_id),
+          worktree_state = COALESCE(excluded.worktree_state, supervisor_tasks.worktree_state),
+          worktree_base_ref = COALESCE(excluded.worktree_base_ref, supervisor_tasks.worktree_base_ref),
+          worktree_merged_commit = COALESCE(excluded.worktree_merged_commit, supervisor_tasks.worktree_merged_commit),
           sedna_session_id = COALESCE(excluded.sedna_session_id, supervisor_tasks.sedna_session_id),
           spec_json = COALESCE(excluded.spec_json, supervisor_tasks.spec_json),
           receipt_json = COALESCE(excluded.receipt_json, supervisor_tasks.receipt_json),
@@ -253,6 +350,14 @@ export class DurableTaskStore {
         blockReason: record.blockReason ?? null,
         worktreePath: record.worktreePath ?? null,
         worktreeBranch: record.worktreeBranch ?? null,
+        repoRoot: extra?.repoRoot ?? record.repoRoot ?? null,
+        worktreeBackend: normalizeWorktreeBackendForDb(
+          extra?.worktreeBackend ?? record.worktreeBackend,
+        ),
+        worktreeWorkspaceId: extra?.worktreeWorkspaceId ?? record.worktreeWorkspaceId ?? null,
+        worktreeState: extra?.worktreeState ?? record.worktreeState ?? null,
+        worktreeBaseRef: extra?.worktreeBaseRef ?? record.worktreeBaseRef ?? null,
+        worktreeMergedCommit: extra?.worktreeMergedCommit ?? record.worktreeMergedCommit ?? null,
         sednaSessionId: record.sednaSessionId ?? null,
         specJson: extra?.specJson ?? record.specJson ?? null,
         receiptJson: receiptJson ?? null,
@@ -266,6 +371,90 @@ export class DurableTaskStore {
       throw new Error(`Failed to load persisted task "${record.taskId}"`);
     }
     return saved;
+  }
+
+  updateWorktreeState(taskId: string, patch: WorktreeStatePatch): DurableTaskRecord | undefined {
+    const existing = this.getTask(taskId);
+    if (!existing) {
+      return undefined;
+    }
+
+    const sets: string[] = [];
+    const params: Record<string, string | null> = {
+      taskId,
+      updatedAt: patch.updatedAt ?? new Date().toISOString(),
+    };
+
+    if (patch.repoRoot !== undefined) {
+      sets.push("repo_root = @repoRoot");
+      params.repoRoot = patch.repoRoot;
+    }
+    if (patch.worktreePath !== undefined) {
+      sets.push("worktree_path = @worktreePath");
+      params.worktreePath = patch.worktreePath;
+    }
+    if (patch.worktreeBranch !== undefined) {
+      sets.push("worktree_branch = @worktreeBranch");
+      params.worktreeBranch = patch.worktreeBranch;
+    }
+    if (patch.worktreeBackend !== undefined) {
+      sets.push("worktree_backend = @worktreeBackend");
+      params.worktreeBackend = normalizeWorktreeBackendForDb(patch.worktreeBackend);
+    }
+    if (patch.worktreeWorkspaceId !== undefined) {
+      sets.push("worktree_workspace_id = @worktreeWorkspaceId");
+      params.worktreeWorkspaceId = patch.worktreeWorkspaceId;
+    }
+    if (patch.worktreeState !== undefined) {
+      sets.push("worktree_state = @worktreeState");
+      params.worktreeState = patch.worktreeState;
+    }
+    if (patch.worktreeBaseRef !== undefined) {
+      sets.push("worktree_base_ref = @worktreeBaseRef");
+      params.worktreeBaseRef = patch.worktreeBaseRef;
+    }
+    if (patch.worktreeMergedCommit !== undefined) {
+      sets.push("worktree_merged_commit = @worktreeMergedCommit");
+      params.worktreeMergedCommit = patch.worktreeMergedCommit;
+    }
+    if (patch.receiptJson !== undefined) {
+      sets.push("receipt_json = @receiptJson");
+      params.receiptJson = patch.receiptJson;
+    }
+
+    sets.push("updated_at = @updatedAt");
+
+    this.db
+      .prepare(`UPDATE supervisor_tasks SET ${sets.join(", ")} WHERE task_id = @taskId`)
+      .run(params);
+
+    return this.getTask(taskId);
+  }
+
+  listTasksWithWorktree(states?: WorktreeState[]): DurableTaskRecord[] {
+    if (states && states.length === 0) {
+      return [];
+    }
+    if (states && states.length > 0) {
+      const placeholders = states.map(() => "?").join(", ");
+      const rows = this.db
+        .prepare(
+          `SELECT * FROM supervisor_tasks
+           WHERE worktree_path IS NOT NULL
+             AND worktree_state IN (${placeholders})
+           ORDER BY updated_at DESC, rowid DESC`,
+        )
+        .all(...states) as TaskRow[];
+      return rows.map(rowToTask);
+    }
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM supervisor_tasks
+         WHERE worktree_path IS NOT NULL
+         ORDER BY updated_at DESC, rowid DESC`,
+      )
+      .all() as TaskRow[];
+    return rows.map(rowToTask);
   }
 
   getTask(taskId: string): DurableTaskRecord | undefined {

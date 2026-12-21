@@ -1,10 +1,12 @@
 import { randomUUID } from "node:crypto";
 import {
   type BlockEvent,
+  type CardAction,
   type ExitEvent,
   type LayeredCard,
   LayeredCardSchema,
   type ProgressEvent,
+  type ReceiptWorktreeSummary,
   type StateEvent,
   type WorkerKind,
 } from "@pa/protocol";
@@ -49,6 +51,7 @@ interface TrackedTaskState {
   toolSteps: string[];
   outputTail: string;
   statusNote?: string;
+  actions?: CardAction[];
   startedAt: number;
   finishedAt?: number;
   messageId?: string;
@@ -253,6 +256,27 @@ function formatCardBody(entry: TrackedTaskState): string {
   return truncateTailUtf8(body, MAX_CARD_BODY_BYTES);
 }
 
+function buildWorktreeActions(
+  taskId: string,
+  worktree?: ReceiptWorktreeSummary,
+): CardAction[] | undefined {
+  if (worktree?.state !== "pending_merge") {
+    return undefined;
+  }
+  return [
+    {
+      id: `merge-${taskId}`,
+      label: "合并到主分支",
+      command: `/merge ${taskId}`,
+    },
+    {
+      id: `discard-${taskId}`,
+      label: "丢弃改动",
+      command: `/discard ${taskId}`,
+    },
+  ];
+}
+
 function buildProgressCard(entry: TrackedTaskState): LayeredCard {
   const role = workerRoleLabel(entry.workerKind);
   const title = `${PHASE_STATUS_LABELS[entry.phase]} · ${role}`;
@@ -265,6 +289,7 @@ function buildProgressCard(entry: TrackedTaskState): LayeredCard {
     taskId: entry.taskId,
     status: entry.phase,
     provenance: [],
+    ...(entry.actions && entry.actions.length > 0 ? { actions: entry.actions } : {}),
     createdAt: new Date().toISOString(),
   });
 }
@@ -374,7 +399,7 @@ export class TaskProgressTracker {
     }
   }
 
-  onExit(event: ExitEvent, summary?: string): void {
+  onExit(event: ExitEvent, summary?: string, worktree?: ReceiptWorktreeSummary): void {
     if (this.disposed || event.workerKind === "dreaming") {
       return;
     }
@@ -398,6 +423,12 @@ export class TaskProgressTracker {
     } else {
       entry.phase = "completed";
     }
+
+    const effectiveWorktree = worktree ?? event.receipt?.worktree;
+    entry.actions =
+      entry.phase === "completed"
+        ? buildWorktreeActions(entry.taskId, effectiveWorktree)
+        : undefined;
 
     const finalNote = summary?.trim() || event.receipt?.summary?.trim() || event.stderr?.trim();
     if (finalNote) {

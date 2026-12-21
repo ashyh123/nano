@@ -22,6 +22,7 @@ import {
   formatCompletionReport,
   formatDispatchConfirmation,
   formatReportBasisLine,
+  formatWorkerCompletionPrompt,
   hasConfiguredLlmKey,
   PiRouterModelBackend,
   presentTaskProgress,
@@ -31,6 +32,7 @@ import {
   resolveRouterModelConfig,
   serializeSessionEntries,
   ThinRouter,
+  WORKER_CALLBACK_TOOL_NAMES,
 } from "./router.js";
 
 function createTempDir(prefix: string): string {
@@ -2818,5 +2820,231 @@ describe("P0 fixed templates (dispatch confirmation + completion report)", () =>
     const beijing = formatBeijingTime("2026-12-20T00:00:00.000Z");
     expect(beijing).toContain("2026/12/20");
     expect(beijing).toContain("08:00:00");
+  });
+});
+
+describe("worktree tools & pending_merge actions", () => {
+  let tmpDir: string;
+  let memory: MemoryStore;
+
+  beforeEach(() => {
+    tmpDir = createTempDir("pa-router-wt-");
+    const l0Dir = path.join(tmpDir, "l0");
+    fs.mkdirSync(l0Dir, { recursive: true });
+    memory = new MemoryStore({
+      dbPath: path.join(tmpDir, "memory.db"),
+      l0Dir,
+    });
+  });
+
+  afterEach(() => {
+    memory.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  it("registers list/merge/discard worktree tools and allows only list in worker_callback", async () => {
+    const listWorktrees = vi.fn().mockResolvedValue(
+      Array.from({ length: 22 }, (_, idx) => ({
+        taskId: `t-${idx}`,
+        repoRoot: "/repo",
+        worktreePath: `/repo/.worktrees/t-${idx}`,
+        branch: `pa/t-${idx}`,
+        state: "pending_merge" as const,
+        dirty: false,
+        aheadCount: 1,
+        changedFilesCount: 2,
+        updatedAt: "2026-12-21T00:00:00.000Z",
+      })),
+    );
+    const mergeWorktree = vi.fn().mockResolvedValue({
+      taskId: "t-wt-1",
+      ok: true,
+      status: "merged",
+      strategy: "squash",
+      conflictedFiles: [],
+      cleaned: true,
+      message: "merged",
+    });
+    const discardWorktree = vi.fn().mockResolvedValue({
+      taskId: "t-wt-2",
+      ok: true,
+      status: "discarded",
+      message: "discarded",
+    });
+    const fakeSupervisor = {
+      listWorktrees,
+      mergeWorktree,
+      discardWorktree,
+    } as unknown as TaskSupervisor;
+
+    expect(WORKER_CALLBACK_TOOL_NAMES.has("list_worker_worktrees")).toBe(true);
+    expect(WORKER_CALLBACK_TOOL_NAMES.has("merge_worker_worktree")).toBe(false);
+    expect(WORKER_CALLBACK_TOOL_NAMES.has("discard_worker_worktree")).toBe(false);
+
+    const router = new ThinRouter({ memory, supervisor: fakeSupervisor });
+    const tools = router.createRouterTools();
+
+    const listTool = tools.find((t) => t.name === "list_worker_worktrees");
+    const mergeTool = tools.find((t) => t.name === "merge_worker_worktree");
+    const discardTool = tools.find((t) => t.name === "discard_worker_worktree");
+    expect(listTool).toBeDefined();
+    expect(mergeTool).toBeDefined();
+    expect(discardTool).toBeDefined();
+
+    const listRes = await listTool?.execute(
+      "call-list",
+      { repoRoot: "/repo" },
+      undefined,
+      undefined,
+      {} as never,
+    );
+    expect(listWorktrees).toHaveBeenCalledWith("/repo");
+    const listText =
+      listRes?.content[0] && "text" in listRes.content[0] ? listRes.content[0].text : "";
+    expect(listText).not.toContain("\n");
+    const parsedList = JSON.parse(listText) as {
+      total: number;
+      truncated: boolean;
+      worktrees: Array<{ taskId: string; branch: string; updatedAt?: string }>;
+    };
+    expect(parsedList.total).toBe(22);
+    expect(parsedList.truncated).toBe(true);
+    expect(parsedList.worktrees).toHaveLength(20);
+    expect(parsedList.worktrees[0]?.updatedAt).toBeUndefined();
+
+    await mergeTool?.execute(
+      "call-merge",
+      { taskId: "t-wt-1", strategy: "squash", cleanup: true },
+      undefined,
+      undefined,
+      {} as never,
+    );
+    expect(mergeWorktree).toHaveBeenCalledWith("t-wt-1", { strategy: "squash", cleanup: true });
+
+    await discardTool?.execute(
+      "call-discard",
+      { taskId: "t-wt-2", force: true },
+      undefined,
+      undefined,
+      {} as never,
+    );
+    expect(discardWorktree).toHaveBeenCalledWith("t-wt-2", { force: true });
+  });
+
+  it("attaches merge/discard actions on completed pending_merge receipts and callbacks", async () => {
+    const backend: RouterModelBackend = {
+      async runTurn(ctx) {
+        expect(ctx.tools.map((t) => t.name)).toContain("list_worker_worktrees");
+        expect(ctx.tools.map((t) => t.name)).not.toContain("merge_worker_worktree");
+        expect(ctx.tools.map((t) => t.name)).not.toContain("discard_worker_worktree");
+        return { text: "任务已完成，改动保留在独立分支中。" };
+      },
+    };
+    const router = new ThinRouter({ memory, backend });
+
+    const receiptCards = router.verifyReceipt({
+      taskId: "t-pm-1",
+      workerKind: "pi",
+      status: "completed",
+      summary: "Refactored parser",
+      verification: { passed: true, evidence: "tests green" },
+      worktree: {
+        path: "/repo/.worktrees/t-pm-1",
+        branch: "pa/t-pm-1",
+        dirty: false,
+        aheadCount: 2,
+        state: "pending_merge",
+      },
+    });
+    expect(receiptCards[0]?.actions).toEqual([
+      { id: "merge", label: "合并到主分支", command: "/merge t-pm-1" },
+      { id: "discard", label: "丢弃改动", command: "/discard t-pm-1" },
+    ]);
+
+    const mergedCards = router.verifyReceipt({
+      taskId: "t-merged-1",
+      workerKind: "pi",
+      status: "completed",
+      summary: "Already merged",
+      verification: { passed: true, evidence: "ok" },
+      worktree: {
+        path: "/repo/.worktrees/t-merged-1",
+        dirty: false,
+        aheadCount: 0,
+        state: "merged",
+      },
+    });
+    expect(mergedCards[0]?.actions).toEqual([]);
+
+    const cbResult = await router.handleWorkerCompletion([
+      {
+        taskId: "t-cb-pm",
+        workerKind: "pi",
+        outcome: "completed",
+        summary: "Added feature",
+        worktree: {
+          path: "/repo/.worktrees/t-cb-pm",
+          branch: "pa/t-cb-pm",
+          dirty: false,
+          aheadCount: 1,
+          state: "pending_merge",
+        },
+      },
+    ]);
+    expect(cbResult?.cards[0]?.actions).toEqual([
+      { id: "merge", label: "合并到主分支", command: "/merge t-cb-pm" },
+      { id: "discard", label: "丢弃改动", command: "/discard t-cb-pm" },
+    ]);
+  });
+
+  it("includes worktree hints in formatWorkerCompletionPrompt for pending_merge and conflict", () => {
+    const pendingPrompt = formatWorkerCompletionPrompt([
+      {
+        taskId: "t-p1",
+        workerKind: "pi",
+        outcome: "completed",
+        summary: "Done in branch",
+        worktree: {
+          path: "/repo/.worktrees/t-p1",
+          branch: "pa/t-p1",
+          dirty: false,
+          aheadCount: 1,
+          state: "pending_merge",
+        },
+      },
+    ]);
+    expect(pendingPrompt).toContain("pending_merge");
+    expect(pendingPrompt).toContain("pa/t-p1");
+    expect(pendingPrompt).toContain("/merge t-p1");
+    expect(pendingPrompt).toContain("/discard t-p1");
+
+    const conflictPrompt = formatWorkerCompletionPrompt([
+      {
+        taskId: "t-c1",
+        workerKind: "pi",
+        outcome: "failed",
+        summary: "Merge conflict",
+        worktree: {
+          path: "/repo/.worktrees/t-c1",
+          branch: "pa/t-c1",
+          dirty: true,
+          aheadCount: 1,
+          state: "conflict",
+        },
+      },
+    ]);
+    expect(conflictPrompt).toContain("conflict");
+    expect(conflictPrompt).toContain("pa/t-c1");
+    expect(conflictPrompt).toContain("冲突");
+    expect(conflictPrompt).toContain("/discard t-c1");
+  });
+
+  it("keeps DEFAULT_ROUTER_RUNTIME_SKELETON within Zone C budget with worktree routing", () => {
+    const bytes = Buffer.byteLength(DEFAULT_ROUTER_RUNTIME_SKELETON, "utf8");
+    expect(bytes).toBeLessThanOrEqual(ZONE_C_RUNTIME_MAX_BYTES);
+    expect(bytes).toBeLessThanOrEqual(1_500);
+    expect(DEFAULT_ROUTER_RUNTIME_SKELETON).toContain("list_worker_worktrees");
+    expect(DEFAULT_ROUTER_RUNTIME_SKELETON).toContain("merge_worker_worktree");
+    expect(DEFAULT_ROUTER_RUNTIME_SKELETON).toContain("discard_worker_worktree");
   });
 });

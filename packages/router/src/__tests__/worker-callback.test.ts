@@ -198,6 +198,7 @@ describe("ThinRouter.handleWorkerCompletion", () => {
       "inspect_worker",
       "ledger_drilldown",
       "ledger_search",
+      "list_worker_worktrees",
       "memory_recall",
       "obelisk_search",
     ]);

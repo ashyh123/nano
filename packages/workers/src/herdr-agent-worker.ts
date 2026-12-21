@@ -5,7 +5,13 @@ import {
   type WorkerTaskSpec,
 } from "@pa/protocol";
 import { HerdrAdapter, type WorkerContext, type WorkerRunner } from "@pa/supervisor";
-import { collectGitFileTrails, PA_LEDGER_GUIDANCE, sliceTailLines } from "./pi-worker.js";
+import {
+  collectGitFileTrails,
+  collectGitWorktreeSummary,
+  getWorktreeContextFields,
+  PA_LEDGER_GUIDANCE,
+  sliceTailLines,
+} from "./pi-worker.js";
 import { defaultExec, type ExecFn } from "./sedna-runner.js";
 
 const DEFAULT_PROGRESS_POLL_MS = 2_000;
@@ -84,7 +90,8 @@ export class HerdrAgentWorker implements WorkerRunner {
 
   async execute(spec: WorkerTaskSpec, ctx: WorkerContext): Promise<WorkerDoneReceipt> {
     const agentKind: HerdrAgentKind = spec.herdrAgent ?? this.defaultAgent;
-    const workdir = ctx.worktreePath ?? spec.cwd ?? process.cwd();
+    const { worktreePath, worktreeBranch, worktreeBaseRef } = getWorktreeContextFields(ctx);
+    const workdir = worktreePath ?? spec.cwd ?? process.cwd();
     const agentName = sanitizeAgentName(spec.taskId, agentKind);
 
     ctx.emitState("starting", `Checking Herdr runtime for ${agentKind} (${workdir})`);
@@ -186,7 +193,18 @@ export class HerdrAgentWorker implements WorkerRunner {
       }
 
       ctx.emitState("verifying", `Collecting git trails after ${agentKind} execution`);
-      const fileTrails = await collectGitFileTrails(workdir, this.exec);
+      const fileTrails = await collectGitFileTrails(workdir, this.exec, worktreeBaseRef);
+      const worktreeSummary = worktreePath
+        ? await collectGitWorktreeSummary(worktreePath, this.exec, {
+            branch: worktreeBranch,
+            baseRef: worktreeBaseRef,
+          })
+        : undefined;
+      const branchName = worktreePath
+        ? worktreeSummary
+          ? worktreeSummary.branch
+          : worktreeBranch
+        : undefined;
 
       return WorkerDoneReceiptSchema.parse({
         taskId: spec.taskId,
@@ -194,11 +212,11 @@ export class HerdrAgentWorker implements WorkerRunner {
         status: "completed",
         summary: `${agentKind} (${agentName}) completed: ${spec.goal}`,
         artifacts: [
-          ...(ctx.worktreePath
+          ...(branchName
             ? [
                 {
                   kind: "git_branch" as const,
-                  location: ctx.worktreePath,
+                  location: branchName,
                   description: `Isolated worktree for ${agentKind}`,
                 },
               ]
@@ -210,10 +228,18 @@ export class HerdrAgentWorker implements WorkerRunner {
             promptOutput.trim().slice(0, 500) || `Herdr ${agentKind} completed in pane ${paneId}`,
         },
         fileTrails,
+        ...(worktreeSummary ? { worktree: worktreeSummary } : {}),
         nextActions: [],
       });
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
+      const fileTrails = await collectGitFileTrails(workdir, this.exec, worktreeBaseRef);
+      const worktreeSummary = worktreePath
+        ? await collectGitWorktreeSummary(worktreePath, this.exec, {
+            branch: worktreeBranch,
+            baseRef: worktreeBaseRef,
+          })
+        : undefined;
       return WorkerDoneReceiptSchema.parse({
         taskId: spec.taskId,
         workerKind: "herdr",
@@ -224,7 +250,8 @@ export class HerdrAgentWorker implements WorkerRunner {
           passed: false,
           evidence: msg,
         },
-        fileTrails: await collectGitFileTrails(workdir, this.exec),
+        fileTrails,
+        ...(worktreeSummary ? { worktree: worktreeSummary } : {}),
         nextActions: [`Check Herdr pane ${paneId || "(unallocated)"} and retry.`],
       });
     } finally {

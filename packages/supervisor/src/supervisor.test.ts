@@ -485,20 +485,54 @@ describe("git-worktree & HerdrAdapter", () => {
       await manualSup.dispatch({
         taskId: "wt-manual-1",
         workerKind: "pi",
-        goal: "Keep worktree by default",
+        goal: "Clean noop worktree auto-cleans",
         instructions: "noop",
         repoRoot,
       });
       const rec = await manualSup.waitForTask("wt-manual-1");
       expect(rec.status).toBe("completed");
       expect(rec.worktreePath).toBeDefined();
+      expect(rec.worktreeState).toBe("cleaned");
+      expect(rec.receipt?.worktree?.state).toBe("cleaned");
       const wtPath = rec.worktreePath ?? "";
-      expect(fs.existsSync(wtPath)).toBe(true);
-
-      expect(await manualSup.cleanupWorktree("wt-manual-1")).toBe(true);
       expect(fs.existsSync(wtPath)).toBe(false);
       expect(await manualSup.cleanupWorktree("wt-manual-1")).toBe(false);
       expect(await manualSup.cleanupWorktree("missing-task")).toBe(false);
+
+      // Dirty worktree stays pending_merge and refuses cleanup without force: true
+      manualSup.registerRunner("pi", {
+        async execute(spec, ctx) {
+          if (ctx.worktreePath) {
+            fs.writeFileSync(path.join(ctx.worktreePath, "dirty.txt"), "keep me\n", "utf8");
+          }
+          return {
+            taskId: spec.taskId,
+            workerKind: "pi",
+            status: "completed",
+            summary: "made change",
+            artifacts: [],
+            verification: { passed: true, evidence: "ok" },
+            fileTrails: [],
+            nextActions: [],
+          };
+        },
+      });
+      await manualSup.dispatch({
+        taskId: "wt-manual-dirty",
+        workerKind: "pi",
+        goal: "Keep dirty worktree pending_merge",
+        instructions: "write file",
+        repoRoot,
+      });
+      const dirtyRec = await manualSup.waitForTask("wt-manual-dirty");
+      expect(dirtyRec.worktreeState).toBe("pending_merge");
+      expect(dirtyRec.receipt?.worktree?.state).toBe("pending_merge");
+      const dirtyPath = dirtyRec.worktreePath ?? "";
+      expect(fs.existsSync(dirtyPath)).toBe(true);
+      expect(await manualSup.cleanupWorktree("wt-manual-dirty")).toBe(false);
+      expect(fs.existsSync(dirtyPath)).toBe(true);
+      expect(await manualSup.cleanupWorktree("wt-manual-dirty", { force: true })).toBe(true);
+      expect(fs.existsSync(dirtyPath)).toBe(false);
     } finally {
       await manualSup.stop();
     }
@@ -1018,6 +1052,454 @@ describe("approval guardrails", () => {
       expect(sup3.getTaskSpec("task-bad-json")).toBeUndefined();
     } finally {
       store.close();
+    }
+  });
+});
+
+describe("TaskSupervisor worktree lifecycle", () => {
+  async function initRepo(): Promise<string> {
+    const repoRoot = fs.mkdtempSync(path.join(os.tmpdir(), "pa-sup-lifecycle-"));
+    cleanupPaths.push(repoRoot);
+    await execFileAsync("git", ["init", "-b", "main", repoRoot]);
+    await execFileAsync("git", ["-C", repoRoot, "config", "user.email", "test@example.com"]);
+    await execFileAsync("git", ["-C", repoRoot, "config", "user.name", "Test"]);
+    fs.writeFileSync(path.join(repoRoot, "README.md"), "# init\nbase line\n", "utf8");
+    await execFileAsync("git", ["-C", repoRoot, "add", "README.md"]);
+    await execFileAsync("git", ["-C", repoRoot, "commit", "-m", "init"]);
+    return repoRoot;
+  }
+
+  it("idempotently migrates legacy supervisor_tasks table with 6 worktree columns", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pa-mig-"));
+    const dbPath = path.join(tmpDir, "supervisor.db");
+    cleanupPaths.push(tmpDir);
+
+    const { openSqliteDb } = await import("@pa/memory");
+    const legacyDb = openSqliteDb(
+      dbPath,
+      `CREATE TABLE supervisor_tasks (
+        task_id TEXT PRIMARY KEY,
+        idempotency_key TEXT UNIQUE,
+        worker_kind TEXT NOT NULL,
+        herdr_agent TEXT,
+        goal TEXT NOT NULL,
+        status TEXT NOT NULL,
+        block_kind TEXT,
+        block_reason TEXT,
+        worktree_path TEXT,
+        worktree_branch TEXT,
+        sedna_session_id TEXT,
+        spec_json TEXT,
+        receipt_json TEXT,
+        error TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );`,
+    );
+    legacyDb.close();
+
+    const store1 = new DurableTaskStore(dbPath);
+    const now = new Date().toISOString();
+    store1.upsertTask({
+      taskId: "mig-1",
+      workerKind: "pi",
+      goal: "Test migration",
+      status: "completed",
+      repoRoot: "/tmp/repo",
+      worktreePath: "/tmp/repo/.pa-worktrees/mig-1",
+      worktreeBranch: "pa/mig-1",
+      worktreeBackend: "git-worktree",
+      worktreeWorkspaceId: "ws-1",
+      worktreeState: "pending_merge",
+      worktreeBaseRef: "abc123",
+      worktreeMergedCommit: "def456",
+      createdAt: now,
+      updatedAt: now,
+    });
+    store1.close();
+
+    // Re-open to verify migration is idempotent and roundtrips all 6 columns
+    const store2 = new DurableTaskStore(dbPath);
+    try {
+      const loaded = store2.getTask("mig-1");
+      expect(loaded?.repoRoot).toBe("/tmp/repo");
+      expect(loaded?.worktreeBackend).toBe("git");
+      expect(loaded?.worktreeWorkspaceId).toBe("ws-1");
+      expect(loaded?.worktreeState).toBe("pending_merge");
+      expect(loaded?.worktreeBaseRef).toBe("abc123");
+      expect(loaded?.worktreeMergedCommit).toBe("def456");
+
+      const updated = store2.updateWorktreeState("mig-1", {
+        worktreeState: "merged",
+        worktreeMergedCommit: "999aaa",
+      });
+      expect(updated?.worktreeState).toBe("merged");
+      expect(updated?.worktreeMergedCommit).toBe("999aaa");
+      expect(store2.listTasksWithWorktree(["merged"])).toHaveLength(1);
+      expect(store2.listTasksWithWorktree(["conflict"])).toHaveLength(0);
+    } finally {
+      store2.close();
+    }
+  });
+
+  it("recovers persisted worktrees after restart for merge, discard, cleanup, and list", async () => {
+    const repoRoot = await initRepo();
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pa-restart-wt-"));
+    const storePath = path.join(tmpDir, "supervisor.db");
+    const sock1 = nextTempSocketPath();
+    const sock2 = nextTempSocketPath();
+    cleanupPaths.push(tmpDir, sock1, sock2);
+
+    const sup1 = new TaskSupervisor({ socketPath: sock1, storePath });
+    sup1.registerRunner("pi", {
+      async execute(spec, ctx) {
+        if (ctx.worktreePath) {
+          fs.writeFileSync(
+            path.join(ctx.worktreePath, `${spec.taskId}.txt`),
+            `content for ${spec.taskId}\n`,
+            "utf8",
+          );
+        }
+        return {
+          taskId: spec.taskId,
+          workerKind: "pi",
+          status: "completed",
+          summary: `done ${spec.taskId}`,
+          artifacts: [],
+          verification: { passed: true, evidence: "ok" },
+          fileTrails: [],
+          nextActions: [],
+        };
+      },
+    });
+    await sup1.start();
+    let mergeWtPath = "";
+    let discardWtPath = "";
+    let cleanupWtPath = "";
+    try {
+      await sup1.dispatch({
+        taskId: "t-merge",
+        workerKind: "pi",
+        goal: "Merge after restart",
+        instructions: "write file",
+        repoRoot,
+      });
+      await sup1.dispatch({
+        taskId: "t-discard",
+        workerKind: "pi",
+        goal: "Discard after restart",
+        instructions: "write file",
+        repoRoot,
+      });
+      await sup1.dispatch({
+        taskId: "t-cleanup",
+        workerKind: "pi",
+        goal: "Force cleanup after restart",
+        instructions: "write file",
+        repoRoot,
+      });
+
+      const r1 = await sup1.waitForTask("t-merge");
+      const r2 = await sup1.waitForTask("t-discard");
+      const r3 = await sup1.waitForTask("t-cleanup");
+      mergeWtPath = r1.worktreePath ?? "";
+      discardWtPath = r2.worktreePath ?? "";
+      cleanupWtPath = r3.worktreePath ?? "";
+      expect(r1.worktreeState).toBe("pending_merge");
+      expect(r2.worktreeState).toBe("pending_merge");
+      expect(r3.worktreeState).toBe("pending_merge");
+    } finally {
+      await sup1.stop();
+    }
+
+    // Fresh supervisor instance reading only from supervisor.db
+    const sup2 = new TaskSupervisor({ socketPath: sock2, storePath });
+    await sup2.start();
+    try {
+      const summaries = await sup2.listWorktrees(repoRoot);
+      expect(summaries).toHaveLength(3);
+      expect(summaries.every((s) => s.state === "pending_merge" && s.dirty)).toBe(true);
+
+      // cleanupWorktree refuses pending_merge without force
+      expect(await sup2.cleanupWorktree("t-cleanup")).toBe(false);
+      expect(fs.existsSync(cleanupWtPath)).toBe(true);
+      expect(await sup2.cleanupWorktree("t-cleanup", { force: true })).toBe(true);
+      expect(fs.existsSync(cleanupWtPath)).toBe(false);
+
+      // mergeWorktree from DB-only record
+      const mergeRes = await sup2.mergeWorktree("t-merge");
+      expect(mergeRes.ok).toBe(true);
+      expect(mergeRes.status).toBe("merged");
+      expect(mergeRes.cleaned).toBe(true);
+      expect(mergeRes.commitSha).toBeTruthy();
+      expect(fs.existsSync(mergeWtPath)).toBe(false);
+      expect(fs.readFileSync(path.join(repoRoot, "t-merge.txt"), "utf8")).toBe(
+        "content for t-merge\n",
+      );
+      expect(sup2.getTask("t-merge")?.worktreeState).toBe("merged");
+      expect(sup2.getTask("t-merge")?.worktreeMergedCommit).toBe(mergeRes.commitSha);
+
+      // Idempotent second merge call
+      const mergeAgain = await sup2.mergeWorktree("t-merge");
+      expect(mergeAgain.ok).toBe(true);
+      expect(mergeAgain.status).toBe("merged");
+      expect(mergeAgain.commitSha).toBe(mergeRes.commitSha);
+
+      // discardWorktree from DB-only record
+      const discardRes = await sup2.discardWorktree("t-discard");
+      expect(discardRes.ok).toBe(true);
+      expect(discardRes.status).toBe("discarded");
+      expect(fs.existsSync(discardWtPath)).toBe(false);
+      expect(fs.existsSync(path.join(repoRoot, "t-discard.txt"))).toBe(false);
+      expect(sup2.getTask("t-discard")?.worktreeState).toBe("discarded");
+
+      const discardAgain = await sup2.discardWorktree("t-discard");
+      expect(discardAgain.ok).toBe(true);
+      expect(discardAgain.status).toBe("already_discarded");
+    } finally {
+      await sup2.stop();
+    }
+  });
+
+  it("serializes concurrent mergeWorktree calls on the same repoRoot", async () => {
+    const repoRoot = await initRepo();
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pa-conc-merge-"));
+    const storePath = path.join(tmpDir, "supervisor.db");
+    const sock = nextTempSocketPath();
+    cleanupPaths.push(tmpDir, sock);
+
+    const sup = new TaskSupervisor({ socketPath: sock, storePath });
+    sup.registerRunner("pi", {
+      async execute(spec, ctx) {
+        if (ctx.worktreePath) {
+          fs.writeFileSync(path.join(ctx.worktreePath, `${spec.taskId}.txt`), "ok\n", "utf8");
+        }
+        return {
+          taskId: spec.taskId,
+          workerKind: "pi",
+          status: "completed",
+          summary: spec.taskId,
+          artifacts: [],
+          verification: { passed: true, evidence: "ok" },
+          fileTrails: [],
+          nextActions: [],
+        };
+      },
+    });
+    await sup.start();
+    try {
+      await Promise.all([
+        sup.dispatch({
+          taskId: "c-1",
+          workerKind: "pi",
+          goal: "Concurrent 1",
+          instructions: "write",
+          repoRoot,
+        }),
+        sup.dispatch({
+          taskId: "c-2",
+          workerKind: "pi",
+          goal: "Concurrent 2",
+          instructions: "write",
+          repoRoot,
+        }),
+        sup.dispatch({
+          taskId: "c-3",
+          workerKind: "pi",
+          goal: "Concurrent 3",
+          instructions: "write",
+          repoRoot,
+        }),
+      ]);
+      await Promise.all([sup.waitForTask("c-1"), sup.waitForTask("c-2"), sup.waitForTask("c-3")]);
+
+      const results = await Promise.all([
+        sup.mergeWorktree("c-1"),
+        sup.mergeWorktree("c-2"),
+        sup.mergeWorktree("c-3"),
+      ]);
+      expect(results.every((r) => r.ok && r.status === "merged")).toBe(true);
+      expect(fs.existsSync(path.join(repoRoot, "c-1.txt"))).toBe(true);
+      expect(fs.existsSync(path.join(repoRoot, "c-2.txt"))).toBe(true);
+      expect(fs.existsSync(path.join(repoRoot, "c-3.txt"))).toBe(true);
+    } finally {
+      await sup.stop();
+    }
+  });
+
+  it("handles autoMerge=true success and degrades on dirty main repo and conflict", async () => {
+    const repoRoot = await initRepo();
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pa-automerge-"));
+    const storePath = path.join(tmpDir, "supervisor.db");
+    const sock = nextTempSocketPath();
+    cleanupPaths.push(tmpDir, sock);
+
+    const sup = new TaskSupervisor({
+      socketPath: sock,
+      storePath,
+      worktreeAutoMerge: true,
+      worktreeMergeStrategy: "squash",
+    });
+    sup.registerRunner("pi", {
+      async execute(spec, ctx) {
+        if (ctx.worktreePath) {
+          if (spec.taskId === "auto-conflict") {
+            fs.writeFileSync(path.join(ctx.worktreePath, "README.md"), "# init\nworker\n", "utf8");
+          } else {
+            fs.writeFileSync(
+              path.join(ctx.worktreePath, `${spec.taskId}.txt`),
+              `auto ${spec.taskId}\n`,
+              "utf8",
+            );
+          }
+        }
+        return {
+          taskId: spec.taskId,
+          workerKind: "pi",
+          status: "completed",
+          summary: spec.taskId,
+          artifacts: [],
+          verification: { passed: true, evidence: "ok" },
+          fileTrails: [],
+          nextActions: [],
+        };
+      },
+    });
+    await sup.start();
+
+    try {
+      // 1. Success
+      await sup.dispatch({
+        taskId: "auto-ok",
+        workerKind: "pi",
+        goal: "Auto merge ok",
+        instructions: "write",
+        repoRoot,
+      });
+      const okRec = await sup.waitForTask("auto-ok");
+      expect(okRec.worktreeState).toBe("merged");
+      expect(okRec.receipt?.worktree?.state).toBe("merged");
+      expect(okRec.worktreeMergedCommit).toBeTruthy();
+      expect(fs.existsSync(okRec.worktreePath ?? "")).toBe(false);
+      expect(fs.readFileSync(path.join(repoRoot, "auto-ok.txt"), "utf8")).toBe("auto auto-ok\n");
+
+      // 2. Dirty main repo degradation
+      const readmePath = path.join(repoRoot, "README.md");
+      const dirtyBytes = Buffer.from("# init\nuser-unsaved\n", "utf8");
+      fs.writeFileSync(readmePath, dirtyBytes);
+      await sup.dispatch({
+        taskId: "auto-dirty",
+        workerKind: "pi",
+        goal: "Auto merge dirty",
+        instructions: "write",
+        repoRoot,
+      });
+      const dirtyRec = await sup.waitForTask("auto-dirty");
+      expect(dirtyRec.worktreeState).toBe("pending_merge");
+      expect(dirtyRec.receipt?.worktree?.state).toBe("pending_merge");
+      expect(fs.existsSync(dirtyRec.worktreePath ?? "")).toBe(true);
+      expect(fs.readFileSync(readmePath).equals(dirtyBytes)).toBe(true);
+
+      // 3. Conflict degradation (main branch moves after worktree is created)
+      await execFileAsync("git", ["-C", repoRoot, "checkout", "--", "README.md"]);
+      let resolveConflictCommit!: () => void;
+      const conflictCommitReady = new Promise<void>((resolve) => {
+        resolveConflictCommit = resolve;
+      });
+      sup.registerRunner("pi", {
+        async execute(spec, ctx) {
+          if (ctx.worktreePath) {
+            fs.writeFileSync(path.join(ctx.worktreePath, "README.md"), "# init\nworker\n", "utf8");
+          }
+          await conflictCommitReady;
+          return {
+            taskId: spec.taskId,
+            workerKind: "pi",
+            status: "completed",
+            summary: spec.taskId,
+            artifacts: [],
+            verification: { passed: true, evidence: "ok" },
+            fileTrails: [],
+            nextActions: [],
+          };
+        },
+      });
+
+      await sup.dispatch({
+        taskId: "auto-conflict",
+        workerKind: "pi",
+        goal: "Auto merge conflict",
+        instructions: "edit readme",
+        repoRoot,
+      });
+      fs.writeFileSync(readmePath, "# init\nmain-branch\n", "utf8");
+      await execFileAsync("git", ["-C", repoRoot, "add", "README.md"]);
+      await execFileAsync("git", ["-C", repoRoot, "commit", "-m", "main conflict edit"]);
+      resolveConflictCommit();
+      const conflictRec = await sup.waitForTask("auto-conflict");
+      expect(conflictRec.worktreeState).toBe("conflict");
+      expect(conflictRec.receipt?.worktree?.state).toBe("conflict");
+      expect(fs.existsSync(conflictRec.worktreePath ?? "")).toBe(true);
+      const mainStatus = (
+        await execFileAsync("git", ["-C", repoRoot, "status", "--porcelain"])
+      ).stdout
+        .split(/\r?\n/)
+        .filter((l) => l.length > 0 && !l.startsWith("?? .pa-worktrees"));
+      expect(mainStatus).toEqual([]);
+    } finally {
+      await sup.stop();
+    }
+  });
+
+  it("protects active and pending_merge/conflict worktrees in pruneWorktrees", async () => {
+    const repoRoot = await initRepo();
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pa-prune-sup-"));
+    const storePath = path.join(tmpDir, "supervisor.db");
+    const sock = nextTempSocketPath();
+    cleanupPaths.push(tmpDir, sock);
+
+    const sup = new TaskSupervisor({ socketPath: sock, storePath });
+    sup.registerRunner("pi", {
+      async execute(spec, ctx) {
+        if (ctx.worktreePath) {
+          fs.writeFileSync(path.join(ctx.worktreePath, "chg.txt"), "keep\n", "utf8");
+        }
+        return {
+          taskId: spec.taskId,
+          workerKind: "pi",
+          status: "completed",
+          summary: "done",
+          artifacts: [],
+          verification: { passed: true, evidence: "ok" },
+          fileTrails: [],
+          nextActions: [],
+        };
+      },
+    });
+    await sup.start();
+
+    try {
+      await sup.dispatch({
+        taskId: "keep-pending",
+        workerKind: "pi",
+        goal: "Pending merge task",
+        instructions: "write",
+        repoRoot,
+      });
+      const pendingRec = await sup.waitForTask("keep-pending");
+      expect(pendingRec.worktreeState).toBe("pending_merge");
+
+      const orphan = await createWorktree(repoRoot, "true-orphan");
+      const oldTime = new Date(Date.now() - 20 * 60 * 1000);
+      fs.utimesSync(pendingRec.worktreePath ?? "", oldTime, oldTime);
+      fs.utimesSync(orphan.worktreePath, oldTime, oldTime);
+
+      const pruned = await sup.pruneWorktrees(repoRoot, { force: true });
+      expect(pruned.pruned.map((p) => path.basename(p))).toEqual(["true-orphan"]);
+      expect(fs.existsSync(pendingRec.worktreePath ?? "")).toBe(true);
+      expect(fs.existsSync(orphan.worktreePath)).toBe(false);
+    } finally {
+      await sup.stop();
     }
   });
 });

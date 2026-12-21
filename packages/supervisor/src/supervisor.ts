@@ -1,4 +1,6 @@
 import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
 import {
   type BlockEvent,
   type DurableTaskRecord,
@@ -17,8 +19,26 @@ import {
   WorkerMessageSchema,
   type WorkerTaskSpec,
   WorkerTaskSpecSchema,
+  type WorktreeMergeResult,
+  type WorktreeMergeStrategy,
+  WorktreeMergeStrategySchema,
+  type WorktreeState,
+  type WorktreeSummary,
 } from "@pa/protocol";
 import { DurableTaskStore, type UpsertTaskExtra } from "./durable-store.js";
+import {
+  branchExists,
+  deleteWorktreeBranch,
+  getGitHeadSha,
+  getWorktreeStatus,
+  inferManagedBranch,
+  listGitWorktrees,
+  mergeWorktreeBranch,
+  type PruneOrphanWorktreesOptions,
+  type PruneOrphanWorktreesResult,
+  pruneOrphanWorktrees,
+  safeRealpath,
+} from "./git-worktree.js";
 import { HerdrAdapter, type HerdrWorktreeResult } from "./herdr-adapter.js";
 import { buildSessionId } from "./sedna-space.js";
 import { SocketBusServer } from "./socket-bus.js";
@@ -52,6 +72,8 @@ export interface WorkerContext {
   registerInspector: (fn: (tailLines: number) => Promise<string> | string) => void;
   signal: AbortSignal;
   worktreePath?: string;
+  worktreeBranch?: string;
+  worktreeBaseRef?: string;
   sednaSessionId?: string;
 }
 
@@ -68,9 +90,14 @@ export interface TaskRecord {
   goal: string;
   status: TaskStatus;
   blockKind?: string;
+  repoRoot?: string;
   worktreePath?: string;
   worktreeBranch?: string;
   worktreeBackend?: "herdr" | "git-worktree";
+  worktreeWorkspaceId?: string;
+  worktreeState?: WorktreeState;
+  worktreeBaseRef?: string;
+  worktreeMergedCommit?: string;
   sednaSessionId?: string;
   createdAt: string;
   updatedAt: string;
@@ -86,7 +113,29 @@ export interface TaskSupervisorOptions {
   storePath?: string;
   durableStore?: DurableTaskStore;
   cleanupWorktreeOnExit?: boolean;
+  worktreeAutoMerge?: boolean;
+  worktreeMergeStrategy?: WorktreeMergeStrategy;
   onRecoveredResume?: (record: TaskRecord, payload: unknown) => Promise<void> | void;
+}
+
+export interface MergeWorktreeOptions {
+  strategy?: WorktreeMergeStrategy;
+  cleanup?: boolean;
+}
+
+export interface DiscardWorktreeOptions {
+  force?: boolean;
+}
+
+export interface CleanupWorktreeOptions {
+  force?: boolean;
+}
+
+export interface DiscardWorktreeResult {
+  taskId: string;
+  ok: boolean;
+  status: "discarded" | "already_discarded" | "already_merged" | "missing_worktree" | "error";
+  message: string;
 }
 
 export interface DispatchOptions {
@@ -196,15 +245,62 @@ function extractAnswerText(payload: unknown): string {
   return JSON.stringify(payload ?? "");
 }
 
+function resolveDefaultMergeStrategy(explicit?: WorktreeMergeStrategy): WorktreeMergeStrategy {
+  if (explicit) {
+    return explicit;
+  }
+  const envVal = process.env.PA_WORKTREE_MERGE_STRATEGY?.trim();
+  if (envVal) {
+    const parsed = WorktreeMergeStrategySchema.safeParse(envVal);
+    if (parsed.success) {
+      return parsed.data;
+    }
+  }
+  return "squash";
+}
+
+function inferRepoRootFromWorktreePath(worktreePath?: string): string | undefined {
+  if (!worktreePath) {
+    return undefined;
+  }
+  const resolved = path.resolve(worktreePath);
+  const parent = path.dirname(resolved);
+  if (path.basename(parent) === ".pa-worktrees") {
+    return path.dirname(parent);
+  }
+  return undefined;
+}
+
+function parseSpecJson(specJson?: string): WorkerTaskSpec | undefined {
+  if (!specJson) {
+    return undefined;
+  }
+  try {
+    const parsed = WorkerTaskSpecSchema.safeParse(JSON.parse(specJson));
+    return parsed.success ? parsed.data : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 function durableRecordToTaskRecord(durable: DurableTaskRecord): TaskRecord {
   let receipt: WorkerDoneReceipt | undefined;
   if (durable.receiptJson) {
     try {
-      receipt = WorkerDoneReceiptSchema.parse(JSON.parse(durable.receiptJson));
+      const parsed = WorkerDoneReceiptSchema.safeParse(JSON.parse(durable.receiptJson));
+      if (parsed.success) {
+        receipt = parsed.data;
+      }
     } catch {
-      // Leave receipt undefined if persisted JSON cannot be parsed.
+      receipt = undefined;
     }
   }
+  const worktreeBackend =
+    durable.worktreeBackend === "herdr"
+      ? "herdr"
+      : durable.worktreeBackend === "git"
+        ? "git-worktree"
+        : undefined;
   return {
     taskId: durable.taskId,
     idempotencyKey: durable.idempotencyKey,
@@ -213,14 +309,36 @@ function durableRecordToTaskRecord(durable: DurableTaskRecord): TaskRecord {
     status: durable.status,
     blockKind: durable.blockKind,
     blockReason: durable.blockReason,
+    repoRoot: durable.repoRoot,
     worktreePath: durable.worktreePath,
     worktreeBranch: durable.worktreeBranch,
+    worktreeBackend,
+    worktreeWorkspaceId: durable.worktreeWorkspaceId,
+    worktreeState: durable.worktreeState,
+    worktreeBaseRef: durable.worktreeBaseRef,
+    worktreeMergedCommit: durable.worktreeMergedCommit,
     sednaSessionId: durable.sednaSessionId,
     createdAt: durable.createdAt,
     updatedAt: durable.updatedAt,
     receipt,
     error: durable.error,
   };
+}
+
+interface ResolvedWorktreeInfo {
+  taskId: string;
+  goal: string;
+  status: TaskStatus;
+  repoRoot?: string;
+  worktreePath?: string;
+  branch?: string;
+  workspaceId?: string;
+  baseRef?: string;
+  worktreeState?: WorktreeState;
+  mergedCommit?: string;
+  spec?: WorkerTaskSpec;
+  receipt?: WorkerDoneReceipt;
+  updatedAt: string;
 }
 
 export class TaskSupervisor {
@@ -230,12 +348,15 @@ export class TaskSupervisor {
   private readonly durableStore?: DurableTaskStore;
   private readonly ownsDurableStore: boolean;
   private readonly cleanupWorktreeOnExit: boolean;
+  private readonly worktreeAutoMerge: boolean;
+  private readonly defaultMergeStrategy: WorktreeMergeStrategy;
   private readonly onRecoveredResume?: (
     record: TaskRecord,
     payload: unknown,
   ) => Promise<void> | void;
   private readonly runners = new Map<WorkerKind, WorkerRunner>();
   private readonly tasks = new Map<string, InternalTaskState>();
+  private readonly repoLocks = new Map<string, Promise<void>>();
   private stopping = false;
 
   constructor(options: TaskSupervisorOptions) {
@@ -253,6 +374,9 @@ export class TaskSupervisor {
       this.ownsDurableStore = false;
     }
     this.cleanupWorktreeOnExit = options.cleanupWorktreeOnExit ?? false;
+    this.worktreeAutoMerge =
+      options.worktreeAutoMerge ?? process.env.PA_WORKTREE_AUTO_MERGE === "1";
+    this.defaultMergeStrategy = resolveDefaultMergeStrategy(options.worktreeMergeStrategy);
     this.onRecoveredResume = options.onRecoveredResume;
   }
 
@@ -287,34 +411,132 @@ export class TaskSupervisor {
     return this;
   }
 
-  private durableToTaskRecord(durable: DurableTaskRecord): TaskRecord {
-    let receipt: WorkerDoneReceipt | undefined;
-    if (durable.receiptJson) {
-      try {
-        const parsed = WorkerDoneReceiptSchema.safeParse(JSON.parse(durable.receiptJson));
-        if (parsed.success) {
-          receipt = parsed.data;
-        }
-      } catch {
-        receipt = undefined;
+  private async withRepoLock<T>(repoRoot: string, fn: () => Promise<T>): Promise<T> {
+    const key = safeRealpath(path.resolve(repoRoot));
+    const prev = this.repoLocks.get(key) ?? Promise.resolve();
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const chain = prev.then(() => gate);
+    this.repoLocks.set(key, chain);
+    await prev;
+    try {
+      return await fn();
+    } finally {
+      release();
+      if (this.repoLocks.get(key) === chain) {
+        this.repoLocks.delete(key);
       }
     }
+  }
+
+  private resolveTaskWorktreeInfo(taskId: string): ResolvedWorktreeInfo | undefined {
+    const state = this.tasks.get(taskId);
+    const persisted = this.durableStore?.getTask(taskId);
+    const persistedRecord = persisted ? durableRecordToTaskRecord(persisted) : undefined;
+    const spec = state?.spec ?? parseSpecJson(persisted?.specJson);
+    const record = state?.record ?? persistedRecord;
+    if (!record) {
+      return undefined;
+    }
+
+    const worktreePath =
+      state?.worktree?.worktreePath ?? record.worktreePath ?? persistedRecord?.worktreePath;
+    const repoRoot =
+      state?.worktree?.repoRoot ??
+      record.repoRoot ??
+      persistedRecord?.repoRoot ??
+      spec?.repoRoot ??
+      inferRepoRootFromWorktreePath(worktreePath);
+    const branch =
+      state?.worktree?.branch ??
+      record.worktreeBranch ??
+      persistedRecord?.worktreeBranch ??
+      (repoRoot && worktreePath ? inferManagedBranch(repoRoot, worktreePath) : undefined);
+
     return {
-      taskId: durable.taskId,
-      idempotencyKey: durable.idempotencyKey,
-      workerKind: durable.workerKind,
-      goal: durable.goal,
-      status: durable.status,
-      blockKind: durable.blockKind,
-      worktreePath: durable.worktreePath,
-      worktreeBranch: durable.worktreeBranch,
-      sednaSessionId: durable.sednaSessionId,
-      createdAt: durable.createdAt,
-      updatedAt: durable.updatedAt,
-      receipt,
-      error: durable.error,
-      blockReason: durable.blockReason,
+      taskId: record.taskId,
+      goal: record.goal,
+      status: record.status,
+      repoRoot,
+      worktreePath,
+      branch,
+      workspaceId:
+        state?.worktree?.workspaceId ??
+        record.worktreeWorkspaceId ??
+        persistedRecord?.worktreeWorkspaceId,
+      baseRef: record.worktreeBaseRef ?? persistedRecord?.worktreeBaseRef,
+      worktreeState: record.worktreeState ?? persistedRecord?.worktreeState,
+      mergedCommit: record.worktreeMergedCommit ?? persistedRecord?.worktreeMergedCommit,
+      spec,
+      receipt: record.receipt ?? persistedRecord?.receipt,
+      updatedAt: record.updatedAt,
     };
+  }
+
+  private applyWorktreeStatePatch(
+    taskId: string,
+    patch: {
+      worktreeState?: WorktreeState;
+      worktreeMergedCommit?: string;
+      clearLiveWorktree?: boolean;
+      receiptState?: WorktreeState;
+    },
+  ): void {
+    const state = this.tasks.get(taskId);
+    const now = new Date().toISOString();
+    let updatedReceiptJson: string | undefined;
+
+    if (state) {
+      if (patch.clearLiveWorktree) {
+        state.worktree = undefined;
+      }
+      if (patch.worktreeState !== undefined) {
+        state.record.worktreeState = patch.worktreeState;
+      }
+      if (patch.worktreeMergedCommit !== undefined) {
+        state.record.worktreeMergedCommit = patch.worktreeMergedCommit;
+      }
+      if (patch.receiptState && state.record.receipt?.worktree) {
+        state.record.receipt = {
+          ...state.record.receipt,
+          worktree: {
+            ...state.record.receipt.worktree,
+            state: patch.receiptState,
+          },
+        };
+        updatedReceiptJson = JSON.stringify(state.record.receipt);
+      }
+      state.record.updatedAt = now;
+    }
+
+    if (!updatedReceiptJson && patch.receiptState && this.durableStore) {
+      const persisted = this.durableStore.getTask(taskId);
+      if (persisted?.receiptJson) {
+        try {
+          const parsed = WorkerDoneReceiptSchema.safeParse(JSON.parse(persisted.receiptJson));
+          if (parsed.success && parsed.data.worktree) {
+            updatedReceiptJson = JSON.stringify({
+              ...parsed.data,
+              worktree: {
+                ...parsed.data.worktree,
+                state: patch.receiptState,
+              },
+            });
+          }
+        } catch {
+          // Ignore malformed persisted receipt JSON.
+        }
+      }
+    }
+
+    this.durableStore?.updateWorktreeState(taskId, {
+      worktreeState: patch.worktreeState,
+      worktreeMergedCommit: patch.worktreeMergedCommit,
+      receiptJson: updatedReceiptJson,
+      updatedAt: now,
+    });
   }
 
   getTask(taskId: string): TaskRecord | undefined {
@@ -323,7 +545,7 @@ export class TaskSupervisor {
       return { ...state.record };
     }
     const persisted = this.durableStore?.getTask(taskId);
-    return persisted ? this.durableToTaskRecord(persisted) : undefined;
+    return persisted ? durableRecordToTaskRecord(persisted) : undefined;
   }
 
   getTaskSpec(taskId: string): WorkerTaskSpec | undefined {
@@ -331,23 +553,14 @@ export class TaskSupervisor {
     if (inMemory) {
       return { ...inMemory };
     }
-    const specJson = this.durableStore?.getTask(taskId)?.specJson;
-    if (!specJson) {
-      return undefined;
-    }
-    try {
-      const parsed = WorkerTaskSpecSchema.safeParse(JSON.parse(specJson));
-      return parsed.success ? parsed.data : undefined;
-    } catch {
-      return undefined;
-    }
+    return parseSpecJson(this.durableStore?.getTask(taskId)?.specJson);
   }
 
   listTasks(): TaskRecord[] {
     const merged = new Map<string, TaskRecord>();
     if (this.durableStore) {
       for (const persisted of this.durableStore.listTasks()) {
-        merged.set(persisted.taskId, this.durableToTaskRecord(persisted));
+        merged.set(persisted.taskId, durableRecordToTaskRecord(persisted));
       }
     }
     for (const [taskId, state] of this.tasks.entries()) {
@@ -356,15 +569,485 @@ export class TaskSupervisor {
     return Array.from(merged.values());
   }
 
-  async cleanupWorktree(taskId: string): Promise<boolean> {
-    const state = this.tasks.get(taskId);
-    if (!state?.worktree) {
+  async cleanupWorktree(taskId: string, opts: CleanupWorktreeOptions = {}): Promise<boolean> {
+    const initial = this.resolveTaskWorktreeInfo(taskId);
+    if (!initial?.repoRoot || !initial.worktreePath) {
       return false;
     }
-    const worktree = state.worktree;
-    await this.herdr.removeWorktree(worktree.repoRoot, worktree.worktreePath, worktree.workspaceId);
-    state.worktree = undefined;
-    return true;
+
+    return this.withRepoLock(initial.repoRoot, async () => {
+      const info = this.resolveTaskWorktreeInfo(taskId);
+      if (!info?.repoRoot || !info.worktreePath) {
+        return false;
+      }
+      if (
+        !opts.force &&
+        (info.worktreeState === "pending_merge" || info.worktreeState === "conflict")
+      ) {
+        return false;
+      }
+      const hasLiveWorktree = Boolean(this.tasks.get(taskId)?.worktree);
+      const existsOnDisk = fs.existsSync(info.worktreePath);
+      if (!hasLiveWorktree && !existsOnDisk) {
+        return false;
+      }
+
+      await this.herdr.removeWorktree(info.repoRoot, info.worktreePath, info.workspaceId, {
+        force: true,
+        deleteBranch: true,
+        branch: info.branch,
+      });
+
+      const nextState: WorktreeState | undefined =
+        info.worktreeState === "merged" || info.worktreeState === "discarded"
+          ? info.worktreeState
+          : "cleaned";
+      this.applyWorktreeStatePatch(taskId, {
+        worktreeState: nextState,
+        clearLiveWorktree: true,
+        receiptState: nextState,
+      });
+      return true;
+    });
+  }
+
+  async mergeWorktree(
+    taskId: string,
+    opts: MergeWorktreeOptions = {},
+  ): Promise<WorktreeMergeResult> {
+    const initial = this.resolveTaskWorktreeInfo(taskId);
+    if (!initial?.repoRoot || (!initial.worktreePath && !initial.branch)) {
+      return {
+        taskId,
+        ok: false,
+        status: "missing_worktree",
+        conflictedFiles: [],
+        cleaned: false,
+        message: `Task "${taskId}" has no worktree to merge`,
+      };
+    }
+
+    return this.withRepoLock(initial.repoRoot, async () => {
+      const info = this.resolveTaskWorktreeInfo(taskId);
+      if (!info?.repoRoot || (!info.worktreePath && !info.branch)) {
+        return {
+          taskId,
+          ok: false,
+          status: "missing_worktree",
+          conflictedFiles: [],
+          cleaned: false,
+          message: `Task "${taskId}" has no worktree to merge`,
+        };
+      }
+
+      if (info.worktreeState === "merged") {
+        return {
+          taskId,
+          ok: true,
+          status: "merged",
+          repoRoot: info.repoRoot,
+          worktreePath: info.worktreePath,
+          branch: info.branch,
+          commitSha: info.mergedCommit,
+          conflictedFiles: [],
+          cleaned: !info.worktreePath || !fs.existsSync(info.worktreePath),
+          message: `Worktree for task "${taskId}" was already merged`,
+        };
+      }
+
+      if (info.worktreeState === "discarded") {
+        return {
+          taskId,
+          ok: false,
+          status: "missing_worktree",
+          repoRoot: info.repoRoot,
+          worktreePath: info.worktreePath,
+          branch: info.branch,
+          conflictedFiles: [],
+          cleaned: true,
+          message: `Worktree for task "${taskId}" was already discarded`,
+        };
+      }
+
+      const branch =
+        info.branch ??
+        (info.worktreePath ? inferManagedBranch(info.repoRoot, info.worktreePath) : undefined);
+      if (!branch) {
+        return {
+          taskId,
+          ok: false,
+          status: "missing_worktree",
+          repoRoot: info.repoRoot,
+          worktreePath: info.worktreePath,
+          conflictedFiles: [],
+          cleaned: false,
+          message: `Task "${taskId}" has no worktree branch to merge`,
+        };
+      }
+
+      const wtExists = info.worktreePath ? fs.existsSync(info.worktreePath) : false;
+      const brExists = await branchExists(info.repoRoot, branch);
+      if (!wtExists && !brExists) {
+        return {
+          taskId,
+          ok: false,
+          status: "missing_worktree",
+          repoRoot: info.repoRoot,
+          worktreePath: info.worktreePath,
+          branch,
+          conflictedFiles: [],
+          cleaned: false,
+          message: `Worktree and branch "${branch}" for task "${taskId}" are missing`,
+        };
+      }
+
+      const strategy = opts.strategy ?? info.spec?.mergeStrategy ?? this.defaultMergeStrategy;
+      const mergeResult = await mergeWorktreeBranch({
+        repoRoot: info.repoRoot,
+        worktreePath: info.worktreePath,
+        branch,
+        baseRef: info.baseRef,
+        taskId,
+        goal: info.goal,
+        strategy,
+      });
+
+      const shouldCleanup = opts.cleanup !== false;
+      let cleaned = false;
+
+      if (mergeResult.status === "merged") {
+        if (shouldCleanup) {
+          try {
+            if (info.worktreePath && fs.existsSync(info.worktreePath)) {
+              await this.herdr.removeWorktree(info.repoRoot, info.worktreePath, info.workspaceId, {
+                force: true,
+                deleteBranch: true,
+                branch,
+              });
+            } else {
+              await deleteWorktreeBranch(info.repoRoot, info.worktreePath ?? "", branch);
+            }
+            cleaned = true;
+          } catch {
+            cleaned = false;
+          }
+        }
+        this.applyWorktreeStatePatch(taskId, {
+          worktreeState: "merged",
+          worktreeMergedCommit: mergeResult.commitSha,
+          clearLiveWorktree: cleaned,
+          receiptState: "merged",
+        });
+      } else if (mergeResult.status === "no_changes") {
+        if (shouldCleanup) {
+          try {
+            if (info.worktreePath && fs.existsSync(info.worktreePath)) {
+              await this.herdr.removeWorktree(info.repoRoot, info.worktreePath, info.workspaceId, {
+                force: true,
+                deleteBranch: true,
+                branch,
+              });
+            } else {
+              await deleteWorktreeBranch(info.repoRoot, info.worktreePath ?? "", branch);
+            }
+            cleaned = true;
+          } catch {
+            cleaned = false;
+          }
+        }
+        if (cleaned) {
+          this.applyWorktreeStatePatch(taskId, {
+            worktreeState: "cleaned",
+            clearLiveWorktree: true,
+            receiptState: "cleaned",
+          });
+        }
+      } else if (mergeResult.status === "conflict") {
+        this.applyWorktreeStatePatch(taskId, {
+          worktreeState: "conflict",
+          receiptState: "conflict",
+        });
+      } else if (mergeResult.status === "dirty_main_repo") {
+        this.applyWorktreeStatePatch(taskId, {
+          worktreeState: "pending_merge",
+          receiptState: "pending_merge",
+        });
+      }
+
+      return { ...mergeResult, cleaned };
+    });
+  }
+
+  async discardWorktree(
+    taskId: string,
+    opts: DiscardWorktreeOptions = {},
+  ): Promise<DiscardWorktreeResult> {
+    const initial = this.resolveTaskWorktreeInfo(taskId);
+    if (!initial) {
+      return {
+        taskId,
+        ok: false,
+        status: "missing_worktree",
+        message: `Unknown task "${taskId}"`,
+      };
+    }
+    if (!initial.repoRoot) {
+      if (initial.worktreeState === "discarded") {
+        return {
+          taskId,
+          ok: true,
+          status: "already_discarded",
+          message: `Worktree for task "${taskId}" was already discarded`,
+        };
+      }
+      if (initial.worktreeState === "merged") {
+        return {
+          taskId,
+          ok: false,
+          status: "already_merged",
+          message: `Worktree for task "${taskId}" was already merged`,
+        };
+      }
+      return {
+        taskId,
+        ok: false,
+        status: "missing_worktree",
+        message: `Task "${taskId}" has no worktree repository root`,
+      };
+    }
+
+    return this.withRepoLock(initial.repoRoot, async () => {
+      const info = this.resolveTaskWorktreeInfo(taskId);
+      if (!info?.repoRoot) {
+        return {
+          taskId,
+          ok: false,
+          status: "missing_worktree",
+          message: `Task "${taskId}" has no worktree`,
+        };
+      }
+
+      if (info.worktreeState === "discarded") {
+        return {
+          taskId,
+          ok: true,
+          status: "already_discarded",
+          message: `Worktree for task "${taskId}" was already discarded`,
+        };
+      }
+
+      if (info.worktreeState === "merged" && !opts.force) {
+        return {
+          taskId,
+          ok: false,
+          status: "already_merged",
+          message: `Worktree for task "${taskId}" was already merged`,
+        };
+      }
+
+      const branch =
+        info.branch ??
+        (info.worktreePath ? inferManagedBranch(info.repoRoot, info.worktreePath) : undefined);
+      const wtExists = info.worktreePath ? fs.existsSync(info.worktreePath) : false;
+      const brExists = branch ? await branchExists(info.repoRoot, branch) : false;
+      if (!wtExists && !brExists) {
+        return {
+          taskId,
+          ok: false,
+          status: "missing_worktree",
+          message: `Worktree for task "${taskId}" does not exist`,
+        };
+      }
+
+      try {
+        if (info.worktreePath && wtExists) {
+          await this.herdr.removeWorktree(info.repoRoot, info.worktreePath, info.workspaceId, {
+            force: true,
+            deleteBranch: true,
+            branch,
+          });
+        } else if (branch) {
+          await deleteWorktreeBranch(info.repoRoot, info.worktreePath ?? "", branch);
+        }
+
+        this.applyWorktreeStatePatch(taskId, {
+          worktreeState: "discarded",
+          clearLiveWorktree: true,
+          receiptState: "discarded",
+        });
+
+        return {
+          taskId,
+          ok: true,
+          status: "discarded",
+          message: `Discarded worktree for task "${taskId}"`,
+        };
+      } catch (err) {
+        return {
+          taskId,
+          ok: false,
+          status: "error",
+          message: `Failed to discard worktree: ${err instanceof Error ? err.message : String(err)}`,
+        };
+      }
+    });
+  }
+
+  async listWorktrees(repoRoot?: string): Promise<WorktreeSummary[]> {
+    const taskByPath = new Map<string, TaskRecord>();
+    const roots = new Set<string>();
+    const normalizedFilter = repoRoot ? safeRealpath(path.resolve(repoRoot)) : undefined;
+
+    if (normalizedFilter) {
+      roots.add(path.resolve(repoRoot as string));
+    }
+
+    const collectTask = (rec: TaskRecord) => {
+      if (!rec.worktreePath) {
+        return;
+      }
+      const inferredRoot = rec.repoRoot ?? inferRepoRootFromWorktreePath(rec.worktreePath);
+      if (normalizedFilter && inferredRoot) {
+        if (safeRealpath(path.resolve(inferredRoot)) !== normalizedFilter) {
+          return;
+        }
+      } else if (normalizedFilter && !inferredRoot) {
+        return;
+      }
+      if (!normalizedFilter && inferredRoot) {
+        roots.add(path.resolve(inferredRoot));
+      }
+      taskByPath.set(safeRealpath(rec.worktreePath), rec);
+    };
+
+    if (this.durableStore) {
+      for (const persisted of this.durableStore.listTasksWithWorktree()) {
+        collectTask(durableRecordToTaskRecord(persisted));
+      }
+    }
+    for (const state of this.tasks.values()) {
+      collectTask(state.record);
+    }
+
+    const summaries: WorktreeSummary[] = [];
+    const seenPaths = new Set<string>();
+
+    for (const root of roots) {
+      if (!fs.existsSync(root)) {
+        continue;
+      }
+      let mainHead: string | undefined;
+      let entries: Awaited<ReturnType<typeof listGitWorktrees>> = [];
+      try {
+        mainHead = await getGitHeadSha(root);
+        entries = await listGitWorktrees(root);
+      } catch {
+        continue;
+      }
+
+      for (const entry of entries) {
+        if (!entry.managed) {
+          continue;
+        }
+        const realKey = safeRealpath(entry.worktreePath);
+        seenPaths.add(realKey);
+        const matched = taskByPath.get(realKey);
+        let dirty = false;
+        let aheadCount = 0;
+        let changedFilesCount = 0;
+        if (fs.existsSync(entry.worktreePath)) {
+          try {
+            const st = await getWorktreeStatus(
+              entry.worktreePath,
+              matched?.worktreeBaseRef ?? mainHead,
+            );
+            dirty = st.dirty;
+            aheadCount = st.aheadCount;
+            changedFilesCount = st.changedFilesCount;
+          } catch {
+            // Leave counts at zero if worktree metadata is unreadable.
+          }
+        }
+        summaries.push({
+          taskId: matched?.taskId,
+          repoRoot: root,
+          worktreePath: entry.worktreePath,
+          branch: entry.branch ?? matched?.worktreeBranch,
+          state: matched?.worktreeState ?? "orphan",
+          dirty,
+          aheadCount,
+          changedFilesCount,
+          updatedAt: matched?.updatedAt,
+        });
+      }
+    }
+
+    for (const [realKey, rec] of taskByPath.entries()) {
+      if (seenPaths.has(realKey)) {
+        continue;
+      }
+      if (
+        rec.worktreeState === "pending_merge" ||
+        rec.worktreeState === "conflict" ||
+        rec.worktreeState === "active"
+      ) {
+        const inferredRoot = rec.repoRoot ?? inferRepoRootFromWorktreePath(rec.worktreePath) ?? "";
+        summaries.push({
+          taskId: rec.taskId,
+          repoRoot: inferredRoot,
+          worktreePath: rec.worktreePath ?? "",
+          branch: rec.worktreeBranch,
+          state: rec.worktreeState,
+          dirty: false,
+          aheadCount: 0,
+          changedFilesCount: 0,
+          updatedAt: rec.updatedAt,
+        });
+      }
+    }
+
+    summaries.sort((a, b) => {
+      if (a.updatedAt && b.updatedAt) {
+        return b.updatedAt.localeCompare(a.updatedAt);
+      }
+      if (a.updatedAt) return -1;
+      if (b.updatedAt) return 1;
+      return a.worktreePath.localeCompare(b.worktreePath);
+    });
+
+    return summaries;
+  }
+
+  async pruneWorktrees(
+    repoRoot: string,
+    opts: PruneOrphanWorktreesOptions = {},
+  ): Promise<PruneOrphanWorktreesResult> {
+    return this.withRepoLock(repoRoot, async () => {
+      const protectedPaths = new Set<string>();
+      const consider = (rec: TaskRecord) => {
+        if (!rec.worktreePath) {
+          return;
+        }
+        const isActiveTask =
+          rec.status === "queued" || rec.status === "running" || rec.status === "blocked";
+        const isProtectedWorktree =
+          rec.worktreeState === "pending_merge" || rec.worktreeState === "conflict";
+        if (isActiveTask || isProtectedWorktree) {
+          protectedPaths.add(rec.worktreePath);
+        }
+      };
+
+      if (this.durableStore) {
+        for (const persisted of this.durableStore.listTasksWithWorktree()) {
+          consider(durableRecordToTaskRecord(persisted));
+        }
+      }
+      for (const state of this.tasks.values()) {
+        consider(state.record);
+      }
+
+      return pruneOrphanWorktrees(repoRoot, protectedPaths, opts);
+    });
   }
 
   async waitForTask(taskId: string): Promise<TaskRecord> {
@@ -562,8 +1245,10 @@ export class TaskSupervisor {
     }
 
     let worktree: HerdrWorktreeResult | undefined;
+    let worktreeBaseRef: string | undefined;
     if ((spec.workerKind === "pi" || spec.workerKind === "herdr") && spec.repoRoot) {
       worktree = await this.herdr.createWorktree(spec.repoRoot, spec.taskId, spec.branchBase);
+      worktreeBaseRef = await getGitHeadSha(worktree.repoRoot);
     }
 
     const sednaSessionId =
@@ -578,9 +1263,13 @@ export class TaskSupervisor {
       workerKind: spec.workerKind,
       goal: spec.goal,
       status: "queued",
+      repoRoot: worktree?.repoRoot,
       worktreePath: worktree?.worktreePath,
       worktreeBranch: worktree?.branch,
       worktreeBackend: worktree?.backend,
+      worktreeWorkspaceId: worktree?.workspaceId,
+      worktreeState: worktree ? "active" : undefined,
+      worktreeBaseRef,
       sednaSessionId,
       createdAt: now,
       updatedAt: now,
@@ -699,7 +1388,7 @@ export class TaskSupervisor {
   async inspectTask(taskId: string, tailLines = 30): Promise<WorkerInspectResult> {
     const state = this.tasks.get(taskId);
     const persisted = !state ? this.durableStore?.getTask(taskId) : undefined;
-    const record = state?.record ?? (persisted ? this.durableToTaskRecord(persisted) : undefined);
+    const record = state?.record ?? (persisted ? durableRecordToTaskRecord(persisted) : undefined);
     if (!record) {
       throw new Error(`Unknown taskId: ${taskId}`);
     }
@@ -906,6 +1595,8 @@ export class TaskSupervisor {
       },
       signal: state.controller.signal,
       worktreePath: state.record.worktreePath,
+      worktreeBranch: state.record.worktreeBranch,
+      worktreeBaseRef: state.record.worktreeBaseRef,
       sednaSessionId: state.record.sednaSessionId,
     };
 
@@ -942,7 +1633,16 @@ export class TaskSupervisor {
       state.record.updatedAt = new Date().toISOString();
       this.persistTask(state.record, { receiptJson: JSON.stringify(receipt) });
 
-      if (state.record.status === "completed") {
+      let finalReceipt = receipt;
+      if (
+        state.record.status === "completed" &&
+        receipt.status === "completed" &&
+        receipt.verification.passed &&
+        state.record.worktreePath &&
+        fs.existsSync(state.record.worktreePath)
+      ) {
+        finalReceipt = await this.finalizeCompletedWorktree(spec, state, receipt);
+      } else if (state.record.status === "completed") {
         await this.maybeCleanupWorktreeOnExit(spec.taskId);
       }
 
@@ -951,7 +1651,7 @@ export class TaskSupervisor {
         taskId: spec.taskId,
         workerKind: spec.workerKind,
         exitCode,
-        receipt,
+        receipt: finalReceipt,
         durationMs: Math.max(0, Date.now() - startedAt),
         timestamp: state.record.updatedAt,
       });
@@ -994,6 +1694,88 @@ export class TaskSupervisor {
 
       return { ...state.record };
     }
+  }
+
+  private async finalizeCompletedWorktree(
+    spec: WorkerTaskSpec,
+    state: InternalTaskState,
+    receipt: WorkerDoneReceipt,
+  ): Promise<WorkerDoneReceipt> {
+    const worktreePath = state.record.worktreePath;
+    if (!worktreePath) {
+      return receipt;
+    }
+
+    let wtStatus: Awaited<ReturnType<typeof getWorktreeStatus>>;
+    try {
+      wtStatus = await getWorktreeStatus(worktreePath, state.record.worktreeBaseRef);
+    } catch {
+      return receipt;
+    }
+
+    let updatedReceipt: WorkerDoneReceipt = {
+      ...receipt,
+      worktree: receipt.worktree ?? {
+        path: worktreePath,
+        branch: state.record.worktreeBranch,
+        baseRef: state.record.worktreeBaseRef,
+        headSha: wtStatus.headSha,
+        dirty: wtStatus.dirty,
+        aheadCount: wtStatus.aheadCount,
+        state: state.record.worktreeState ?? "active",
+      },
+    };
+
+    const setReceiptWorktreeState = (nextState: WorktreeState) => {
+      updatedReceipt = {
+        ...updatedReceipt,
+        worktree: updatedReceipt.worktree
+          ? { ...updatedReceipt.worktree, state: nextState }
+          : undefined,
+      };
+      state.record.receipt = updatedReceipt;
+    };
+
+    if (!wtStatus.dirty && wtStatus.aheadCount === 0) {
+      try {
+        await this.cleanupWorktree(spec.taskId, { force: true });
+        state.record.worktreeState = "cleaned";
+        setReceiptWorktreeState("cleaned");
+      } catch {
+        // Ignore cleanup errors on task exit; keep existing state.
+      }
+      state.record.updatedAt = new Date().toISOString();
+      this.persistTask(state.record, { receiptJson: JSON.stringify(updatedReceipt) });
+      return updatedReceipt;
+    }
+
+    const shouldAutoMerge = spec.autoMerge ?? this.worktreeAutoMerge;
+    if (shouldAutoMerge) {
+      const strategy = spec.mergeStrategy ?? this.defaultMergeStrategy;
+      const mergeRes = await this.mergeWorktree(spec.taskId, { strategy });
+      let nextState: WorktreeState = "pending_merge";
+      if (mergeRes.status === "merged") {
+        nextState = "merged";
+        state.record.worktreeMergedCommit = mergeRes.commitSha;
+      } else if (mergeRes.status === "no_changes") {
+        nextState = mergeRes.cleaned ? "cleaned" : "pending_merge";
+      } else if (mergeRes.status === "conflict") {
+        nextState = "conflict";
+      } else if (mergeRes.status === "dirty_main_repo") {
+        nextState = "pending_merge";
+      }
+      state.record.worktreeState = nextState;
+      setReceiptWorktreeState(nextState);
+      state.record.updatedAt = new Date().toISOString();
+      this.persistTask(state.record, { receiptJson: JSON.stringify(updatedReceipt) });
+      return updatedReceipt;
+    }
+
+    state.record.worktreeState = "pending_merge";
+    setReceiptWorktreeState("pending_merge");
+    state.record.updatedAt = new Date().toISOString();
+    this.persistTask(state.record, { receiptJson: JSON.stringify(updatedReceipt) });
+    return updatedReceipt;
   }
 
   private async maybeCleanupWorktreeOnExit(taskId: string): Promise<void> {

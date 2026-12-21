@@ -1,11 +1,13 @@
 import { describe, expect, it } from "vitest";
 import {
   CompletionReportSchema,
+  DurableTaskRecordSchema,
   L2RollingRecapSchema,
   LayeredCardSchema,
   MemoryWriteBudgetConfigSchema,
   ProgressEventSchema,
   ProgressKindSchema,
+  ReceiptWorktreeSummarySchema,
   RouteOutcomeSchema,
   RouteTypeSchema,
   RoutingRecordSchema,
@@ -13,6 +15,11 @@ import {
   WorkerDoneReceiptSchema,
   WorkerKindSchema,
   WorkerTaskSpecSchema,
+  WorktreeMergeResultSchema,
+  WorktreeMergeStatusSchema,
+  WorktreeMergeStrategySchema,
+  WorktreeStateSchema,
+  WorktreeSummarySchema,
 } from "./index.js";
 
 describe("@pa/protocol", () => {
@@ -225,6 +232,200 @@ describe("@pa/protocol", () => {
       ProgressEventSchema.parse({
         ...progress,
         text: "",
+      }),
+    ).toThrow();
+  });
+
+  it("validates worktree enums, merge result defaults, and summary schemas", () => {
+    expect(WorktreeStateSchema.options).toEqual([
+      "active",
+      "pending_merge",
+      "merged",
+      "conflict",
+      "discarded",
+      "cleaned",
+    ]);
+    expect(WorktreeMergeStrategySchema.options).toEqual(["squash", "ff-only", "merge"]);
+    expect(WorktreeMergeStatusSchema.options).toEqual([
+      "merged",
+      "no_changes",
+      "conflict",
+      "dirty_main_repo",
+      "missing_worktree",
+      "error",
+    ]);
+
+    expect(() => WorktreeStateSchema.parse("orphan")).toThrow();
+    expect(() => WorktreeMergeStrategySchema.parse("rebase")).toThrow();
+    expect(() => WorktreeMergeStatusSchema.parse("unknown")).toThrow();
+
+    const minimalResult = WorktreeMergeResultSchema.parse({
+      taskId: "task-wt-1",
+      ok: true,
+      status: "no_changes",
+      message: "Nothing to merge",
+    });
+    expect(minimalResult.conflictedFiles).toEqual([]);
+    expect(minimalResult.cleaned).toBe(false);
+
+    const fullResult = WorktreeMergeResultSchema.parse({
+      taskId: "task-wt-2",
+      ok: false,
+      status: "conflict",
+      strategy: "squash",
+      repoRoot: "/repo",
+      worktreePath: "/repo/.worktrees/wt-2",
+      branch: "pa/wt-2",
+      targetBranch: "main",
+      commitSha: "abc123",
+      autoCommitted: true,
+      conflictedFiles: ["src/a.ts"],
+      cleaned: false,
+      message: "Merge conflict",
+    });
+    expect(fullResult.strategy).toBe("squash");
+    expect(fullResult.conflictedFiles).toEqual(["src/a.ts"]);
+
+    const orphanSummary = WorktreeSummarySchema.parse({
+      repoRoot: "/repo",
+      worktreePath: "/repo/.worktrees/orphan",
+      state: "orphan",
+      dirty: true,
+      aheadCount: 0,
+      changedFilesCount: 2,
+    });
+    expect(orphanSummary.state).toBe("orphan");
+
+    const activeSummary = WorktreeSummarySchema.parse({
+      taskId: "task-wt-3",
+      repoRoot: "/repo",
+      worktreePath: "/repo/.worktrees/wt-3",
+      branch: "pa/wt-3",
+      state: "pending_merge",
+      dirty: false,
+      aheadCount: 3,
+      changedFilesCount: 5,
+      updatedAt: "2026-12-21T04:00:00.000Z",
+    });
+    expect(activeSummary.aheadCount).toBe(3);
+
+    expect(() =>
+      WorktreeSummarySchema.parse({
+        ...activeSummary,
+        aheadCount: -1,
+      }),
+    ).toThrow();
+    expect(() =>
+      WorktreeSummarySchema.parse({
+        ...activeSummary,
+        changedFilesCount: 1.5,
+      }),
+    ).toThrow();
+    expect(() =>
+      WorktreeSummarySchema.parse({
+        ...activeSummary,
+        state: "invalid",
+      }),
+    ).toThrow();
+  });
+
+  it("validates worktree fields on DurableTaskRecord, WorkerTaskSpec, and WorkerDoneReceipt", () => {
+    const task = DurableTaskRecordSchema.parse({
+      taskId: "task-wt-record",
+      workerKind: "pi",
+      goal: "Implement feature",
+      status: "completed",
+      repoRoot: "/repo",
+      worktreePath: "/repo/.worktrees/task-wt-record",
+      worktreeBranch: "pa/task-wt-record",
+      worktreeBackend: "git",
+      worktreeWorkspaceId: "ws-1",
+      worktreeState: "merged",
+      worktreeBaseRef: "main",
+      worktreeMergedCommit: "def456",
+      createdAt: "2026-12-21T04:00:00.000Z",
+      updatedAt: "2026-12-21T04:05:00.000Z",
+    });
+    expect(task.worktreeBackend).toBe("git");
+    expect(task.worktreeState).toBe("merged");
+
+    const taskWithoutWorktree = DurableTaskRecordSchema.parse({
+      taskId: "task-no-wt",
+      workerKind: "headless",
+      goal: "Run check",
+      status: "queued",
+      createdAt: "2026-12-21T04:00:00.000Z",
+      updatedAt: "2026-12-21T04:00:00.000Z",
+    });
+    expect(taskWithoutWorktree.worktreeState).toBeUndefined();
+
+    expect(() =>
+      DurableTaskRecordSchema.parse({
+        ...task,
+        worktreeBackend: "tmux",
+      }),
+    ).toThrow();
+    expect(() =>
+      DurableTaskRecordSchema.parse({
+        ...task,
+        worktreeState: "orphan",
+      }),
+    ).toThrow();
+
+    const spec = WorkerTaskSpecSchema.parse({
+      taskId: "task-spec-wt",
+      workerKind: "herdr",
+      goal: "Refactor module",
+      instructions: "Use isolated worktree",
+      autoMerge: true,
+      mergeStrategy: "ff-only",
+    });
+    expect(spec.autoMerge).toBe(true);
+    expect(spec.mergeStrategy).toBe("ff-only");
+
+    expect(() =>
+      WorkerTaskSpecSchema.parse({
+        ...spec,
+        mergeStrategy: "rebase",
+      }),
+    ).toThrow();
+
+    const receiptWorktree = ReceiptWorktreeSummarySchema.parse({
+      path: "/repo/.worktrees/task-spec-wt",
+      branch: "pa/task-spec-wt",
+      baseRef: "main",
+      headSha: "1234567",
+      dirty: false,
+      aheadCount: 2,
+      state: "pending_merge",
+    });
+    const receipt = WorkerDoneReceiptSchema.parse({
+      taskId: "task-spec-wt",
+      workerKind: "herdr",
+      status: "completed",
+      summary: "Done in worktree",
+      verification: { passed: true, evidence: "tests green" },
+      worktree: receiptWorktree,
+    });
+    expect(receipt.worktree?.aheadCount).toBe(2);
+    expect(receipt.worktree?.state).toBe("pending_merge");
+
+    expect(() =>
+      ReceiptWorktreeSummarySchema.parse({
+        ...receiptWorktree,
+        aheadCount: -1,
+      }),
+    ).toThrow();
+    expect(() =>
+      ReceiptWorktreeSummarySchema.parse({
+        ...receiptWorktree,
+        aheadCount: 0.5,
+      }),
+    ).toThrow();
+    expect(() =>
+      ReceiptWorktreeSummarySchema.parse({
+        ...receiptWorktree,
+        state: "orphan",
       }),
     ).toThrow();
   });

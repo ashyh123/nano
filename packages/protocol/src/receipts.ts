@@ -6,6 +6,19 @@ export type WorkerKind = z.infer<typeof WorkerKindSchema>;
 export const HerdrAgentKindSchema = z.enum(["gemini", "codex", "devin", "pi", "agy"]);
 export type HerdrAgentKind = z.infer<typeof HerdrAgentKindSchema>;
 
+export const WorktreeStateSchema = z.enum([
+  "active",
+  "pending_merge",
+  "merged",
+  "conflict",
+  "discarded",
+  "cleaned",
+]);
+export type WorktreeState = z.infer<typeof WorktreeStateSchema>;
+
+export const WorktreeMergeStrategySchema = z.enum(["squash", "ff-only", "merge"]);
+export type WorktreeMergeStrategy = z.infer<typeof WorktreeMergeStrategySchema>;
+
 export const WorkerTaskSpecSchema = z.object({
   taskId: z.string().min(1),
   workerKind: WorkerKindSchema,
@@ -15,6 +28,8 @@ export const WorkerTaskSpecSchema = z.object({
   cwd: z.string().optional(),
   repoRoot: z.string().optional(),
   branchBase: z.string().optional(),
+  autoMerge: z.boolean().optional(),
+  mergeStrategy: WorktreeMergeStrategySchema.optional(),
   sednaSessionId: z.string().optional(),
   sednaSpace: z.string().optional(),
   timeoutMs: z.number().int().positive().optional(),
@@ -51,6 +66,17 @@ export const CompletionReportSchema = z.object({
 });
 export type CompletionReport = z.infer<typeof CompletionReportSchema>;
 
+export const ReceiptWorktreeSummarySchema = z.object({
+  path: z.string(),
+  branch: z.string().optional(),
+  baseRef: z.string().optional(),
+  headSha: z.string().optional(),
+  dirty: z.boolean(),
+  aheadCount: z.number().int().nonnegative(),
+  state: WorktreeStateSchema.optional(),
+});
+export type ReceiptWorktreeSummary = z.infer<typeof ReceiptWorktreeSummarySchema>;
+
 export const WorkerDoneReceiptSchema = z.object({
   taskId: z.string().min(1),
   workerKind: WorkerKindSchema,
@@ -65,5 +91,6 @@ export const WorkerDoneReceiptSchema = z.object({
   ledgerSessionId: z.string().optional(),
   nextActions: z.array(z.string()).default([]),
   report: CompletionReportSchema.optional(),
+  worktree: ReceiptWorktreeSummarySchema.optional(),
 });
 export type WorkerDoneReceipt = z.infer<typeof WorkerDoneReceiptSchema>;

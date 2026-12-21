@@ -2596,4 +2596,123 @@ describe("TaskProgressTracker", () => {
     tracker.close();
     failingTracker.close();
   });
+
+  it("attaches merge/discard actions only on completed pending_merge terminal progress cards without sending extra cards", async () => {
+    const sent: LayeredCard[] = [];
+    const updated: Array<{ messageId: string; card: LayeredCard }> = [];
+    let seq = 0;
+
+    const tracker = new TaskProgressTracker({
+      throttleMs: 5000,
+      sendCard: async (card) => {
+        sent.push(card);
+        seq += 1;
+        return `om_wt_${seq}`;
+      },
+      updateCard: async (messageId, card) => {
+        updated.push({ messageId, card });
+      },
+    });
+
+    const waitTicks = async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    };
+
+    // 1. completed + pending_merge -> attaches exact CardAction buttons on in-place update
+    tracker.onState(makeState({ taskId: "wt-pending" }), "修改路由");
+    tracker.onProgress(makeProgress({ taskId: "wt-pending", text: "editing" }));
+    tracker.onExit(
+      makeExit({
+        taskId: "wt-pending",
+        receipt: {
+          taskId: "wt-pending",
+          workerKind: "pi",
+          status: "completed",
+          summary: "done",
+          artifacts: [],
+          verification: { passed: true, evidence: "ok" },
+          fileTrails: [],
+          nextActions: [],
+          worktree: {
+            path: "/tmp/repo/.pa-worktrees/wt-pending",
+            branch: "pa/wt-pending",
+            dirty: false,
+            aheadCount: 1,
+            state: "pending_merge",
+          },
+        },
+      }),
+    );
+    await waitTicks();
+
+    expect(sent).toHaveLength(1);
+    expect(updated).toHaveLength(1);
+    expect(updated[0]?.messageId).toBe("om_wt_1");
+    expect(updated[0]?.card.actions).toEqual([
+      { id: "merge-wt-pending", label: "合并到主分支", command: "/merge wt-pending" },
+      { id: "discard-wt-pending", label: "丢弃改动", command: "/discard wt-pending" },
+    ]);
+
+    // 2. completed + merged -> no action buttons
+    tracker.onState(makeState({ taskId: "wt-merged" }), "已合并");
+    tracker.onProgress(makeProgress({ taskId: "wt-merged", text: "editing" }));
+    tracker.onExit(
+      makeExit({
+        taskId: "wt-merged",
+        receipt: {
+          taskId: "wt-merged",
+          workerKind: "pi",
+          status: "completed",
+          summary: "merged",
+          artifacts: [],
+          verification: { passed: true, evidence: "ok" },
+          fileTrails: [],
+          nextActions: [],
+          worktree: {
+            path: "/tmp/repo/.pa-worktrees/wt-merged",
+            branch: "pa/wt-merged",
+            dirty: false,
+            aheadCount: 0,
+            state: "merged",
+          },
+        },
+      }),
+    );
+    await waitTicks();
+    expect(updated[1]?.card.actions).toBeUndefined();
+
+    // 3. failed + pending_merge -> no action buttons
+    tracker.onState(makeState({ taskId: "wt-failed" }), "失败任务");
+    tracker.onProgress(makeProgress({ taskId: "wt-failed", text: "editing" }));
+    tracker.onExit(
+      makeExit({
+        taskId: "wt-failed",
+        exitCode: 1,
+        receipt: {
+          taskId: "wt-failed",
+          workerKind: "pi",
+          status: "failed",
+          summary: "boom",
+          artifacts: [],
+          verification: { passed: false, evidence: "err" },
+          fileTrails: [],
+          nextActions: [],
+          worktree: {
+            path: "/tmp/repo/.pa-worktrees/wt-failed",
+            branch: "pa/wt-failed",
+            dirty: true,
+            aheadCount: 1,
+            state: "pending_merge",
+          },
+        },
+      }),
+    );
+    await waitTicks();
+    expect(updated[2]?.card.actions).toBeUndefined();
+
+    tracker.close();
+  });
 });

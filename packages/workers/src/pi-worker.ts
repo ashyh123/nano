@@ -13,6 +13,7 @@ import {
 import {
   type FileTrail,
   type ProgressKind,
+  type ReceiptWorktreeSummary,
   type WorkerArtifact,
   type WorkerDoneReceipt,
   WorkerDoneReceiptSchema,
@@ -500,53 +501,263 @@ function mapPorcelainStatus(code: string): FileTrail["changeType"] {
   return "modify";
 }
 
-export async function collectGitFileTrails(
+export type WorktreeAwareContext = WorkerContext & {
+  worktreeBranch?: string;
+  worktreeBaseRef?: string;
+};
+
+const HEAD_SHA_PATTERN = /^[0-9a-f]{7,40}$/i;
+
+export function getWorktreeContextFields(ctx: WorkerContext): {
+  worktreePath?: string;
+  worktreeBranch?: string;
+  worktreeBaseRef?: string;
+} {
+  const worktreeCtx = ctx as WorktreeAwareContext;
+  const worktreePath =
+    typeof worktreeCtx.worktreePath === "string" && worktreeCtx.worktreePath.trim().length > 0
+      ? worktreeCtx.worktreePath.trim()
+      : undefined;
+  const worktreeBranch =
+    typeof worktreeCtx.worktreeBranch === "string" && worktreeCtx.worktreeBranch.trim().length > 0
+      ? worktreeCtx.worktreeBranch.trim()
+      : undefined;
+  const worktreeBaseRef =
+    typeof worktreeCtx.worktreeBaseRef === "string" && worktreeCtx.worktreeBaseRef.trim().length > 0
+      ? worktreeCtx.worktreeBaseRef.trim()
+      : undefined;
+  return {
+    ...(worktreePath ? { worktreePath } : {}),
+    ...(worktreeBranch ? { worktreeBranch } : {}),
+    ...(worktreeBaseRef ? { worktreeBaseRef } : {}),
+  };
+}
+
+async function isInsideGitWorkTree(cwd: string, exec: ExecFn): Promise<boolean> {
+  try {
+    const inside = await exec("git", ["rev-parse", "--is-inside-work-tree"], { cwd });
+    return inside.exitCode === 0 && inside.stdout.trim() === "true";
+  } catch {
+    return false;
+  }
+}
+
+async function readGitBranchName(
+  cwd: string,
+  exec: ExecFn,
+  preferredBranch?: string,
+): Promise<string | undefined> {
+  const trimmedPreferred = preferredBranch?.trim();
+  if (trimmedPreferred) {
+    return trimmedPreferred;
+  }
+  try {
+    const res = await exec("git", ["rev-parse", "--abbrev-ref", "HEAD"], { cwd });
+    if (res.exitCode !== 0) {
+      return undefined;
+    }
+    const branch = res.stdout.trim();
+    if (!branch || branch === "HEAD") {
+      return undefined;
+    }
+    return branch;
+  } catch {
+    return undefined;
+  }
+}
+
+export async function resolveGitBranch(
   cwd: string,
   exec: ExecFn = defaultExec,
-): Promise<FileTrail[]> {
-  const inside = await exec("git", ["rev-parse", "--is-inside-work-tree"], {
-    cwd,
-  });
-  if (inside.exitCode !== 0 || inside.stdout.trim() !== "true") {
-    return [];
+  preferredBranch?: string,
+): Promise<string | undefined> {
+  const trimmedPreferred = preferredBranch?.trim();
+  if (trimmedPreferred) {
+    return trimmedPreferred;
   }
-
-  const statusRes = await exec("git", ["status", "--porcelain"], { cwd });
-  if (statusRes.exitCode !== 0 || !statusRes.stdout.trim()) {
-    return [];
+  if (!(await isInsideGitWorkTree(cwd, exec))) {
+    return undefined;
   }
+  return await readGitBranchName(cwd, exec);
+}
 
-  const diffStatRes = await exec("git", ["diff", "--stat"], { cwd });
-  const cachedStatRes = await exec("git", ["diff", "--cached", "--stat"], {
-    cwd,
-  });
-  const statMap = new Map<string, string>([
-    ...parseDiffStatMap(diffStatRes.stdout),
-    ...parseDiffStatMap(cachedStatRes.stdout),
-  ]);
+function mapNameStatusCode(statusToken: string): FileTrail["changeType"] {
+  const code = statusToken[0] ?? "";
+  if (code === "A") return "create";
+  if (code === "D") return "delete";
+  return "modify";
+}
 
+function parseNameStatusLines(
+  stdout: string,
+  statMap: Map<string, string>,
+  baseRef: string,
+): FileTrail[] {
   const trails: FileTrail[] = [];
-  for (const line of statusRes.stdout.split(/\r?\n/)) {
-    if (line.length < 4) continue;
-    const code = line.slice(0, 2);
-    const rawPath = line.slice(3).trim();
-    const filePath = rawPath.includes(" -> ")
-      ? (rawPath.split(" -> ").pop() ?? "").trim()
-      : rawPath;
-    if (!filePath) continue;
-
-    const changeType = mapPorcelainStatus(code);
-    const diffSummary =
-      statMap.get(filePath) ?? (code === "??" ? "untracked file" : `git status ${code.trim()}`);
-
+  for (const rawLine of stdout.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    const parts = line.split("\t");
+    if (parts.length < 2) continue;
+    const statusToken = parts[0]?.trim() ?? "";
+    const filePath = (parts.length >= 3 ? parts[parts.length - 1] : parts[1])?.trim() ?? "";
+    if (!statusToken || !filePath) continue;
+    const changeType = mapNameStatusCode(statusToken);
+    const diffSummary = statMap.get(filePath) ?? `git diff ${statusToken} (${baseRef}..HEAD)`;
     trails.push({
       path: filePath,
       changeType,
       diffSummary,
     });
   }
-
   return trails;
+}
+
+export async function collectGitFileTrails(
+  cwd: string,
+  exec: ExecFn = defaultExec,
+  baseRef?: string,
+): Promise<FileTrail[]> {
+  if (!(await isInsideGitWorkTree(cwd, exec))) {
+    return [];
+  }
+
+  const trailMap = new Map<string, FileTrail>();
+  const normalizedBaseRef = baseRef?.trim() || undefined;
+
+  if (normalizedBaseRef) {
+    try {
+      const committedRes = await exec(
+        "git",
+        ["diff", "--name-status", `${normalizedBaseRef}..HEAD`],
+        { cwd },
+      );
+      if (committedRes.exitCode === 0 && committedRes.stdout.trim()) {
+        let committedStatMap = new Map<string, string>();
+        try {
+          const committedStatRes = await exec(
+            "git",
+            ["diff", "--stat", `${normalizedBaseRef}..HEAD`],
+            { cwd },
+          );
+          if (committedStatRes.exitCode === 0 && committedStatRes.stdout) {
+            committedStatMap = parseDiffStatMap(committedStatRes.stdout);
+          }
+        } catch {
+          // Best-effort diff stat for committed changes.
+        }
+        for (const trail of parseNameStatusLines(
+          committedRes.stdout,
+          committedStatMap,
+          normalizedBaseRef,
+        )) {
+          trailMap.set(trail.path, trail);
+        }
+      }
+    } catch {
+      // Best-effort committed diff; fall back to porcelain status.
+    }
+  }
+
+  try {
+    const statusRes = await exec("git", ["status", "--porcelain"], { cwd });
+    if (statusRes.exitCode === 0 && statusRes.stdout.trim()) {
+      const diffStatRes = await exec("git", ["diff", "--stat"], { cwd });
+      const cachedStatRes = await exec("git", ["diff", "--cached", "--stat"], { cwd });
+      const statMap = new Map<string, string>([
+        ...parseDiffStatMap(diffStatRes.stdout),
+        ...parseDiffStatMap(cachedStatRes.stdout),
+      ]);
+
+      for (const line of statusRes.stdout.split(/\r?\n/)) {
+        if (line.length < 4) continue;
+        const code = line.slice(0, 2);
+        const rawPath = line.slice(3).trim();
+        const filePath = rawPath.includes(" -> ")
+          ? (rawPath.split(" -> ").pop() ?? "").trim()
+          : rawPath;
+        if (!filePath) continue;
+
+        const changeType = mapPorcelainStatus(code);
+        const diffSummary =
+          statMap.get(filePath) ?? (code === "??" ? "untracked file" : `git status ${code.trim()}`);
+
+        trailMap.set(filePath, {
+          path: filePath,
+          changeType,
+          diffSummary,
+        });
+      }
+    }
+  } catch {
+    // Best-effort porcelain status.
+  }
+
+  return [...trailMap.values()];
+}
+
+export async function collectGitWorktreeSummary(
+  worktreePath: string,
+  exec: ExecFn = defaultExec,
+  options: { branch?: string; baseRef?: string } = {},
+): Promise<ReceiptWorktreeSummary | undefined> {
+  if (!(await isInsideGitWorkTree(worktreePath, exec))) {
+    return undefined;
+  }
+
+  try {
+    const branch = await readGitBranchName(worktreePath, exec, options.branch);
+    const baseRef = options.baseRef?.trim() || undefined;
+
+    let headSha: string | undefined;
+    try {
+      const headRes = await exec("git", ["rev-parse", "HEAD"], { cwd: worktreePath });
+      const candidate = headRes.stdout.trim();
+      if (headRes.exitCode === 0 && HEAD_SHA_PATTERN.test(candidate)) {
+        headSha = candidate;
+      }
+    } catch {
+      // Best-effort HEAD SHA.
+    }
+
+    let dirty = false;
+    try {
+      const statusRes = await exec("git", ["status", "--porcelain"], { cwd: worktreePath });
+      if (statusRes.exitCode === 0) {
+        dirty = statusRes.stdout.trim().length > 0;
+      }
+    } catch {
+      // Best-effort dirty check.
+    }
+
+    let aheadCount = 0;
+    if (baseRef) {
+      try {
+        const aheadRes = await exec("git", ["rev-list", "--count", `${baseRef}..HEAD`], {
+          cwd: worktreePath,
+        });
+        if (aheadRes.exitCode === 0) {
+          const parsed = Number.parseInt(aheadRes.stdout.trim(), 10);
+          if (Number.isInteger(parsed) && parsed >= 0) {
+            aheadCount = parsed;
+          }
+        }
+      } catch {
+        // Best-effort ahead count.
+      }
+    }
+
+    return {
+      path: worktreePath,
+      ...(branch ? { branch } : {}),
+      ...(baseRef ? { baseRef } : {}),
+      ...(headSha ? { headSha } : {}),
+      dirty,
+      aheadCount,
+    };
+  } catch {
+    return undefined;
+  }
 }
 
 export class PiWorker implements WorkerRunner {
@@ -570,7 +781,8 @@ export class PiWorker implements WorkerRunner {
   }
 
   async execute(spec: WorkerTaskSpec, ctx: WorkerContext): Promise<WorkerDoneReceipt> {
-    const cwd = ctx.worktreePath ?? spec.cwd ?? process.cwd();
+    const { worktreePath, worktreeBranch, worktreeBaseRef } = getWorktreeContextFields(ctx);
+    const cwd = worktreePath ?? spec.cwd ?? process.cwd();
     ctx.emitState("starting", `Starting Pi worker in ${cwd}`);
 
     const preApproval = await requestApprovalIfNeeded(
@@ -654,7 +866,13 @@ export class PiWorker implements WorkerRunner {
     }
 
     ctx.emitState("verifying", `Collecting git file trails in ${cwd}`);
-    const fileTrails = await collectGitFileTrails(cwd, this.exec);
+    const fileTrails = await collectGitFileTrails(cwd, this.exec, worktreeBaseRef);
+    const worktreeSummary = worktreePath
+      ? await collectGitWorktreeSummary(worktreePath, this.exec, {
+          branch: worktreeBranch,
+          baseRef: worktreeBaseRef,
+        })
+      : undefined;
 
     const fileTrailArtifacts = fileTrails.map((trail) => ({
       kind: "file" as const,
@@ -676,6 +894,7 @@ export class PiWorker implements WorkerRunner {
         },
         fileTrails,
         ...(runOutput.ledgerSessionId ? { ledgerSessionId: runOutput.ledgerSessionId } : {}),
+        ...(worktreeSummary ? { worktree: worktreeSummary } : {}),
         nextActions: effectiveSubmitted.nextActions ?? runOutput.nextActions ?? [],
       });
     }
@@ -698,6 +917,7 @@ export class PiWorker implements WorkerRunner {
       },
       fileTrails,
       ...(runOutput.ledgerSessionId ? { ledgerSessionId: runOutput.ledgerSessionId } : {}),
+      ...(worktreeSummary ? { worktree: worktreeSummary } : {}),
       nextActions: runOutput.nextActions ?? (runOutput.ok ? [] : ["Inspect Pi worker output"]),
     });
   }

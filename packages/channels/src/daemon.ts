@@ -50,21 +50,27 @@ import {
   createWorkerCompletionCoalescer,
   findDreamRunFromExit,
   formatCronJobsBody,
+  formatDiscardResultCard,
   formatDreamDiffBody,
   formatDreamProposalsBody,
   formatDreamStatusBody,
   formatInspectBody,
+  formatMergeResultCard,
   formatObeliskSearchCard,
   formatPromptBudgetBody,
+  formatPruneWorktreesBody,
   formatRecapBody,
   formatRoutesBody,
   formatSlotsCard,
   formatTasksBody,
+  formatWorktreesBody,
   loadDotEnv,
   mapExitEventToRouteOutcome,
   parseCronAddArgs,
   parseDispatchArgs,
+  parseMergeCommand,
   parseRoutesLimit,
+  parseWorktreesCommand,
   resolveSessionDirs,
 } from "./cli.js";
 import { CronScheduler } from "./cron-scheduler.js";
@@ -114,6 +120,7 @@ export interface DaemonOptions {
   dbPath?: string;
   l0Dir?: string;
   socketPath?: string;
+  repoRoot?: string;
   routerSessionDir?: string;
   workerSessionDir?: string;
   webhookHost?: string;
@@ -367,6 +374,23 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
 
   const recovered = supervisor.recover();
   await supervisor.start();
+
+  const repoRoot = options.repoRoot?.trim() || undefined;
+  if (repoRoot) {
+    try {
+      const worktrees = await supervisor.listWorktrees(repoRoot);
+      const orphans = worktrees.filter((wt) => wt.state === "orphan");
+      if (orphans.length > 0) {
+        log(
+          `[pa-daemon] warning: found ${orphans.length} orphan worktree(s) in ${repoRoot}: ${orphans.map((o) => o.worktreePath).join(", ")} (run /worktrees prune to clean up)`,
+        );
+      }
+    } catch (err) {
+      log(
+        `[pa-daemon] warning: failed to inspect worktrees in ${repoRoot}: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+  }
 
   const telegramOpts = resolveTelegramOptions(options.telegram);
   const feishuOpts = resolveFeishuOptions(options.feishu);
@@ -1218,8 +1242,88 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
       return;
     }
 
+    if (line === "/worktrees" || line.startsWith("/worktrees ")) {
+      const parsed = parseWorktreesCommand(line);
+      if (!parsed.ok) {
+        await sendReply(makeSystemCard(parsed.title, parsed.message));
+        return;
+      }
+      if (parsed.action === "list") {
+        try {
+          const items = await supervisor.listWorktrees(repoRoot);
+          await sendReply(makeSystemCard("Worktrees", formatWorktreesBody(items)));
+        } catch (err) {
+          await sendReply(
+            makeSystemCard(
+              "Worktrees List Failed",
+              err instanceof Error ? err.message : String(err),
+            ),
+          );
+        }
+        return;
+      }
+      if (!repoRoot) {
+        await sendReply(
+          makeSystemCard(
+            "Worktree Prune Unavailable",
+            "No repoRoot configured. Set options.repoRoot before running /worktrees prune.",
+          ),
+        );
+        return;
+      }
+      try {
+        const res = await supervisor.pruneWorktrees(repoRoot, { force: parsed.force });
+        await sendReply(makeSystemCard("Worktrees Pruned", formatPruneWorktreesBody(res)));
+      } catch (err) {
+        await sendReply(
+          makeSystemCard("Worktree Prune Failed", err instanceof Error ? err.message : String(err)),
+        );
+      }
+      return;
+    }
+
+    if (line === "/merge" || line.startsWith("/merge ")) {
+      const parsed = parseMergeCommand(line);
+      if (!parsed.ok) {
+        await sendReply(makeSystemCard(parsed.title, parsed.message));
+        return;
+      }
+      try {
+        const result = await supervisor.mergeWorktree(
+          parsed.taskId,
+          parsed.strategy ? { strategy: parsed.strategy } : {},
+        );
+        await sendReply(formatMergeResultCard(result));
+      } catch (err) {
+        await sendReply(
+          makeSystemCard("Worktree Merge Failed", err instanceof Error ? err.message : String(err)),
+        );
+      }
+      return;
+    }
+
+    if (line === "/discard" || line.startsWith("/discard ")) {
+      const taskId = line.slice("/discard".length).trim();
+      if (!taskId) {
+        await sendReply(makeSystemCard("Usage", "/discard <taskId>"));
+        return;
+      }
+      try {
+        const result = await supervisor.discardWorktree(taskId);
+        await sendReply(formatDiscardResultCard(result));
+      } catch (err) {
+        await sendReply(
+          makeSystemCard(
+            "Worktree Discard Failed",
+            err instanceof Error ? err.message : String(err),
+          ),
+        );
+      }
+      return;
+    }
+
     if (line === "/dispatch" || line.startsWith("/dispatch ")) {
-      const parsed = parseDispatchArgs(line.slice("/dispatch".length), process.cwd());
+      const parsed = parseDispatchArgs(line.slice("/dispatch".length), process.cwd(), repoRoot);
       if (!parsed.ok) {
         await sendReply(makeSystemCard(parsed.title, parsed.message));
         return;
@@ -1273,7 +1377,7 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
       await sendReply(
         makeSystemCard(
           "No LLM API Key Configured",
-          "Set an LLM API key for natural-language Router triage. Available commands: /slots, /recap, /new, /compact, /prompt-budget, /obelisk <query>, /approve <id>, /deny <id>, /resume <id> [answer...], /msg <id> <text>, /inspect <id>, /tasks, /routes [limit], /dream [status|diff|rollback|now|proposals|approve|reject], /cron [list|add|del], /dispatch <pi|headless|sedna|cua|herdr|dreaming> [agent|force] <goal>.",
+          "Set an LLM API key for natural-language Router triage. Available commands: /slots, /recap, /new, /compact, /prompt-budget, /obelisk <query>, /approve <id>, /deny <id>, /resume <id> [answer...], /msg <id> <text>, /inspect <id>, /tasks, /worktrees [prune [--force]], /merge <taskId> [--strategy=squash|ff-only|merge], /discard <taskId>, /routes [limit], /dream [status|diff|rollback|now|proposals|approve|reject], /cron [list|add|del], /dispatch <pi|headless|sedna|cua|herdr|dreaming> [agent|force] <goal>.",
         ),
       );
       return;
@@ -1470,7 +1574,7 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
         event.durationMs < 1500 &&
         !hadLiveCard;
       if (event.workerKind !== "dreaming") {
-        progressTracker?.onExit(event, exitReason);
+        progressTracker?.onExit(event, exitReason, event.receipt?.worktree);
       }
       router.recordSupervisorExit(event.taskId, outcome, {
         workerKind: event.workerKind,

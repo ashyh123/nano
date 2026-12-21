@@ -10,10 +10,17 @@ import { SocketBusClient, TaskSupervisor } from "@pa/supervisor";
 import { type ExecFn, SednaRunner, SednaWorker } from "@pa/workers";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
+  buildWorkerCompletionUpdate,
   createCliRuntime,
   findDreamRunFromExit,
+  formatDiscardResultCard,
+  formatMergeResultCard,
+  formatPruneWorktreesBody,
   formatRoutesBody,
+  formatWorktreesBody,
   mapExitEventToRouteOutcome,
+  parseMergeCommand,
+  parseWorktreesCommand,
 } from "./cli.js";
 import { createDaemonRuntime } from "./daemon.js";
 import { formatLayeredCard } from "./formatter.js";
@@ -2067,6 +2074,455 @@ describe("End-to-End Pipeline (CLI/Router -> T2 Socket -> SednaWorker -> handOff
     } finally {
       await runtime.stop();
       expect(fs.existsSync(sockPath)).toBe(false);
+    }
+  });
+
+  it("supports /worktrees, /merge, /discard in CLI/daemon with idempotency, startup orphan warning, and Feishu card.action.trigger merge loop", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pa-wt-e2e-"));
+    tempDirs.push(tmpDir);
+
+    const repoRoot = path.join(tmpDir, "repo");
+    fs.mkdirSync(repoRoot, { recursive: true });
+    const git = (args: string[], cwd = repoRoot) =>
+      execFileSync("git", args, { cwd, encoding: "utf8" });
+    git(["init", "-b", "main"]);
+    git(["config", "user.email", "test@example.com"]);
+    git(["config", "user.name", "Test User"]);
+    fs.writeFileSync(path.join(repoRoot, "README.md"), "# Base\n", "utf8");
+    git(["add", "README.md"]);
+    git(["commit", "-m", "initial commit"]);
+
+    // 1. Unit assertions for exported CLI helpers
+    expect(parseWorktreesCommand("/worktrees")).toEqual({ ok: true, action: "list" });
+    expect(parseWorktreesCommand("/worktrees prune")).toEqual({
+      ok: true,
+      action: "prune",
+      force: false,
+    });
+    expect(parseWorktreesCommand("/worktrees prune --force")).toEqual({
+      ok: true,
+      action: "prune",
+      force: true,
+    });
+    expect(parseWorktreesCommand("/worktrees unknown").ok).toBe(false);
+    expect(parseMergeCommand("/merge t-1")).toEqual({ ok: true, taskId: "t-1" });
+    expect(parseMergeCommand("/merge t-1 --strategy=squash")).toEqual({
+      ok: true,
+      taskId: "t-1",
+      strategy: "squash",
+    });
+    expect(parseMergeCommand("/merge --strategy ff-only t-2")).toEqual({
+      ok: true,
+      taskId: "t-2",
+      strategy: "ff-only",
+    });
+    expect(parseMergeCommand("/merge t-1 --strategy=rebase").ok).toBe(false);
+    expect(formatWorktreesBody([])).toContain("No active or managed worktrees");
+    expect(formatPruneWorktreesBody({ pruned: [], skippedDirty: [] })).toContain(
+      "No orphan worktrees",
+    );
+    expect(
+      formatMergeResultCard({
+        taskId: "t-1",
+        ok: true,
+        status: "merged",
+        conflictedFiles: [],
+        cleaned: true,
+        message: 'Worktree for task "t-1" was already merged',
+      }).title,
+    ).toBe("Worktree Already Merged");
+    expect(
+      formatDiscardResultCard({
+        taskId: "t-1",
+        ok: true,
+        status: "already_discarded",
+        message: 'Worktree for task "t-1" was already discarded',
+      }).title,
+    ).toBe("Worktree Already Discarded");
+
+    const completionWithWorktree = buildWorkerCompletionUpdate(
+      {
+        type: "exit",
+        taskId: "wt-meta",
+        workerKind: "pi",
+        exitCode: 0,
+        durationMs: 100,
+        timestamp: new Date().toISOString(),
+        receipt: {
+          taskId: "wt-meta",
+          workerKind: "pi",
+          status: "completed",
+          summary: "ok",
+          artifacts: [],
+          verification: { passed: true, evidence: "ok" },
+          fileTrails: [],
+          nextActions: [],
+          worktree: {
+            path: "/tmp/wt",
+            branch: "pa/wt-meta",
+            dirty: false,
+            aheadCount: 1,
+            state: "pending_merge",
+          },
+        },
+      },
+      "completed",
+      "ok",
+      "test goal",
+    ) as { worktree?: { state?: string } };
+    expect(completionWithWorktree.worktree?.state).toBe("pending_merge");
+
+    // 2. CLI without repoRoot returns friendly message on /worktrees prune
+    const noRepoDataDir = path.join(tmpDir, "cli-no-repo-data");
+    const noRepoOutputs: string[] = [];
+    const noRepoSock = path.join("/tmp", `pa-wt-norepo-${process.pid}-${Date.now()}.sock`);
+    const noRepoCli = await createCliRuntime({
+      dataDir: noRepoDataDir,
+      socketPath: noRepoSock,
+      color: false,
+      enableDreamScheduler: false,
+      enableCronScheduler: false,
+      output: (text) => noRepoOutputs.push(text),
+    });
+    try {
+      expect(await noRepoCli.handleLine("/worktrees prune")).toBe(true);
+      expect(noRepoOutputs.at(-1)).toContain("Worktree Prune Unavailable");
+    } finally {
+      await noRepoCli.close();
+      if (fs.existsSync(noRepoSock)) {
+        fs.rmSync(noRepoSock, { force: true });
+      }
+    }
+
+    // 3. Create an orphan managed worktree on disk before CLI/daemon startup
+    const orphanPath = path.join(repoRoot, ".pa-worktrees", "orphan-1");
+    fs.mkdirSync(path.dirname(orphanPath), { recursive: true });
+    git(["worktree", "add", "-b", "pa/orphan-1", orphanPath, "main"]);
+
+    // 4. Daemon with repoRoot warns about orphan on startup without deleting it,
+    //    and runs full Feishu card.action.trigger -> /merge <taskId> E2E loop
+    const daemonDataDir = path.join(tmpDir, "daemon-data");
+    const daemonL0 = path.join(daemonDataDir, "l0");
+    fs.mkdirSync(daemonL0, { recursive: true });
+    fs.writeFileSync(path.join(daemonL0, "identity.md"), "# Identity\nWT E2E", "utf8");
+    fs.writeFileSync(path.join(daemonL0, "profile.md"), "# Profile\nTest", "utf8");
+    fs.writeFileSync(path.join(daemonL0, "rules.md"), "# Rules\nSafe", "utf8");
+
+    const daemonLogs: string[] = [];
+    const feishuPosts: Array<Record<string, unknown>> = [];
+    const feishuPatches: Array<{ url: string; body: Record<string, unknown> }> = [];
+    const daemonSock = path.join("/tmp", `pa-wt-daemon-${process.pid}-${Date.now()}.sock`);
+
+    const mockFetch: typeof fetch = async (input, init) => {
+      const url = String(input);
+      if (url.endsWith("/open-apis/auth/v3/tenant_access_token/internal")) {
+        return new Response(
+          JSON.stringify({ code: 0, tenant_access_token: "tok-wt", expire: 3600 }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      const method = (init?.method ?? "GET").toUpperCase();
+      const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+      if (url.includes("/open-apis/im/v1/messages") && method === "PATCH") {
+        feishuPatches.push({ url, body });
+        return new Response(JSON.stringify({ code: 0, data: { message_id: "om_wt_card" } }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      if (url.includes("/open-apis/im/v1/messages") && method === "POST") {
+        feishuPosts.push(body);
+        return new Response(JSON.stringify({ code: 0, data: { message_id: "om_wt_card" } }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      return new Response(JSON.stringify({ code: 0, data: {} }), { status: 200 });
+    };
+
+    const daemon = await createDaemonRuntime({
+      dataDir: daemonDataDir,
+      socketPath: daemonSock,
+      repoRoot,
+      startImAdapters: false,
+      enableDreamScheduler: false,
+      enableCronScheduler: false,
+      enableWorkerCompletionCallback: false,
+      logger: (msg) => daemonLogs.push(msg),
+      feishu: {
+        appId: "cli_wt_e2e",
+        appSecret: "sec_wt_e2e",
+        verificationToken: "vtok-wt",
+        defaultReceiveId: "oc_wt_chat",
+        apiBaseUrl: "https://feishu.wt.test",
+        fetchImpl: mockFetch,
+      },
+    });
+
+    const waitForCondition = async (predicate: () => boolean, label: string) => {
+      const deadline = Date.now() + 4000;
+      while (Date.now() < deadline) {
+        if (predicate()) return;
+        await new Promise((resolve) => setTimeout(resolve, 15));
+      }
+      throw new Error(`Timed out waiting for: ${label}`);
+    };
+
+    try {
+      // Startup orphan check logged warning and did NOT auto-delete
+      expect(daemonLogs.some((l) => l.includes("orphan worktree") && l.includes("orphan-1"))).toBe(
+        true,
+      );
+      expect(fs.existsSync(orphanPath)).toBe(true);
+
+      // Register pi runner that writes a file in its worktree and commits it
+      daemon.supervisor.registerRunner("pi", {
+        async execute(spec, ctx) {
+          ctx.emitProgress("status", "writing feature file");
+          const wtPath = ctx.worktreePath;
+          if (!wtPath) {
+            throw new Error("Expected worktreePath to be assigned");
+          }
+          fs.writeFileSync(path.join(wtPath, "feature.txt"), "hello worktree\n", "utf8");
+          execFileSync("git", ["add", "feature.txt"], { cwd: wtPath });
+          execFileSync("git", ["commit", "-m", "add feature"], { cwd: wtPath });
+          return {
+            taskId: spec.taskId,
+            workerKind: spec.workerKind,
+            status: "completed",
+            summary: "added feature.txt",
+            artifacts: [],
+            verification: { passed: true, evidence: "committed" },
+            fileTrails: [],
+            nextActions: [],
+          };
+        },
+      });
+
+      // Dispatch via inbound /dispatch pi -> forwards repoRoot -> creates real worktree
+      const daemonReplies: LayeredCard[] = [];
+      await daemon.handleInboundMessage(
+        {
+          id: crypto.randomUUID(),
+          channel: "feishu",
+          senderId: "ou_1",
+          text: "/dispatch pi add feature file",
+          sessionId: "feishu:oc_wt_chat",
+          receivedAt: new Date().toISOString(),
+        },
+        async (card) => {
+          daemonReplies.push(card);
+        },
+      );
+      const dispatchedTaskId = daemonReplies.find((c) => c.title === "Worker Dispatched")?.taskId;
+      expect(dispatchedTaskId).toBeDefined();
+      if (!dispatchedTaskId) {
+        throw new Error("Expected dispatched taskId");
+      }
+      await daemon.supervisor.waitForTask(dispatchedTaskId);
+
+      // Wait for Feishu terminal PATCH carrying merge/discard buttons
+      await waitForCondition(
+        () =>
+          feishuPatches.some((p) => {
+            const raw = String(p.body.content ?? "");
+            return raw.includes("合并到主分支") && raw.includes("丢弃改动");
+          }),
+        "Feishu terminal card patched with merge/discard actions",
+      );
+
+      const lastPatch = feishuPatches.at(-1);
+      const parsedCard = JSON.parse(String(lastPatch?.body.content ?? "{}")) as {
+        elements?: Array<{
+          tag?: string;
+          actions?: Array<{
+            text?: { content?: string };
+            value?: { command?: string };
+          }>;
+        }>;
+      };
+      const actionEl = parsedCard.elements?.find((el) => el.tag === "action");
+      expect(actionEl?.actions?.map((a) => [a.text?.content, a.value?.command])).toEqual([
+        ["合并到主分支", `/merge ${dispatchedTaskId}`],
+        ["丢弃改动", `/discard ${dispatchedTaskId}`],
+      ]);
+
+      // /worktrees lists both orphan and pending_merge task worktree
+      await daemon.handleInboundMessage(
+        {
+          id: crypto.randomUUID(),
+          channel: "feishu",
+          senderId: "ou_1",
+          text: "/worktrees",
+          sessionId: "feishu:oc_wt_chat",
+          receivedAt: new Date().toISOString(),
+        },
+        async (card) => {
+          daemonReplies.push(card);
+        },
+      );
+      const listCard = daemonReplies.at(-1);
+      expect(listCard?.title).toBe("Worktrees");
+      expect(listCard?.body).toContain("orphan");
+      expect(listCard?.body).toContain(dispatchedTaskId);
+      expect(listCard?.body).toContain("pending_merge");
+
+      // Click "合并到主分支" via real Feishu card.action.trigger webhook handler
+      const feishuAdapter = daemon.feishu;
+      if (!feishuAdapter) {
+        throw new Error("Expected feishu adapter");
+      }
+      const actionPostsBefore = feishuPosts.length;
+      const triggerAction = (eventId: string, command: string) =>
+        feishuAdapter.handleWebhookEvent({
+          header: {
+            event_id: eventId,
+            event_type: "card.action.trigger",
+            token: "vtok-wt",
+          },
+          event: {
+            operator: { open_id: "ou_1" },
+            context: { open_chat_id: "oc_wt_chat", open_message_id: "om_wt_card" },
+            action: { tag: "button", value: { command } },
+          },
+        });
+
+      const firstClick = await triggerAction("evt-merge-1", `/merge ${dispatchedTaskId}`);
+      expect(firstClick.status).toBe(200);
+      await waitForCondition(
+        () => feishuPosts.length > actionPostsBefore,
+        "Feishu merge result card posted",
+      );
+      expect(String(feishuPosts.at(-1)?.content ?? "")).toContain("Worktree Merged");
+      expect(fs.readFileSync(path.join(repoRoot, "feature.txt"), "utf8")).toBe("hello worktree\n");
+
+      // Repeated click on merge button is idempotent
+      const secondClickPostsBefore = feishuPosts.length;
+      const secondClick = await triggerAction("evt-merge-2", `/merge ${dispatchedTaskId}`);
+      expect(secondClick.status).toBe(200);
+      await waitForCondition(
+        () => feishuPosts.length > secondClickPostsBefore,
+        "Feishu idempotent already-merged card posted",
+      );
+      expect(String(feishuPosts.at(-1)?.content ?? "")).toContain("Worktree Already Merged");
+
+      // /worktrees prune forwards { force: false } / { force: true } to supervisor.pruneWorktrees
+      const pruneSpy = vi.spyOn(daemon.supervisor, "pruneWorktrees");
+      await daemon.handleInboundMessage(
+        {
+          id: crypto.randomUUID(),
+          channel: "feishu",
+          senderId: "ou_1",
+          text: "/worktrees prune",
+          sessionId: "feishu:oc_wt_chat",
+          receivedAt: new Date().toISOString(),
+        },
+        async (card) => {
+          daemonReplies.push(card);
+        },
+      );
+      expect(pruneSpy).toHaveBeenCalledWith(repoRoot, { force: false });
+      expect(daemonReplies.at(-1)?.title).toBe("Worktrees Pruned");
+      // Default minAgeMs guard leaves a brand-new orphan intact
+      expect(fs.existsSync(orphanPath)).toBe(true);
+
+      await daemon.handleInboundMessage(
+        {
+          id: crypto.randomUUID(),
+          channel: "feishu",
+          senderId: "ou_1",
+          text: "/worktrees prune --force",
+          sessionId: "feishu:oc_wt_chat",
+          receivedAt: new Date().toISOString(),
+        },
+        async (card) => {
+          daemonReplies.push(card);
+        },
+      );
+      expect(pruneSpy).toHaveBeenCalledWith(repoRoot, { force: true });
+      pruneSpy.mockRestore();
+
+      // Explicit minAgeMs: 0 proves real orphan deletion succeeds
+      const realPrune = await daemon.supervisor.pruneWorktrees(repoRoot, { minAgeMs: 0 });
+      expect(realPrune.pruned.length).toBe(1);
+      expect(fs.existsSync(orphanPath)).toBe(false);
+    } finally {
+      await daemon.stop();
+      if (fs.existsSync(daemonSock)) {
+        fs.rmSync(daemonSock, { force: true });
+      }
+    }
+
+    // 5. CLI /dispatch + /discard + repeated /discard idempotency + /merge --strategy=squash
+    const cliDataDir = path.join(tmpDir, "cli-data");
+    const cliOutputs: string[] = [];
+    const cliSock = path.join("/tmp", `pa-wt-cli-${process.pid}-${Date.now()}.sock`);
+    const cli = await createCliRuntime({
+      dataDir: cliDataDir,
+      socketPath: cliSock,
+      repoRoot,
+      color: false,
+      enableDreamScheduler: false,
+      enableCronScheduler: false,
+      enableWorkerCompletionCallback: false,
+      output: (text) => cliOutputs.push(text),
+    });
+
+    try {
+      cli.supervisor.registerRunner("pi", {
+        async execute(spec, ctx) {
+          if (!ctx.worktreePath) {
+            throw new Error("Expected worktreePath");
+          }
+          const filename = spec.goal.includes("squash") ? "squash.txt" : "discard.txt";
+          fs.writeFileSync(path.join(ctx.worktreePath, filename), `${filename}\n`, "utf8");
+          execFileSync("git", ["add", filename], { cwd: ctx.worktreePath });
+          execFileSync("git", ["commit", "-m", `add ${filename}`], { cwd: ctx.worktreePath });
+          return {
+            taskId: spec.taskId,
+            workerKind: spec.workerKind,
+            status: "completed",
+            summary: `wrote ${filename}`,
+            artifacts: [],
+            verification: { passed: true, evidence: "committed" },
+            fileTrails: [],
+            nextActions: [],
+          };
+        },
+      });
+
+      // Discard flow + idempotency
+      expect(await cli.handleLine("/dispatch pi discard me")).toBe(true);
+      const discardMatch = /Dispatched (pi-[a-f0-9]+)/.exec(cliOutputs.at(-1) ?? "");
+      const discardTaskId = discardMatch?.[1] ?? "";
+      expect(discardTaskId).toBeTruthy();
+      await cli.supervisor.waitForTask(discardTaskId);
+
+      expect(await cli.handleLine(`/discard ${discardTaskId}`)).toBe(true);
+      expect(cliOutputs.at(-1)).toContain("Worktree Discarded");
+      expect(fs.existsSync(path.join(repoRoot, "discard.txt"))).toBe(false);
+
+      expect(await cli.handleLine(`/discard ${discardTaskId}`)).toBe(true);
+      expect(cliOutputs.at(-1)).toContain("Worktree Already Discarded");
+
+      // Merge with --strategy=squash flow + idempotency
+      expect(await cli.handleLine("/dispatch pi squash me")).toBe(true);
+      const squashMatch = /Dispatched (pi-[a-f0-9]+)/.exec(cliOutputs.at(-1) ?? "");
+      const squashTaskId = squashMatch?.[1] ?? "";
+      expect(squashTaskId).toBeTruthy();
+      await cli.supervisor.waitForTask(squashTaskId);
+
+      expect(await cli.handleLine(`/merge ${squashTaskId} --strategy=squash`)).toBe(true);
+      expect(cliOutputs.at(-1)).toContain("Worktree Merged");
+      expect(fs.readFileSync(path.join(repoRoot, "squash.txt"), "utf8")).toBe("squash.txt\n");
+
+      expect(await cli.handleLine(`/merge ${squashTaskId}`)).toBe(true);
+      expect(cliOutputs.at(-1)).toContain("Worktree Already Merged");
+    } finally {
+      await cli.close();
+      if (fs.existsSync(cliSock)) {
+        fs.rmSync(cliSock, { force: true });
+      }
     }
   });
 });

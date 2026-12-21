@@ -15,12 +15,15 @@ import {
   type WorkerMessage,
   type WorkerTaskSpec,
 } from "@pa/protocol";
-import { HerdrAdapter, TaskSupervisor, type WorkerContext } from "@pa/supervisor";
+import { HerdrAdapter, TaskSupervisor } from "@pa/supervisor";
 import { describe, expect, it, vi } from "vitest";
 import {
   CuaWorker,
+  collectGitFileTrails,
+  collectGitWorktreeSummary,
   DEFAULT_CUA_GUIDANCE,
   DreamingWorker,
+  defaultExec,
   type ExecFn,
   evaluateCuaBashToolCall,
   evaluatePiBashToolCall,
@@ -36,6 +39,7 @@ import {
   SednaRunner,
   SednaWorker,
   sednaExtension,
+  type WorktreeAwareContext,
 } from "./index.js";
 
 const piMocks = vi.hoisted(() => ({
@@ -64,8 +68,8 @@ vi.mock("@mariozechner/pi-coding-agent", async (importOriginal) => {
   };
 });
 
-function makeCtx(overrides: Partial<WorkerContext> = {}): {
-  ctx: WorkerContext;
+function makeCtx(overrides: Partial<WorktreeAwareContext> = {}): {
+  ctx: WorktreeAwareContext;
   states: Array<{ phase: string; summary: string }>;
   blocks: Array<Record<string, unknown>>;
   progressEvents: Array<{ kind: ProgressKind; text: string }>;
@@ -89,7 +93,7 @@ function makeCtx(overrides: Partial<WorkerContext> = {}): {
 
   const controller = new AbortController();
   const taskId = overrides.taskId ?? "task-1";
-  const ctx: WorkerContext = {
+  const ctx: WorktreeAwareContext = {
     taskId,
     emitState: (phase, summary) => {
       states.push({ phase, summary });
@@ -3194,6 +3198,293 @@ describe("DreamingWorker obelisk sync", () => {
     } finally {
       memory.close();
       fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("git fileTrails and worktree receipt summary", () => {
+  async function runGit(cwd: string, args: string[]): Promise<string> {
+    const res = await defaultExec("git", args, { cwd });
+    if (res.exitCode !== 0) {
+      throw new Error(`git ${args.join(" ")} failed (${res.exitCode}): ${res.stderr}`);
+    }
+    return res.stdout.trim();
+  }
+
+  async function initTempRepo(): Promise<string> {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pa-wt-trails-"));
+    await runGit(dir, ["init", "-b", "main"]);
+    await runGit(dir, ["config", "user.name", "PA Test"]);
+    await runGit(dir, ["config", "user.email", "pa-test@example.com"]);
+    fs.writeFileSync(path.join(dir, "initial.ts"), "export const init = 1;\n", "utf8");
+    fs.writeFileSync(path.join(dir, "modify.ts"), "export const mod = 1;\n", "utf8");
+    fs.writeFileSync(path.join(dir, "remove.ts"), "export const rem = 1;\n", "utf8");
+    await runGit(dir, ["add", "."]);
+    await runGit(dir, ["commit", "-m", "initial"]);
+    await runGit(dir, ["checkout", "-b", "pa/task-wt"]);
+    return dir;
+  }
+
+  it("collectGitFileTrails merges committed baseRef..HEAD and porcelain changes with deduplication", async () => {
+    const repoDir = await initTempRepo();
+    try {
+      fs.writeFileSync(path.join(repoDir, "committed-new.ts"), "export const added = 1;\n", "utf8");
+      fs.writeFileSync(path.join(repoDir, "modify.ts"), "export const mod = 2;\n", "utf8");
+      fs.rmSync(path.join(repoDir, "remove.ts"));
+      await runGit(repoDir, ["add", "-A"]);
+      await runGit(repoDir, ["commit", "-m", "worker commit"]);
+
+      const committedOnly = await collectGitFileTrails(repoDir, defaultExec, "main");
+      expect(committedOnly).toEqual([
+        expect.objectContaining({ path: "committed-new.ts", changeType: "create" }),
+        expect.objectContaining({ path: "modify.ts", changeType: "modify" }),
+        expect.objectContaining({ path: "remove.ts", changeType: "delete" }),
+      ]);
+
+      const cleanSummary = await collectGitWorktreeSummary(repoDir, defaultExec, {
+        branch: "pa/task-wt",
+        baseRef: "main",
+      });
+      expect(cleanSummary).toMatchObject({
+        path: repoDir,
+        branch: "pa/task-wt",
+        baseRef: "main",
+        dirty: false,
+        aheadCount: 1,
+      });
+      expect(cleanSummary?.headSha).toMatch(/^[0-9a-f]{40}$/);
+
+      // Mix uncommitted changes overlapping with committed-new.ts
+      fs.writeFileSync(path.join(repoDir, "committed-new.ts"), "export const added = 2;\n", "utf8");
+      fs.writeFileSync(path.join(repoDir, "initial.ts"), "export const init = 2;\n", "utf8");
+      fs.writeFileSync(path.join(repoDir, "untracked.ts"), "export const extra = 1;\n", "utf8");
+
+      const mixed = await collectGitFileTrails(repoDir, defaultExec, "main");
+      const paths = mixed.map((t) => t.path);
+      expect(new Set(paths).size).toBe(paths.length);
+      expect(mixed.find((t) => t.path === "committed-new.ts")).toMatchObject({
+        path: "committed-new.ts",
+        changeType: "modify",
+      });
+      expect(mixed.find((t) => t.path === "modify.ts")).toMatchObject({
+        path: "modify.ts",
+        changeType: "modify",
+      });
+      expect(mixed.find((t) => t.path === "remove.ts")).toMatchObject({
+        path: "remove.ts",
+        changeType: "delete",
+      });
+      expect(mixed.find((t) => t.path === "initial.ts")).toMatchObject({
+        path: "initial.ts",
+        changeType: "modify",
+      });
+      expect(mixed.find((t) => t.path === "untracked.ts")).toMatchObject({
+        path: "untracked.ts",
+        changeType: "create",
+        diffSummary: "untracked file",
+      });
+
+      const dirtySummary = await collectGitWorktreeSummary(repoDir, defaultExec, {
+        baseRef: "main",
+      });
+      expect(dirtySummary).toMatchObject({
+        path: repoDir,
+        branch: "pa/task-wt",
+        baseRef: "main",
+        dirty: true,
+        aheadCount: 1,
+      });
+
+      // Invalid baseRef falls back gracefully to porcelain status
+      const fallbackTrails = await collectGitFileTrails(
+        repoDir,
+        defaultExec,
+        "refs/heads/does-not-exist",
+      );
+      expect(fallbackTrails.map((t) => t.path).sort()).toEqual([
+        "committed-new.ts",
+        "initial.ts",
+        "untracked.ts",
+      ]);
+    } finally {
+      fs.rmSync(repoDir, { recursive: true, force: true });
+    }
+  });
+
+  it("PiWorker populates committed fileTrails and worktree summary", async () => {
+    const repoDir = await initTempRepo();
+    try {
+      const worker = new PiWorker({
+        sessionRunner: async () => {
+          fs.writeFileSync(path.join(repoDir, "pi-committed.ts"), "export const pi = 1;\n", "utf8");
+          await runGit(repoDir, ["add", "pi-committed.ts"]);
+          await runGit(repoDir, ["commit", "-m", "pi work"]);
+          return {
+            ok: true,
+            summary: "Committed pi work",
+            outputText: "Done",
+            verificationEvidence: "git commit ok",
+          };
+        },
+      });
+      const { ctx } = makeCtx({
+        taskId: "pi-wt-summary-1",
+        worktreePath: repoDir,
+        worktreeBranch: "pa/task-wt",
+        worktreeBaseRef: "main",
+      });
+      const receipt = await worker.execute(
+        {
+          taskId: "pi-wt-summary-1",
+          workerKind: "pi",
+          goal: "Commit feature",
+          instructions: "Write and commit pi-committed.ts",
+        },
+        ctx,
+      );
+
+      expect(receipt.fileTrails).toEqual([
+        expect.objectContaining({ path: "pi-committed.ts", changeType: "create" }),
+      ]);
+      expect(receipt.worktree).toMatchObject({
+        path: repoDir,
+        branch: "pa/task-wt",
+        baseRef: "main",
+        dirty: false,
+        aheadCount: 1,
+      });
+      expect(receipt.worktree?.headSha).toMatch(/^[0-9a-f]{40}$/);
+    } finally {
+      fs.rmSync(repoDir, { recursive: true, force: true });
+    }
+  });
+
+  it("HerdrAgentWorker sets git_branch artifact location to real branch name and fills worktree summary", async () => {
+    const repoDir = await initTempRepo();
+    try {
+      const makeHerdr = (fileToWrite?: { name: string; content: string; commitMsg: string }) =>
+        new HerdrAdapter({
+          env: {},
+          exec: async (_file, args) => {
+            if (args[0] === "status") {
+              return { stdout: JSON.stringify({ server: { running: true } }), stderr: "" };
+            }
+            if (args[0] === "workspace" && args[1] === "create") {
+              return {
+                stdout: JSON.stringify({ result: { root_pane: { pane_id: "w9:p1" } } }),
+                stderr: "",
+              };
+            }
+            if (args[0] === "agent" && args[1] === "prompt") {
+              if (fileToWrite) {
+                fs.writeFileSync(path.join(repoDir, fileToWrite.name), fileToWrite.content, "utf8");
+                await runGit(repoDir, ["add", fileToWrite.name]);
+                await runGit(repoDir, ["commit", "-m", fileToWrite.commitMsg]);
+              }
+              return { stdout: "done", stderr: "" };
+            }
+            return { stdout: "", stderr: "" };
+          },
+        });
+
+      const worker = new HerdrAgentWorker({
+        herdr: makeHerdr({
+          name: "herdr-out.ts",
+          content: "export const h = 1;\n",
+          commitMsg: "herdr commit",
+        }),
+        progressPollMs: 0,
+      });
+      const explicitCtx = makeCtx({
+        taskId: "herdr-wt-explicit",
+        worktreePath: repoDir,
+        worktreeBranch: "pa/explicit-branch",
+        worktreeBaseRef: "main",
+      }).ctx;
+      const explicitReceipt = await worker.execute(
+        {
+          taskId: "herdr-wt-explicit",
+          workerKind: "herdr",
+          herdrAgent: "codex",
+          goal: "Commit herdr change",
+          instructions: "Add herdr-out.ts",
+        },
+        explicitCtx,
+      );
+
+      expect(explicitReceipt.artifacts).toContainEqual(
+        expect.objectContaining({
+          kind: "git_branch",
+          location: "pa/explicit-branch",
+        }),
+      );
+      expect(explicitReceipt.fileTrails).toEqual([
+        expect.objectContaining({ path: "herdr-out.ts", changeType: "create" }),
+      ]);
+      expect(explicitReceipt.worktree).toMatchObject({
+        path: repoDir,
+        branch: "pa/explicit-branch",
+        baseRef: "main",
+        dirty: false,
+        aheadCount: 1,
+      });
+
+      // Without ctx.worktreeBranch, falls back to git rev-parse --abbrev-ref HEAD
+      const fallbackCtx = makeCtx({
+        taskId: "herdr-wt-fallback",
+        worktreePath: repoDir,
+        worktreeBaseRef: "main",
+      }).ctx;
+      const fallbackReceipt = await new HerdrAgentWorker({
+        herdr: makeHerdr({
+          name: "herdr-out.ts",
+          content: "export const h = 2;\n",
+          commitMsg: "herdr fallback commit",
+        }),
+        progressPollMs: 0,
+      }).execute(
+        {
+          taskId: "herdr-wt-fallback",
+          workerKind: "herdr",
+          herdrAgent: "codex",
+          goal: "Commit herdr change",
+          instructions: "Update herdr-out.ts",
+        },
+        fallbackCtx,
+      );
+      const branchArtifact = fallbackReceipt.artifacts.find((a) => a.kind === "git_branch");
+      expect(branchArtifact?.location).toBe("pa/task-wt");
+      expect(branchArtifact?.location).not.toBe(repoDir);
+      expect(fallbackReceipt.worktree).toMatchObject({
+        branch: "pa/task-wt",
+        aheadCount: 2,
+      });
+
+      // Detached HEAD emits no bogus git_branch artifact pointing to worktreePath
+      const headSha = await runGit(repoDir, ["rev-parse", "HEAD"]);
+      await runGit(repoDir, ["checkout", headSha]);
+      const detachedCtx = makeCtx({
+        taskId: "herdr-wt-detached",
+        worktreePath: repoDir,
+        worktreeBaseRef: "main",
+      }).ctx;
+      const detachedReceipt = await new HerdrAgentWorker({
+        herdr: makeHerdr(),
+        progressPollMs: 0,
+      }).execute(
+        {
+          taskId: "herdr-wt-detached",
+          workerKind: "herdr",
+          herdrAgent: "codex",
+          goal: "Detached check",
+          instructions: "Do nothing",
+        },
+        detachedCtx,
+      );
+      expect(detachedReceipt.artifacts.find((a) => a.kind === "git_branch")).toBeUndefined();
+      expect(detachedReceipt.worktree?.branch).toBeUndefined();
+    } finally {
+      fs.rmSync(repoDir, { recursive: true, force: true });
     }
   });
 });

@@ -4,6 +4,8 @@ import { promisify } from "node:util";
 import type { HerdrAgentKind } from "@pa/protocol";
 import {
   createWorktree as createGitWorktree,
+  deleteWorktreeBranch,
+  type RemoveWorktreeOptions,
   removeWorktree as removeGitWorktree,
   sanitizeWorktreeId,
   type WorktreeInfo,
@@ -158,6 +160,7 @@ export class HerdrAdapter {
     repoRoot: string,
     worktreePath: string,
     workspaceId?: string,
+    options: RemoveWorktreeOptions = {},
   ): Promise<void> {
     if (workspaceId && (await this.isAvailable())) {
       try {
@@ -166,13 +169,16 @@ export class HerdrAdapter {
           ["worktree", "remove", "--workspace", workspaceId, "--force", "--trust-repository"],
           { cwd: repoRoot, env: this.env },
         );
+        if (options.deleteBranch) {
+          await deleteWorktreeBranch(repoRoot, worktreePath, options.branch);
+        }
         return;
       } catch {
         // Fall through to git-worktree removal.
       }
     }
 
-    await removeGitWorktree(repoRoot, worktreePath);
+    await removeGitWorktree(repoRoot, worktreePath, options);
   }
 
   async listPanes(): Promise<string> {

@@ -31,6 +31,7 @@ import {
 } from "@pa/memory";
 import {
   type BlockEvent,
+  type CardAction,
   type CompletionReport,
   type DreamRunRecord,
   type HerdrAgentKind,
@@ -38,6 +39,7 @@ import {
   LayeredCardSchema,
   type MemoryProvenance,
   MemoryProvenanceSchema,
+  type ReceiptWorktreeSummary,
   type RouteOutcome,
   type RouteType,
   type SocketEvent,
@@ -59,28 +61,29 @@ export const ENV_LLM_API_KEYS = [
 ] as const;
 
 export const DEFAULT_ROUTER_RUNTIME_SKELETON = `## Router Runtime Guide (Zone C)
-You are Nano's Thin Router. Follow Fast Triage: answer lightweight Q&A, memory lookups, and status checks directly without spawning workers.
+Nano Thin Router. Fast Triage: answer Q&A, lookups, status directly.
 
-### Worker Routing (via dispatch_worker)
-- pi: isolated coding/research worktree (natural-language goals).
-- headless: literal shell command only (e.g. git status), never natural language.
-- sedna: live browser automation; uses handOff on login/2FA/CAPTCHA.
-- cua: native macOS GUI (WeChat, Calendar, Finder, Settings); not browser-only/shell/code.
-- herdr: agy (for gemini)/codex/devin panes via herdr server.
-- dreaming: nightly memory consolidation into Zone B (check via dream_status).
+### Worker Routing (dispatch_worker)
+- pi: coding/research worktree (natural language).
+- headless: literal shell command only (e.g. git status).
+- sedna: browser; handOff on login/2FA/CAPTCHA.
+- cua: macOS GUI (WeChat, Calendar, Finder, Settings).
+- herdr: agy (gemini)/codex/devin panes.
+- dreaming: nightly Zone B consolidation (dream_status).
 
 ### Tool Routing
-- Memory L1: memory_recall; memory_set_slot (write-bound) & memory_log_narrative ONLY when user explicitly says "记住..."/"remember...". Routine preference/habit extraction belongs to offline Dreaming (Router + Worker + Obelisk sessions).
+- Memory L1: memory_recall; memory_set_slot (write-bound) & memory_log_narrative ONLY when user says "记住..."/"remember...". Routine extraction: offline Dreaming.
 - Archive L3: obelisk_search, ledger_search, ledger_drilldown.
-- Dreaming: dream_status (status, diff, pending L0 proposals).
+- Dreaming: dream_status (diff, L0 proposals).
 - Workers: dispatch_worker, message_worker, inspect_worker (<=2KB), resume_blocked_task.
+- Worktrees: list_worker_worktrees, merge_worker_worktree, discard_worker_worktree.
 
 ### Routing Records & Staying Calm
-- Routing records track route type, workerKind, latency, reworks, outcomes.
-- Stay calm: coalesce updates, avoid background spam, respect circuit breaker.
+- Routing records track route, worker, latency, reworks, outcomes.
+- Stay calm: coalesce updates, avoid spam, respect circuit breaker.
 
 ### Style
-- Reply plainly; hide internal terms (L1, Zone B, tool names, raw task IDs) unless asked.
+- Plain reply; hide internal terms (L1, Zone B, tool names, raw IDs) unless asked.
 - pa-daemon pushes finished/blocked tasks automatically.`;
 
 function composeBoundedRuntimeSkeleton(
@@ -320,6 +323,8 @@ export interface WorkerCompletionUpdate {
   nextActions?: string[];
   /** Structured 口径/基线 fields carried from the worker receipt. */
   report?: CompletionReport;
+  /** Optional git worktree state summary carried from the worker receipt. */
+  worktree?: ReceiptWorktreeSummary;
 }
 
 export interface RecordSupervisorExitOptions {
@@ -723,6 +728,22 @@ function makeToolTextResult<TDetails = unknown>(
     ],
     details: (details ?? data) as TDetails,
   };
+}
+
+function makeCompactToolJsonResult<TDetails = unknown>(
+  data: TDetails,
+): { content: Array<{ type: "text"; text: string }>; details: TDetails } {
+  return {
+    content: [{ type: "text", text: JSON.stringify(data) }],
+    details: data,
+  };
+}
+
+function buildWorktreePendingMergeActions(taskId: string): CardAction[] {
+  return [
+    { id: "merge", label: "合并到主分支", command: `/merge ${taskId}` },
+    { id: "discard", label: "丢弃改动", command: `/discard ${taskId}` },
+  ];
 }
 
 const NEED_INPUT_STOPWORDS: ReadonlySet<string> = new Set([
@@ -1248,19 +1269,21 @@ export function presentTaskProgress(receipt: {
   return { title: "进行中", body: truncateTaskBody(`${reason}${fileNote}`) };
 }
 
-const WORKER_CALLBACK_TOOL_NAMES: ReadonlySet<string> = new Set([
+export const WORKER_CALLBACK_TOOL_NAMES: ReadonlySet<string> = new Set([
   "memory_recall",
   "obelisk_search",
   "ledger_search",
   "ledger_drilldown",
   "inspect_worker",
   "dream_status",
+  "list_worker_worktrees",
 ]);
 
 const WORKER_CALLBACK_EVIDENCE_MAX_CHARS = 1600;
 const WORKER_CALLBACK_STDERR_MAX_CHARS = 600;
 const WORKER_CALLBACK_MAX_FILE_TRAILS = 10;
 const WORKER_CALLBACK_MAX_ARTIFACTS = 5;
+const LIST_WORKTREES_MAX_ITEMS = 20;
 
 function capCallbackText(text: string, maxChars: number): string {
   const trimmed = text.trim();
@@ -1281,7 +1304,7 @@ function inspectFingerprint(snapshot: {
   return `${snapshot.recentEvents.length}:${snapshot.outputTail ?? ""}`;
 }
 
-function formatWorkerCompletionPrompt(updates: readonly WorkerCompletionUpdate[]): string {
+export function formatWorkerCompletionPrompt(updates: readonly WorkerCompletionUpdate[]): string {
   const header =
     updates.length === 1
       ? "[后台任务完成通知 / Worker Completion Callback]"
@@ -1332,6 +1355,17 @@ function formatWorkerCompletionPrompt(updates: readonly WorkerCompletionUpdate[]
       const extraCount = u.artifacts.length - arts.length;
       lines.push(
         `- Artifacts: ${arts.join(", ")}${extraCount > 0 ? ` (+${extraCount} more)` : ""}`,
+      );
+    }
+    if (u.worktree?.state === "pending_merge") {
+      const branchInfo = u.worktree.branch ? ` (branch: ${u.worktree.branch})` : "";
+      lines.push(
+        `- Worktree: pending_merge${branchInfo}; worktree 已保留，可提示用户使用 /merge ${u.taskId} 合并到主分支或 /discard ${u.taskId} 丢弃改动。`,
+      );
+    } else if (u.worktree?.state === "conflict") {
+      const branchInfo = u.worktree.branch ? ` (branch: ${u.worktree.branch})` : "";
+      lines.push(
+        `- Worktree: conflict${branchInfo}; 存在合并冲突且已保留现场，请提醒用户手动解决或使用 /discard ${u.taskId} 丢弃改动。`,
       );
     }
     if (u.nextActions && u.nextActions.length > 0) {
@@ -2249,6 +2283,87 @@ export class ThinRouter {
       },
     });
 
+    const listWorkerWorktreesTool = defineTool({
+      name: "list_worker_worktrees",
+      label: "List Worker Worktrees",
+      description:
+        "List active, pending-merge, or orphan worker git worktrees as a compact read-only summary.",
+      parameters: Type.Object({
+        repoRoot: Type.Optional(
+          Type.String({ description: "Optional repository root path filter" }),
+        ),
+      }),
+      execute: async (_toolCallId, params) => {
+        if (!this.supervisor) {
+          throw new Error("TaskSupervisor is not configured on ThinRouter");
+        }
+        const all = await this.supervisor.listWorktrees(params.repoRoot);
+        const worktrees = all.slice(0, LIST_WORKTREES_MAX_ITEMS).map((wt) => ({
+          ...(wt.taskId ? { taskId: wt.taskId } : {}),
+          repoRoot: wt.repoRoot,
+          worktreePath: wt.worktreePath,
+          ...(wt.branch ? { branch: wt.branch } : {}),
+          state: wt.state,
+          dirty: wt.dirty,
+          aheadCount: wt.aheadCount,
+          changedFilesCount: wt.changedFilesCount,
+        }));
+        return makeCompactToolJsonResult({
+          total: all.length,
+          truncated: all.length > worktrees.length,
+          worktrees,
+        });
+      },
+    });
+
+    const mergeWorkerWorktreeTool = defineTool({
+      name: "merge_worker_worktree",
+      label: "Merge Worker Worktree",
+      description: "Merge a worker task's git worktree branch back into the repository.",
+      parameters: Type.Object({
+        taskId: Type.String({ description: "Target worker task ID" }),
+        strategy: Type.Optional(
+          Type.Union([Type.Literal("squash"), Type.Literal("ff-only"), Type.Literal("merge")], {
+            description: "Merge strategy (default: supervisor configured default)",
+          }),
+        ),
+        cleanup: Type.Optional(
+          Type.Boolean({ description: "Whether to clean up the worktree after merge" }),
+        ),
+      }),
+      execute: async (_toolCallId, params) => {
+        if (!this.supervisor) {
+          throw new Error("TaskSupervisor is not configured on ThinRouter");
+        }
+        const result = await this.supervisor.mergeWorktree(params.taskId, {
+          ...(params.strategy !== undefined ? { strategy: params.strategy } : {}),
+          ...(params.cleanup !== undefined ? { cleanup: params.cleanup } : {}),
+        });
+        return makeToolTextResult(result);
+      },
+    });
+
+    const discardWorkerWorktreeTool = defineTool({
+      name: "discard_worker_worktree",
+      label: "Discard Worker Worktree",
+      description: "Discard a worker task's git worktree and unmerged changes.",
+      parameters: Type.Object({
+        taskId: Type.String({ description: "Target worker task ID" }),
+        force: Type.Optional(
+          Type.Boolean({ description: "Force removal even if the worktree is dirty" }),
+        ),
+      }),
+      execute: async (_toolCallId, params) => {
+        if (!this.supervisor) {
+          throw new Error("TaskSupervisor is not configured on ThinRouter");
+        }
+        const result = await this.supervisor.discardWorktree(params.taskId, {
+          ...(params.force !== undefined ? { force: params.force } : {}),
+        });
+        return makeToolTextResult(result);
+      },
+    });
+
     return [
       memoryRecallTool,
       memorySetSlotTool,
@@ -2261,6 +2376,9 @@ export class ThinRouter {
       resumeBlockedTaskTool,
       messageWorkerTool,
       inspectWorkerTool,
+      listWorkerWorktreesTool,
+      mergeWorkerWorktreeTool,
+      discardWorkerWorktreeTool,
     ];
   }
 
@@ -2488,12 +2606,23 @@ export class ThinRouter {
       reply = this.renderWorkerCompletionReport(updates, response, now, options?.primaryTaskId);
     }
 
+    const pendingMergeUpdates = isWorkerCallback
+      ? updates.filter((u) => u.outcome === "completed" && u.worktree?.state === "pending_merge")
+      : [];
+    const dialogueActions: CardAction[] = pendingMergeUpdates.flatMap((u) => {
+      const actions = buildWorktreePendingMergeActions(u.taskId);
+      return pendingMergeUpdates.length === 1
+        ? actions
+        : actions.map((action) => ({ ...action, id: `${action.id}-${u.taskId}` }));
+    });
+
     const dialogueCard = LayeredCardSchema.parse({
       id: randomUUID(),
       kind: "dialogue",
       title: "Router Reply",
       body: reply,
       provenance: [],
+      ...(dialogueActions.length > 0 ? { actions: dialogueActions } : {}),
       createdAt: now,
     });
     cards.push(dialogueCard);
@@ -2654,6 +2783,17 @@ export class ThinRouter {
     const title = report?.title ?? progress.title;
     const body = report?.body ?? progress.body;
 
+    const nextActions: CardAction[] = receipt.nextActions.map((cmd, idx) => ({
+      id: `next-${idx + 1}`,
+      label: cmd,
+      command: cmd,
+    }));
+    const worktreeActions =
+      receipt.status === "completed" && receipt.worktree?.state === "pending_merge"
+        ? buildWorktreePendingMergeActions(receipt.taskId)
+        : [];
+    const actions: CardAction[] = [...nextActions, ...worktreeActions];
+
     const taskCard = LayeredCardSchema.parse({
       id: randomUUID(),
       kind: "task",
@@ -2662,11 +2802,7 @@ export class ThinRouter {
       taskId: receipt.taskId,
       status: verified ? "verified" : receipt.status,
       provenance: [],
-      actions: receipt.nextActions.map((cmd, idx) => ({
-        id: `next-${idx + 1}`,
-        label: cmd,
-        command: cmd,
-      })),
+      actions,
       createdAt: now,
     });
 
