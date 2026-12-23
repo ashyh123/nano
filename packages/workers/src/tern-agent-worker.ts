@@ -1,3 +1,4 @@
+import { spawn } from "node:child_process";
 import path from "node:path";
 import {
   type HerdrAgentKind,
@@ -29,9 +30,17 @@ export const DEFAULT_TERN_WAIT_SLICE_SEC = 30;
 /** Default interval (ms) for polling `tern capture` for progress and confirmation dialogs. */
 export const DEFAULT_TERN_PROGRESS_POLL_MS = 2_000;
 
+/** Default grace period (ms) between `SIGTERM` and `SIGKILL` when stopping a direct child process. */
+export const DEFAULT_DIRECT_KILL_GRACE_MS = 3_000;
+
+/** Execution mode for `TernAgentWorker`. */
+export type TernExecutionMode = "auto" | "tern" | "direct";
+
 const CONFIRMATION_TAIL_LINES = 12;
 const FINAL_OUTPUT_TAIL_LINES = 40;
 const MAX_SESSION_NAME_LENGTH = 40;
+const MAX_DIRECT_OUTPUT_BYTES = 64 * 1024;
+const DIRECT_PROGRESS_FLUSH_MS = 150;
 
 export function sanitizeTernSessionName(taskId: string, kind: HerdrAgentKind): string {
   const cleaned = taskId
@@ -86,6 +95,9 @@ export interface TernAgentWorkerOptions {
   kind?: WorkerKind;
   exec?: ExecFn;
   defaultAgent?: HerdrAgentKind;
+  executionMode?: TernExecutionMode;
+  spawnFn?: typeof spawn;
+  directKillGraceMs?: number;
   progressPollMs?: number;
   waitTimeoutMs?: number;
   waitSliceSeconds?: number;
@@ -142,6 +154,64 @@ function resolveWaitTimeoutFromEnv(): number {
   return DEFAULT_TERN_WAIT_TIMEOUT_MS;
 }
 
+function resolveExecutionModeFromEnv(): TernExecutionMode {
+  const raw = process.env.PA_TERN_EXECUTION_MODE?.trim().toLowerCase();
+  if (raw === "auto" || raw === "tern" || raw === "direct") {
+    return raw;
+  }
+  return "auto";
+}
+
+function appendRollingTailBytes(current: string, chunk: string, maxBytes: number): string {
+  const combined = current + chunk;
+  const buf = Buffer.from(combined, "utf8");
+  if (buf.length <= maxBytes) {
+    return combined;
+  }
+  let start = buf.length - maxBytes;
+  // Avoid starting in the middle of a multi-byte UTF-8 sequence.
+  while (start < buf.length && ((buf[start] ?? 0) & 0xc0) === 0x80) {
+    start += 1;
+  }
+  return buf.subarray(start).toString("utf8");
+}
+
+function mapConfirmationKeysToInput(keys: string[]): string {
+  return keys
+    .map((key) => {
+      switch (key.toLowerCase()) {
+        case "enter":
+        case "return":
+          return "\n";
+        case "esc":
+        case "escape":
+          return "\x1b";
+        case "tab":
+          return "\t";
+        case "space":
+          return " ";
+        case "up":
+          return "\x1b[A";
+        case "down":
+          return "\x1b[B";
+        case "right":
+          return "\x1b[C";
+        case "left":
+          return "\x1b[D";
+        default:
+          return key;
+      }
+    })
+    .join("");
+}
+
+function formatSpawnError(err: Error, executable: string): string {
+  if ("code" in err && err.code === "ENOENT") {
+    return `CLI "${executable}" not found in PATH`;
+  }
+  return err.message;
+}
+
 type AbortRaceResult<T> = { aborted: true } | { aborted: false; value: T };
 
 async function raceWithAbort<T>(
@@ -185,6 +255,9 @@ export class TernAgentWorker implements WorkerRunner {
   private readonly tern: TernAdapter;
   private readonly exec: ExecFn;
   private readonly defaultAgent: HerdrAgentKind;
+  private readonly executionMode: TernExecutionMode;
+  private readonly spawnFn: typeof spawn;
+  private readonly directKillGraceMs: number;
   private readonly progressPollMs: number;
   private readonly waitTimeoutMs: number;
   private readonly waitSliceSeconds: number;
@@ -198,6 +271,9 @@ export class TernAgentWorker implements WorkerRunner {
     this.kind = options.kind ?? "herdr";
     this.exec = options.exec ?? defaultExec;
     this.defaultAgent = options.defaultAgent ?? "agy";
+    this.executionMode = options.executionMode ?? resolveExecutionModeFromEnv();
+    this.spawnFn = options.spawnFn ?? spawn;
+    this.directKillGraceMs = options.directKillGraceMs ?? DEFAULT_DIRECT_KILL_GRACE_MS;
     this.progressPollMs = options.progressPollMs ?? DEFAULT_TERN_PROGRESS_POLL_MS;
     this.waitTimeoutMs = options.waitTimeoutMs ?? resolveWaitTimeoutFromEnv();
     this.waitSliceSeconds = options.waitSliceSeconds ?? DEFAULT_TERN_WAIT_SLICE_SEC;
@@ -213,6 +289,348 @@ export class TernAgentWorker implements WorkerRunner {
     return this.blockedConfirmActions.find((action) => action.pattern.test(tail));
   }
 
+  private async finalizeReceipt(params: {
+    spec: WorkerTaskSpec;
+    ctx: WorkerContext;
+    agentKind: HerdrAgentKind;
+    workdir: string;
+    worktreePath?: string;
+    worktreeBranch?: string;
+    worktreeBaseRef?: string;
+    herdrReceiptFields: {
+      herdrAgent: HerdrAgentKind;
+      herdrOverflowFrom?: HerdrAgentKind;
+      herdrOverflowReason?: "busy" | "cooldown";
+    };
+    passed: boolean;
+    summary: string;
+    evidence: string;
+    nextActions: string[];
+  }): Promise<WorkerDoneReceipt> {
+    const {
+      spec,
+      ctx,
+      agentKind,
+      workdir,
+      worktreePath,
+      worktreeBranch,
+      worktreeBaseRef,
+      herdrReceiptFields,
+      passed,
+      summary,
+      evidence,
+      nextActions,
+    } = params;
+
+    ctx.emitState("verifying", `Collecting git trails after ${agentKind} execution`);
+    const fileTrails = await collectGitFileTrails(workdir, this.exec, worktreeBaseRef).catch(
+      () => [],
+    );
+    const worktreeSummary = worktreePath
+      ? await collectGitWorktreeSummary(worktreePath, this.exec, {
+          branch: worktreeBranch,
+          baseRef: worktreeBaseRef,
+        }).catch(() => undefined)
+      : undefined;
+    const branchName = worktreePath
+      ? worktreeSummary
+        ? worktreeSummary.branch
+        : worktreeBranch
+      : undefined;
+
+    return WorkerDoneReceiptSchema.parse({
+      taskId: spec.taskId,
+      workerKind: this.kind,
+      status: passed ? "completed" : "failed",
+      summary,
+      artifacts: passed
+        ? [
+            ...(branchName
+              ? [
+                  {
+                    kind: "git_branch" as const,
+                    location: branchName,
+                    description: `Isolated worktree for ${agentKind}`,
+                  },
+                ]
+              : []),
+          ]
+        : [],
+      verification: {
+        passed,
+        evidence,
+      },
+      fileTrails,
+      ...(worktreeSummary ? { worktree: worktreeSummary } : {}),
+      ...herdrReceiptFields,
+      nextActions: passed ? [] : nextActions,
+    });
+  }
+
+  private async executeDirect(params: {
+    spec: WorkerTaskSpec;
+    ctx: WorkerContext;
+    agentKind: HerdrAgentKind;
+    workdir: string;
+    command: string[];
+    worktreePath?: string;
+    worktreeBranch?: string;
+    worktreeBaseRef?: string;
+    herdrReceiptFields: {
+      herdrAgent: HerdrAgentKind;
+      herdrOverflowFrom?: HerdrAgentKind;
+      herdrOverflowReason?: "busy" | "cooldown";
+    };
+  }): Promise<WorkerDoneReceipt> {
+    const {
+      spec,
+      ctx,
+      agentKind,
+      workdir,
+      command,
+      worktreePath,
+      worktreeBranch,
+      worktreeBaseRef,
+      herdrReceiptFields,
+    } = params;
+    const [executable = agentKind, ...args] = command;
+
+    let capturedOutput = "";
+    let pendingProgress = "";
+    let confirmAttempts = 0;
+    const autoConfirmed: string[] = [];
+    let active = false;
+    let settled = false;
+    let aborted = false;
+    let timedOut = false;
+    let terminationStarted = false;
+    let exitCode: number | undefined;
+    let exitSignal: NodeJS.Signals | undefined;
+    let failureMessage: string | undefined;
+    let flushTimer: ReturnType<typeof setTimeout> | undefined;
+    let timeoutTimer: ReturnType<typeof setTimeout> | undefined;
+    let killGraceTimer: ReturnType<typeof setTimeout> | undefined;
+    let abortListener: (() => void) | undefined;
+    let child: ReturnType<typeof spawn> | undefined;
+
+    const flushProgress = (): void => {
+      if (flushTimer !== undefined) {
+        clearTimeout(flushTimer);
+        flushTimer = undefined;
+      }
+      if (pendingProgress.length > 0) {
+        const batch = pendingProgress;
+        pendingProgress = "";
+        ctx.emitProgress("output", batch);
+      }
+    };
+
+    const scheduleProgress = (chunk: string): void => {
+      if (!chunk) return;
+      pendingProgress += chunk;
+      if (flushTimer === undefined) {
+        flushTimer = setTimeout(flushProgress, DIRECT_PROGRESS_FLUSH_MS);
+        flushTimer.unref?.();
+      }
+    };
+
+    const terminateChild = (): void => {
+      if (terminationStarted || settled || !child) {
+        return;
+      }
+      terminationStarted = true;
+      try {
+        child.kill("SIGTERM");
+      } catch {
+        // Best-effort SIGTERM.
+      }
+      killGraceTimer = setTimeout(() => {
+        if (!settled && child) {
+          try {
+            child.kill("SIGKILL");
+          } catch {
+            // Best-effort SIGKILL.
+          }
+        }
+      }, this.directKillGraceMs);
+      killGraceTimer.unref?.();
+    };
+
+    ctx.registerInspector(async (tailLines) => sliceTailLines(capturedOutput, tailLines));
+
+    if (ctx.signal?.aborted) {
+      aborted = true;
+      failureMessage = `${agentKind} direct process aborted`;
+    } else {
+      try {
+        const spawned = this.spawnFn(executable, args, {
+          cwd: workdir,
+          env: process.env,
+          stdio: ["pipe", "pipe", "pipe"],
+        });
+        child = spawned;
+        active = true;
+
+        // Avoid crashing on EPIPE when the child closes stdin before a steering write completes.
+        spawned.stdin?.on("error", () => {});
+
+        ctx.onSteeringMessage(async (msg) => {
+          if (!active || !spawned.stdin?.writable || spawned.stdin.destroyed) {
+            return;
+          }
+          try {
+            spawned.stdin.write(`${msg.text}\n`);
+          } catch {
+            // Best-effort live steering.
+          }
+        });
+
+        const handleChunk = (rawChunk: Buffer | string): void => {
+          const chunk = typeof rawChunk === "string" ? rawChunk : rawChunk.toString("utf8");
+          if (!chunk) return;
+          capturedOutput = appendRollingTailBytes(capturedOutput, chunk, MAX_DIRECT_OUTPUT_BYTES);
+          scheduleProgress(chunk);
+
+          if (confirmAttempts < this.autoConfirmMaxAttempts && spawned.stdin?.writable) {
+            const action = this.matchConfirmationAction(
+              sliceTailLines(capturedOutput, CONFIRMATION_TAIL_LINES),
+            );
+            if (action) {
+              confirmAttempts += 1;
+              autoConfirmed.push(action.name);
+              try {
+                spawned.stdin.write(mapConfirmationKeysToInput(action.keys));
+              } catch {
+                // Best-effort auto-confirmation.
+              }
+            }
+          }
+        };
+
+        await new Promise<void>((resolve) => {
+          const finish = (): void => {
+            if (settled) return;
+            settled = true;
+            resolve();
+          };
+
+          spawned.stdout?.on("data", handleChunk);
+          spawned.stderr?.on("data", handleChunk);
+          spawned.stdout?.on("error", () => {});
+          spawned.stderr?.on("error", () => {});
+
+          spawned.on("error", (err) => {
+            if (!failureMessage) {
+              failureMessage = formatSpawnError(err, executable);
+            }
+            finish();
+          });
+
+          spawned.on("close", (code, signal) => {
+            exitCode = code ?? undefined;
+            exitSignal = signal ?? undefined;
+            finish();
+          });
+
+          const waitBudgetMs = spec.timeoutMs ?? this.waitTimeoutMs;
+          timeoutTimer = setTimeout(() => {
+            if (settled) return;
+            timedOut = true;
+            failureMessage = `${agentKind} direct process timed out after ${waitBudgetMs}ms`;
+            terminateChild();
+          }, waitBudgetMs);
+          timeoutTimer.unref?.();
+
+          if (ctx.signal) {
+            abortListener = () => {
+              if (settled) return;
+              aborted = true;
+              failureMessage = `${agentKind} direct process aborted`;
+              terminateChild();
+            };
+            ctx.signal.addEventListener("abort", abortListener, { once: true });
+            if (ctx.signal.aborted) {
+              abortListener();
+            }
+          }
+        });
+
+        if (autoConfirmed.length > 0 && !aborted && !timedOut) {
+          ctx.emitState(
+            "running",
+            `Auto-confirmed ${agentKind} approvals: ${autoConfirmed.join(", ")}`,
+          );
+        }
+      } catch (err) {
+        failureMessage = err instanceof Error ? formatSpawnError(err, executable) : String(err);
+      } finally {
+        active = false;
+        settled = true;
+        if (timeoutTimer !== undefined) {
+          clearTimeout(timeoutTimer);
+          timeoutTimer = undefined;
+        }
+        if (killGraceTimer !== undefined) {
+          clearTimeout(killGraceTimer);
+          killGraceTimer = undefined;
+        }
+        if (abortListener && ctx.signal) {
+          ctx.signal.removeEventListener("abort", abortListener);
+          abortListener = undefined;
+        }
+        flushProgress();
+      }
+    }
+
+    const tailOutput = sliceTailLines(capturedOutput, FINAL_OUTPUT_TAIL_LINES);
+    const passed = !failureMessage && !aborted && !timedOut && exitCode === 0;
+
+    if (passed) {
+      return this.finalizeReceipt({
+        spec,
+        ctx,
+        agentKind,
+        workdir,
+        worktreePath,
+        worktreeBranch,
+        worktreeBaseRef,
+        herdrReceiptFields,
+        passed: true,
+        summary: `${agentKind} (direct spawn) completed: ${spec.goal}`,
+        evidence: tailOutput.trim().slice(0, 500) || `Direct spawn ${agentKind} completed`,
+        nextActions: [],
+      });
+    }
+
+    const reason =
+      failureMessage ??
+      (aborted
+        ? `${agentKind} direct process aborted`
+        : timedOut
+          ? `${agentKind} direct process timed out`
+          : `${agentKind} direct process exited with ${exitSignal ? `signal ${exitSignal}` : `status ${exitCode ?? "unknown"}`}`);
+    const evidence = [reason, tailOutput.trim()].filter(Boolean).join("\n").slice(0, 1_000);
+
+    return this.finalizeReceipt({
+      spec,
+      ctx,
+      agentKind,
+      workdir,
+      worktreePath,
+      worktreeBranch,
+      worktreeBaseRef,
+      herdrReceiptFields,
+      passed: false,
+      summary: `${agentKind} direct spawn failed: ${reason}`,
+      evidence,
+      nextActions: [
+        reason.includes("not found in PATH")
+          ? `Install "${executable}" or ensure it is in PATH, then retry.`
+          : `Check ${agentKind} direct spawn output and retry.`,
+      ],
+    });
+  }
+
   async execute(spec: WorkerTaskSpec, ctx: WorkerContext): Promise<WorkerDoneReceipt> {
     const agentKind: HerdrAgentKind =
       ctx.resolvedHerdrAgent ??
@@ -226,29 +644,6 @@ export class TernAgentWorker implements WorkerRunner {
     const workdir = worktreePath ?? spec.cwd ?? process.cwd();
     const sessionName = sanitizeTernSessionName(spec.taskId, agentKind);
 
-    ctx.emitState("starting", `Checking Tern runtime for ${agentKind} (${workdir})`);
-
-    const available = await this.tern.isAvailable();
-    if (!available) {
-      return WorkerDoneReceiptSchema.parse({
-        taskId: spec.taskId,
-        workerKind: this.kind,
-        status: "failed",
-        summary: `Tern daemon is not running for ${agentKind}`,
-        artifacts: [],
-        verification: {
-          passed: false,
-          evidence:
-            "TernAdapter.isAvailable() returned false. Start the Tern daemon via `tern daemon --login` (or launch Tern.app).",
-        },
-        fileTrails: [],
-        ...herdrReceiptFields,
-        nextActions: [
-          `Start Tern via \`tern daemon --login\`, then retry dispatching \`${agentKind}\`.`,
-        ],
-      });
-    }
-
     const promptParts = [PA_LEDGER_GUIDANCE, `Goal: ${spec.goal}`];
     if (spec.instructions && spec.instructions.trim().length > 0) {
       promptParts.push(`Instructions:\n${spec.instructions}`);
@@ -257,6 +652,62 @@ export class TernAgentWorker implements WorkerRunner {
     const command = buildTernAgentCommand(agentKind, promptText, {
       devinConfigPath: this.devinConfigPath,
     });
+
+    if (this.executionMode === "direct") {
+      ctx.emitState("running", `Running ${agentKind} directly via event-driven spawn (${workdir})`);
+      return this.executeDirect({
+        spec,
+        ctx,
+        agentKind,
+        workdir,
+        command,
+        worktreePath,
+        worktreeBranch,
+        worktreeBaseRef,
+        herdrReceiptFields,
+      });
+    }
+
+    ctx.emitState("starting", `Checking Tern runtime for ${agentKind} (${workdir})`);
+
+    const available = await this.tern.isAvailable();
+    if (!available) {
+      if (this.executionMode === "tern") {
+        return WorkerDoneReceiptSchema.parse({
+          taskId: spec.taskId,
+          workerKind: this.kind,
+          status: "failed",
+          summary: `Tern daemon is not running for ${agentKind}`,
+          artifacts: [],
+          verification: {
+            passed: false,
+            evidence:
+              "TernAdapter.isAvailable() returned false. Start the Tern daemon via `tern daemon --login` (or launch Tern.app).",
+          },
+          fileTrails: [],
+          ...herdrReceiptFields,
+          nextActions: [
+            `Start Tern via \`tern daemon --login\`, then retry dispatching \`${agentKind}\`.`,
+          ],
+        });
+      }
+
+      ctx.emitState(
+        "running",
+        `Tern unavailable; running ${agentKind} directly via event-driven spawn (${workdir})`,
+      );
+      return this.executeDirect({
+        spec,
+        ctx,
+        agentKind,
+        workdir,
+        command,
+        worktreePath,
+        worktreeBranch,
+        worktreeBaseRef,
+        herdrReceiptFields,
+      });
+    }
 
     let sessionId = "";
     let blockId = "";
@@ -422,51 +873,24 @@ export class TernAgentWorker implements WorkerRunner {
       await killSessionOnce();
     }
 
-    ctx.emitState("verifying", `Collecting git trails after ${agentKind} execution`);
-    const fileTrails = await collectGitFileTrails(workdir, this.exec, worktreeBaseRef).catch(
-      () => [],
-    );
-    const worktreeSummary = worktreePath
-      ? await collectGitWorktreeSummary(worktreePath, this.exec, {
-          branch: worktreeBranch,
-          baseRef: worktreeBaseRef,
-        }).catch(() => undefined)
-      : undefined;
-    const branchName = worktreePath
-      ? worktreeSummary
-        ? worktreeSummary.branch
-        : worktreeBranch
-      : undefined;
-
     const tailOutput = sliceTailLines(capturedOutput || lastSnapshot, FINAL_OUTPUT_TAIL_LINES);
     const passed = !failureMessage && !aborted && !timedOut && exitCode === 0;
 
     if (passed) {
-      return WorkerDoneReceiptSchema.parse({
-        taskId: spec.taskId,
-        workerKind: this.kind,
-        status: "completed",
+      return this.finalizeReceipt({
+        spec,
+        ctx,
+        agentKind,
+        workdir,
+        worktreePath,
+        worktreeBranch,
+        worktreeBaseRef,
+        herdrReceiptFields,
+        passed: true,
         summary: `${agentKind} (${sessionName}) completed: ${spec.goal}`,
-        artifacts: [
-          ...(branchName
-            ? [
-                {
-                  kind: "git_branch" as const,
-                  location: branchName,
-                  description: `Isolated worktree for ${agentKind}`,
-                },
-              ]
-            : []),
-        ],
-        verification: {
-          passed: true,
-          evidence:
-            tailOutput.trim().slice(0, 500) ||
-            `Tern ${agentKind} completed in session ${sessionName}`,
-        },
-        fileTrails,
-        ...(worktreeSummary ? { worktree: worktreeSummary } : {}),
-        ...herdrReceiptFields,
+        evidence:
+          tailOutput.trim().slice(0, 500) ||
+          `Tern ${agentKind} completed in session ${sessionName}`,
         nextActions: [],
       });
     }
@@ -480,19 +904,18 @@ export class TernAgentWorker implements WorkerRunner {
           : `${agentKind} session "${sessionName}" exited with status ${exitCode ?? "unknown"}`);
     const evidence = [reason, tailOutput.trim()].filter(Boolean).join("\n").slice(0, 1_000);
 
-    return WorkerDoneReceiptSchema.parse({
-      taskId: spec.taskId,
-      workerKind: this.kind,
-      status: "failed",
+    return this.finalizeReceipt({
+      spec,
+      ctx,
+      agentKind,
+      workdir,
+      worktreePath,
+      worktreeBranch,
+      worktreeBaseRef,
+      herdrReceiptFields,
+      passed: false,
       summary: `${agentKind} execution failed: ${reason}`,
-      artifacts: [],
-      verification: {
-        passed: false,
-        evidence,
-      },
-      fileTrails,
-      ...(worktreeSummary ? { worktree: worktreeSummary } : {}),
-      ...herdrReceiptFields,
+      evidence,
       nextActions: [`Check Tern session ${sessionName} and retry.`],
     });
   }
