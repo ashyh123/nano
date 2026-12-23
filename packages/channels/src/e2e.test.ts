@@ -24,6 +24,9 @@ import {
 } from "./cli.js";
 import { createDaemonRuntime } from "./daemon.js";
 import { formatLayeredCard } from "./formatter.js";
+import type { PopupDisplayRequest, PopupDisplayResult, PopupRunner } from "./macos-popup.js";
+
+const testSocketDir = process.env.PA_TEST_SOCKET_DIR ?? "/tmp";
 
 describe("End-to-End Pipeline (CLI/Router -> T2 Socket -> SednaWorker -> handOff -> L1/L2/L3)", () => {
   const tempDirs: string[] = [];
@@ -58,7 +61,7 @@ describe("End-to-End Pipeline (CLI/Router -> T2 Socket -> SednaWorker -> handOff
     fs.writeFileSync(path.join(l0Dir, "rules.md"), "# Rules\nVerify all receipts.", "utf8");
 
     const dbPath = path.join(tmpDir, "memory.db");
-    const sockPath = path.join("/tmp", `pa-e2e-${process.pid}-${Date.now()}.sock`);
+    const sockPath = path.join(testSocketDir, `pa-e2e-${process.pid}-${Date.now()}.sock`);
     const memory = new MemoryStore({ l0Dir, dbPath });
 
     // Seed L1 slot
@@ -227,7 +230,7 @@ describe("End-to-End Pipeline (CLI/Router -> T2 Socket -> SednaWorker -> handOff
     fs.writeFileSync(path.join(l0Dir, "rules.md"), "# Rules\nKeep L0 safe.", "utf8");
 
     const outputs: string[] = [];
-    const sockPath = path.join("/tmp", `pa-cli-e2e-${process.pid}-${Date.now()}.sock`);
+    const sockPath = path.join(testSocketDir, `pa-cli-e2e-${process.pid}-${Date.now()}.sock`);
 
     const runtime = await createCliRuntime({
       dataDir,
@@ -329,7 +332,7 @@ describe("End-to-End Pipeline (CLI/Router -> T2 Socket -> SednaWorker -> handOff
     seedMem.close();
 
     const outputs: string[] = [];
-    const sockPath = path.join("/tmp", `pa-cli-catchup-${process.pid}-${Date.now()}.sock`);
+    const sockPath = path.join(testSocketDir, `pa-cli-catchup-${process.pid}-${Date.now()}.sock`);
 
     const runtime = await createCliRuntime({
       dataDir,
@@ -377,7 +380,7 @@ describe("End-to-End Pipeline (CLI/Router -> T2 Socket -> SednaWorker -> handOff
     fs.writeFileSync(path.join(l0Dir, "rules.md"), "# Rules\nKeep L0 safe.", "utf8");
 
     const webhookSecret = crypto.randomBytes(24).toString("hex");
-    const sockPath = path.join("/tmp", `pa-daemon-e2e-${process.pid}-${Date.now()}.sock`);
+    const sockPath = path.join(testSocketDir, `pa-daemon-e2e-${process.pid}-${Date.now()}.sock`);
     const emittedCards: LayeredCard[] = [];
 
     const runtime = await createDaemonRuntime({
@@ -503,7 +506,7 @@ describe("End-to-End Pipeline (CLI/Router -> T2 Socket -> SednaWorker -> handOff
     fs.writeFileSync(path.join(l0Dir, "rules.md"), "# Rules\nKeep L0 safe.", "utf8");
 
     const outputs: string[] = [];
-    const sockPath = path.join("/tmp", `pa-cli-comms-${process.pid}-${Date.now()}.sock`);
+    const sockPath = path.join(testSocketDir, `pa-cli-comms-${process.pid}-${Date.now()}.sock`);
 
     const runtime = await createCliRuntime({
       dataDir,
@@ -672,7 +675,7 @@ describe("End-to-End Pipeline (CLI/Router -> T2 Socket -> SednaWorker -> handOff
     fs.writeFileSync(path.join(l0Dir, "profile.md"), "# Profile\nOwner: Test", "utf8");
     fs.writeFileSync(path.join(l0Dir, "rules.md"), "# Rules\nKeep L0 safe.", "utf8");
 
-    const sockPath = path.join("/tmp", `pa-daemon-comms-${process.pid}-${Date.now()}.sock`);
+    const sockPath = path.join(testSocketDir, `pa-daemon-comms-${process.pid}-${Date.now()}.sock`);
     const emittedCards: LayeredCard[] = [];
     const imSentBodies: string[] = [];
     const mockFetch: typeof fetch = async (_input, init) => {
@@ -856,7 +859,7 @@ describe("End-to-End Pipeline (CLI/Router -> T2 Socket -> SednaWorker -> handOff
     fs.writeFileSync(path.join(l0Dir, "rules.md"), "# Rules\nKeep L0 safe.", "utf8");
 
     const outputs: string[] = [];
-    const sockPath = path.join("/tmp", `pa-cli-headless-${process.pid}-${Date.now()}.sock`);
+    const sockPath = path.join(testSocketDir, `pa-cli-headless-${process.pid}-${Date.now()}.sock`);
 
     const runtime = await createCliRuntime({
       dataDir,
@@ -908,7 +911,10 @@ describe("End-to-End Pipeline (CLI/Router -> T2 Socket -> SednaWorker -> handOff
     fs.writeFileSync(path.join(l0Dir, "rules.md"), "# Rules\nKeep L0 safe.", "utf8");
 
     const outputs: string[] = [];
-    const sockPath = path.join("/tmp", `pa-cli-dreamworker-${process.pid}-${Date.now()}.sock`);
+    const sockPath = path.join(
+      testSocketDir,
+      `pa-cli-dreamworker-${process.pid}-${Date.now()}.sock`,
+    );
     let emitProposal = false;
 
     const runtime = await createCliRuntime({
@@ -974,7 +980,7 @@ describe("End-to-End Pipeline (CLI/Router -> T2 Socket -> SednaWorker -> handOff
       );
       expect(runtime.memory.l1.slots.getSlot("dream_slot_clean")?.value).toBe("quiet");
       // Clean run stays calm: no L0 proposal card and no noisy Task Worker Done card
-      expect(outputs.some((o) => o.includes("Dreaming L0 Proposals Pending"))).toBe(false);
+      expect(outputs.some((o) => o.includes("Dreaming 审批 · 待确认"))).toBe(false);
       expect(outputs.some((o) => o.includes("Dreaming completed"))).toBe(false);
       expect(outputs.some((o) => o.includes("Dream run completed"))).toBe(false);
 
@@ -999,7 +1005,7 @@ describe("End-to-End Pipeline (CLI/Router -> T2 Socket -> SednaWorker -> handOff
       const secondRecord = await runtime.supervisor.waitForTask(secondTaskId);
       expect(secondRecord.status).toBe("completed");
       await waitForCondition(
-        () => outputs.some((o) => o.includes("Dreaming L0 Proposals Pending")),
+        () => outputs.some((o) => o.includes("Dreaming 审批 · 待确认 1 条 L0 提议")),
         "surfaced L0 proposal card",
       );
       expect(outputs.some((o) => o.includes("Always run biome check before completing."))).toBe(
@@ -1024,7 +1030,7 @@ describe("End-to-End Pipeline (CLI/Router -> T2 Socket -> SednaWorker -> handOff
     fs.writeFileSync(path.join(l0Dir, "rules.md"), "# Rules\nKeep L0 safe.", "utf8");
 
     const cliOutputs: string[] = [];
-    const cliSock = path.join("/tmp", `pa-cli-routes-${process.pid}-${Date.now()}.sock`);
+    const cliSock = path.join(testSocketDir, `pa-cli-routes-${process.pid}-${Date.now()}.sock`);
     const cliRuntime = await createCliRuntime({
       dataDir,
       socketPath: cliSock,
@@ -1034,7 +1040,10 @@ describe("End-to-End Pipeline (CLI/Router -> T2 Socket -> SednaWorker -> handOff
       output: (text) => cliOutputs.push(text),
     });
 
-    const daemonSock = path.join("/tmp", `pa-daemon-routes-${process.pid}-${Date.now()}.sock`);
+    const daemonSock = path.join(
+      testSocketDir,
+      `pa-daemon-routes-${process.pid}-${Date.now()}.sock`,
+    );
     const daemonRuntime = await createDaemonRuntime({
       dataDir,
       socketPath: daemonSock,
@@ -1116,7 +1125,7 @@ describe("End-to-End Pipeline (CLI/Router -> T2 Socket -> SednaWorker -> handOff
     fs.writeFileSync(path.join(l0Dir, "profile.md"), "# Profile\nOwner: Test", "utf8");
     fs.writeFileSync(path.join(l0Dir, "rules.md"), "# Rules\nKeep L0 safe.", "utf8");
 
-    const sockPath = path.join("/tmp", `pa-calm-${process.pid}-${Date.now()}.sock`);
+    const sockPath = path.join(testSocketDir, `pa-calm-${process.pid}-${Date.now()}.sock`);
     const emittedCards: LayeredCard[] = [];
     const imSentBodies: string[] = [];
     const mockFetch: typeof fetch = async (_input, init) => {
@@ -1254,7 +1263,7 @@ describe("End-to-End Pipeline (CLI/Router -> T2 Socket -> SednaWorker -> handOff
     fs.writeFileSync(path.join(l0Dir, "profile.md"), "# Profile\nOwner: Test", "utf8");
     fs.writeFileSync(path.join(l0Dir, "rules.md"), "# Rules\nKeep L0 safe.", "utf8");
 
-    const sockPath = path.join("/tmp", `pa-lifecycle-${process.pid}-${Date.now()}.sock`);
+    const sockPath = path.join(testSocketDir, `pa-lifecycle-${process.pid}-${Date.now()}.sock`);
     const outputs: string[] = [];
     const runtime = await createCliRuntime({
       dataDir,
@@ -1382,8 +1391,11 @@ describe("End-to-End Pipeline (CLI/Router -> T2 Socket -> SednaWorker -> handOff
     fs.writeFileSync(path.join(l0Dir, "rules.md"), "# Rules\nKeep L0 safe.", "utf8");
 
     const cliOutputs: string[] = [];
-    const cliSock = path.join("/tmp", `pa-b2-cli-${process.pid}-${Date.now()}.sock`);
-    const daemonSock = path.join("/tmp", `pa-b2-daemon-${process.pid}-${Date.now() + 1}.sock`);
+    const cliSock = path.join(testSocketDir, `pa-b2-cli-${process.pid}-${Date.now()}.sock`);
+    const daemonSock = path.join(
+      testSocketDir,
+      `pa-b2-daemon-${process.pid}-${Date.now() + 1}.sock`,
+    );
     const imSentBodies: string[] = [];
     const emittedCards: LayeredCard[] = [];
     const mockFetch: typeof fetch = async (_input, init) => {
@@ -1668,7 +1680,10 @@ describe("End-to-End Pipeline (CLI/Router -> T2 Socket -> SednaWorker -> handOff
     fs.writeFileSync(path.join(l0Dir, "profile.md"), "# Profile\nOwner: Test", "utf8");
     fs.writeFileSync(path.join(l0Dir, "rules.md"), "# Rules\nKeep L0 safe.", "utf8");
 
-    const daemonSock = path.join("/tmp", `pa-parity-daemon-${process.pid}-${Date.now()}.sock`);
+    const daemonSock = path.join(
+      testSocketDir,
+      `pa-parity-daemon-${process.pid}-${Date.now()}.sock`,
+    );
     const daemonRuntime = await createDaemonRuntime({
       dataDir,
       socketPath: daemonSock,
@@ -1817,7 +1832,7 @@ describe("End-to-End Pipeline (CLI/Router -> T2 Socket -> SednaWorker -> handOff
     fs.writeFileSync(path.join(cliL0, "profile.md"), "# Profile\nTest", "utf8");
     fs.writeFileSync(path.join(cliL0, "rules.md"), "# Rules\nTest", "utf8");
 
-    const cliSock = path.join("/tmp", `pa-cli-stream-${process.pid}-${Date.now()}.sock`);
+    const cliSock = path.join(testSocketDir, `pa-cli-stream-${process.pid}-${Date.now()}.sock`);
     const cliOutputs: string[] = [];
     const cliProgress: ProgressEvent[] = [];
 
@@ -1874,7 +1889,10 @@ describe("End-to-End Pipeline (CLI/Router -> T2 Socket -> SednaWorker -> handOff
     fs.writeFileSync(path.join(daemonL0, "profile.md"), "# Profile\nTest", "utf8");
     fs.writeFileSync(path.join(daemonL0, "rules.md"), "# Rules\nTest", "utf8");
 
-    const daemonSock = path.join("/tmp", `pa-daemon-stream-${process.pid}-${Date.now()}.sock`);
+    const daemonSock = path.join(
+      testSocketDir,
+      `pa-daemon-stream-${process.pid}-${Date.now()}.sock`,
+    );
     const feishuPosts: Array<Record<string, unknown>> = [];
     const feishuPatches: Array<{ url: string; body: Record<string, unknown> }> = [];
     const mockFetch: typeof fetch = async (input, init) => {
@@ -1994,7 +2012,7 @@ describe("End-to-End Pipeline (CLI/Router -> T2 Socket -> SednaWorker -> handOff
     fs.writeFileSync(path.join(l0Dir, "profile.md"), "# Profile\nOwner: Test", "utf8");
     fs.writeFileSync(path.join(l0Dir, "rules.md"), "# Rules\nKeep L0 safe.", "utf8");
 
-    const sockPath = path.join("/tmp", `pa-dialogue-${process.pid}-${Date.now()}.sock`);
+    const sockPath = path.join(testSocketDir, `pa-dialogue-${process.pid}-${Date.now()}.sock`);
     const seenPrompts: string[] = [];
     const backend: RouterModelBackend = {
       async runTurn(ctx) {
@@ -2175,7 +2193,7 @@ describe("End-to-End Pipeline (CLI/Router -> T2 Socket -> SednaWorker -> handOff
     // 2. CLI without repoRoot returns friendly message on /worktrees prune
     const noRepoDataDir = path.join(tmpDir, "cli-no-repo-data");
     const noRepoOutputs: string[] = [];
-    const noRepoSock = path.join("/tmp", `pa-wt-norepo-${process.pid}-${Date.now()}.sock`);
+    const noRepoSock = path.join(testSocketDir, `pa-wt-norepo-${process.pid}-${Date.now()}.sock`);
     const noRepoCli = await createCliRuntime({
       dataDir: noRepoDataDir,
       socketPath: noRepoSock,
@@ -2211,7 +2229,7 @@ describe("End-to-End Pipeline (CLI/Router -> T2 Socket -> SednaWorker -> handOff
     const daemonLogs: string[] = [];
     const feishuPosts: Array<Record<string, unknown>> = [];
     const feishuPatches: Array<{ url: string; body: Record<string, unknown> }> = [];
-    const daemonSock = path.join("/tmp", `pa-wt-daemon-${process.pid}-${Date.now()}.sock`);
+    const daemonSock = path.join(testSocketDir, `pa-wt-daemon-${process.pid}-${Date.now()}.sock`);
 
     const mockFetch: typeof fetch = async (input, init) => {
       const url = String(input);
@@ -2456,7 +2474,7 @@ describe("End-to-End Pipeline (CLI/Router -> T2 Socket -> SednaWorker -> handOff
     // 5. CLI /dispatch + /discard + repeated /discard idempotency + /merge --strategy=squash
     const cliDataDir = path.join(tmpDir, "cli-data");
     const cliOutputs: string[] = [];
-    const cliSock = path.join("/tmp", `pa-wt-cli-${process.pid}-${Date.now()}.sock`);
+    const cliSock = path.join(testSocketDir, `pa-wt-cli-${process.pid}-${Date.now()}.sock`);
     const cli = await createCliRuntime({
       dataDir: cliDataDir,
       socketPath: cliSock,
@@ -2522,6 +2540,421 @@ describe("End-to-End Pipeline (CLI/Router -> T2 Socket -> SednaWorker -> handOff
       await cli.close();
       if (fs.existsSync(cliSock)) {
         fs.rmSync(cliSock, { force: true });
+      }
+    }
+  });
+
+  it("handles /remind & /reminders end-to-end with non-blocking popup, snooze/del, single-fire one-shot, and clean abort on shutdown", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pa-rem-e2e-"));
+    tempDirs.push(tmpDir);
+
+    const dataDir = path.join(tmpDir, "data");
+    const l0Dir = path.join(dataDir, "l0");
+    fs.mkdirSync(l0Dir, { recursive: true });
+    fs.writeFileSync(path.join(l0Dir, "identity.md"), "# Identity\nReminder E2E", "utf8");
+    fs.writeFileSync(path.join(l0Dir, "profile.md"), "# Profile\nOwner: Test", "utf8");
+    fs.writeFileSync(path.join(l0Dir, "rules.md"), "# Rules\nKeep L0 safe.", "utf8");
+
+    const popupCalls: PopupDisplayRequest[] = [];
+    let popupSignal: AbortSignal | undefined;
+    let resolvePopup!: (res: PopupDisplayResult) => void;
+    const pendingPopup = new Promise<PopupDisplayResult>((resolve) => {
+      resolvePopup = resolve;
+    });
+
+    const mockPopupRunner: PopupRunner = {
+      show: (req, signal) => {
+        popupCalls.push(req);
+        popupSignal = signal;
+        return pendingPopup;
+      },
+    };
+
+    const emittedCards: LayeredCard[] = [];
+    const daemonSock = path.join(testSocketDir, `pa-rem-daemon-${process.pid}-${Date.now()}.sock`);
+    const daemon = await createDaemonRuntime({
+      dataDir,
+      socketPath: daemonSock,
+      startImAdapters: false,
+      enableDreamScheduler: false,
+      enableCronScheduler: false,
+      popupRunner: mockPopupRunner,
+      onCard: (card) => emittedCards.push(card),
+    });
+
+    const sendDaemon = async (text: string): Promise<LayeredCard[]> => {
+      const replies: LayeredCard[] = [];
+      await daemon.handleInboundMessage(
+        {
+          id: crypto.randomUUID(),
+          channel: "feishu",
+          senderId: "ou_rem",
+          text,
+          sessionId: "feishu:oc_rem_chat",
+          receivedAt: new Date().toISOString(),
+        },
+        async (card) => {
+          replies.push(card);
+        },
+      );
+      return replies;
+    };
+
+    try {
+      // 1. /remind 10m 喝水
+      const addReplies = await sendDaemon("/remind 10m 喝水");
+      expect(addReplies).toHaveLength(1);
+      expect(addReplies[0]?.title).toBe("已设置提醒");
+      const createdId = /ID：(\S+)/.exec(addReplies[0]?.body ?? "")?.[1] ?? "";
+      expect(createdId).toBeTruthy();
+
+      // 2. /reminders lists the scheduled reminder
+      const listReplies = await sendDaemon("/reminders");
+      expect(listReplies[0]?.body).toContain("喝水");
+      expect(listReplies[0]?.body).toContain(createdId);
+
+      // 3. Advance past due time -> tick() returns immediately without awaiting popup
+      const futureDue = new Date(Date.now() + 15 * 60_000);
+      const firstTick = await daemon.cronScheduler.tick(futureDue);
+      expect(firstTick).toHaveLength(1);
+      expect(firstTick[0]?.status).toBe("completed");
+      expect(popupCalls).toHaveLength(1);
+      expect(popupCalls[0]?.message).toBe("喝水");
+      expect(popupSignal?.aborted).toBe(false);
+
+      const reminderCard = emittedCards.find((c) => c.title === "⏰ Nano 提醒");
+      expect(reminderCard).toBeDefined();
+      expect(reminderCard?.actions).toEqual([
+        {
+          id: `snooze-${createdId}`,
+          label: "延后 5 分钟",
+          command: `/remind snooze ${createdId} 5`,
+        },
+      ]);
+
+      // 4. One-shot auto-disabled: subsequent tick MUST NOT re-fire
+      const secondTick = await daemon.cronScheduler.tick(new Date(futureDue.getTime() + 60_000));
+      expect(secondTick).toHaveLength(0);
+      expect(popupCalls).toHaveLength(1);
+
+      expect((await sendDaemon("/reminders"))[0]?.body).toContain("暂无待触发提醒");
+      expect((await sendDaemon("/reminders --all"))[0]?.body).toContain(createdId);
+
+      // 5. Feishu interactive button command: /remind snooze <id> 15
+      const snoozeReplies = await sendDaemon(`/remind snooze ${createdId} 15`);
+      expect(snoozeReplies[0]?.title).toBe("已延后提醒 (15 分钟后)");
+      const snoozedId = /ID：(\S+)/.exec(snoozeReplies[0]?.body ?? "")?.[1] ?? "";
+      expect(snoozedId).toBeTruthy();
+
+      // 6. Delete snoozed reminder
+      const delReplies = await sendDaemon(`/remind del ${snoozedId}`);
+      expect(delReplies[0]?.title).toBe("已取消提醒");
+    } finally {
+      // 7. Shutdown cleanly aborts the still-pending popup
+      await daemon.stop();
+      expect(popupSignal?.aborted).toBe(true);
+      resolvePopup({ shown: false, action: "failed", error: "Popup aborted" });
+      await daemon.reminderService.waitForPending();
+      if (fs.existsSync(daemonSock)) {
+        fs.rmSync(daemonSock, { force: true });
+      }
+    }
+
+    // 8. CLI parity: /remind, /reminders, /remind del
+    const cliDataDir = path.join(tmpDir, "cli-data");
+    const cliOutputs: string[] = [];
+    const cliSock = path.join(testSocketDir, `pa-rem-cli-${process.pid}-${Date.now()}.sock`);
+    const cli = await createCliRuntime({
+      dataDir: cliDataDir,
+      socketPath: cliSock,
+      color: false,
+      enableDreamScheduler: false,
+      enableCronScheduler: false,
+      popupRunner: {
+        show: async () => ({ shown: true, action: "dismissed" }),
+      },
+      output: (text) => cliOutputs.push(text),
+    });
+
+    try {
+      expect(await cli.handleLine("/remind 10m 伸懒腰")).toBe(true);
+      expect(cliOutputs.at(-1)).toContain("已设置提醒");
+      const cliId = /ID：(\S+)/.exec(cliOutputs.at(-1) ?? "")?.[1] ?? "";
+      expect(cliId).toBeTruthy();
+
+      expect(await cli.handleLine("/reminders")).toBe(true);
+      expect(cliOutputs.at(-1)).toContain("伸懒腰");
+
+      expect(await cli.handleLine(`/remind del ${cliId}`)).toBe(true);
+      expect(cliOutputs.at(-1)).toContain("已取消提醒");
+    } finally {
+      await cli.close();
+      if (fs.existsSync(cliSock)) {
+        fs.rmSync(cliSock, { force: true });
+      }
+    }
+  });
+
+  it("handles /tern and /herdr alias cleanly in both daemon and CLI runtimes", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pa-tern-e2e-"));
+    tempDirs.push(tmpDir);
+
+    const daemonDataDir = path.join(tmpDir, "daemon-data");
+    const daemonL0 = path.join(daemonDataDir, "l0");
+    fs.mkdirSync(daemonL0, { recursive: true });
+    fs.writeFileSync(path.join(daemonL0, "identity.md"), "# Identity\nTern E2E", "utf8");
+    fs.writeFileSync(path.join(daemonL0, "profile.md"), "# Profile\nOwner: Test", "utf8");
+    fs.writeFileSync(path.join(daemonL0, "rules.md"), "# Rules\nKeep L0 safe.", "utf8");
+
+    const daemonSock = path.join(testSocketDir, `pa-tern-daemon-${process.pid}-${Date.now()}.sock`);
+    const daemon = await createDaemonRuntime({
+      dataDir: daemonDataDir,
+      socketPath: daemonSock,
+      startImAdapters: false,
+      enableDreamScheduler: false,
+      enableCronScheduler: false,
+    });
+
+    const sendDaemon = async (text: string): Promise<LayeredCard[]> => {
+      const replies: LayeredCard[] = [];
+      await daemon.handleInboundMessage(
+        {
+          id: crypto.randomUUID(),
+          channel: "feishu",
+          senderId: "ou_tern",
+          text,
+          sessionId: "feishu:oc_tern_chat",
+          receivedAt: new Date().toISOString(),
+        },
+        async (card) => {
+          replies.push(card);
+        },
+      );
+      return replies;
+    };
+
+    try {
+      for (const cmd of ["/tern", "/herdr"]) {
+        const replies = await sendDaemon(cmd);
+        expect(replies).toHaveLength(1);
+        expect(replies[0]?.kind).toBe("system");
+        expect(replies[0]?.title).toBe("Tern Status");
+        expect(replies[0]?.body).toMatch(/Tern Daemon Available: (true|false)/);
+        expect(replies[0]?.body).toContain("Installed CLIs:");
+        expect(replies[0]?.body).toContain("Overflow Pool:");
+      }
+    } finally {
+      await daemon.stop();
+      if (fs.existsSync(daemonSock)) {
+        fs.rmSync(daemonSock, { force: true });
+      }
+    }
+
+    const cliDataDir = path.join(tmpDir, "cli-data");
+    const cliOutputs: string[] = [];
+    const cliSock = path.join(testSocketDir, `pa-tern-cli-${process.pid}-${Date.now()}.sock`);
+    const cli = await createCliRuntime({
+      dataDir: cliDataDir,
+      socketPath: cliSock,
+      color: false,
+      enableDreamScheduler: false,
+      enableCronScheduler: false,
+      output: (text) => cliOutputs.push(text),
+    });
+
+    try {
+      for (const cmd of ["/tern", "/herdr"]) {
+        expect(await cli.handleLine(cmd)).toBe(true);
+        const out = cliOutputs.at(-1) ?? "";
+        expect(out).toContain("Tern Status");
+        expect(out).toMatch(/Tern Daemon Available: (true|false)/);
+        expect(out).toContain("Installed CLIs:");
+        expect(out).toContain("Overflow Pool:");
+      }
+    } finally {
+      await cli.close();
+      if (fs.existsSync(cliSock)) {
+        fs.rmSync(cliSock, { force: true });
+      }
+    }
+  });
+
+  it("handles /doctor in daemon and CLI without leaking secrets", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pa-doctor-e2e-"));
+    tempDirs.push(tmpDir);
+
+    const sentinelSecret = "sk-doctor-super-secret-value-never-leak";
+    const prevGeminiKey = process.env.GEMINI_API_KEY;
+    const prevDeepSeekKey = process.env.DEEPSEEK_API_KEY;
+    const prevFallbackModels = process.env.PA_FALLBACK_MODELS;
+    process.env.GEMINI_API_KEY = sentinelSecret;
+    delete process.env.DEEPSEEK_API_KEY;
+    process.env.PA_FALLBACK_MODELS = "google/gemini-4-hydrogen";
+
+    const daemonDataDir = path.join(tmpDir, "daemon-data");
+    const daemonL0 = path.join(daemonDataDir, "l0");
+    fs.mkdirSync(daemonL0, { recursive: true });
+    fs.writeFileSync(path.join(daemonL0, "identity.md"), "# Identity\nDoctor E2E", "utf8");
+    fs.writeFileSync(path.join(daemonL0, "profile.md"), "# Profile\nOwner: Test", "utf8");
+    fs.writeFileSync(path.join(daemonL0, "rules.md"), "# Rules\nKeep L0 safe.", "utf8");
+
+    const daemonSock = path.join(testSocketDir, `pa-doctor-d-${process.pid}-${Date.now()}.sock`);
+    const daemon = await createDaemonRuntime({
+      dataDir: daemonDataDir,
+      socketPath: daemonSock,
+      startImAdapters: false,
+      enableDreamScheduler: false,
+      enableCronScheduler: false,
+      feishu: {
+        appId: "cli_doctor_test",
+        appSecret: sentinelSecret,
+        connectionMode: "websocket",
+      },
+    });
+
+    const cliDataDir = path.join(tmpDir, "cli-data");
+    const cliOutputs: string[] = [];
+    const cliSock = path.join(testSocketDir, `pa-doctor-c-${process.pid}-${Date.now()}.sock`);
+    const cli = await createCliRuntime({
+      dataDir: cliDataDir,
+      socketPath: cliSock,
+      color: false,
+      enableDreamScheduler: false,
+      enableCronScheduler: false,
+      output: (text) => cliOutputs.push(text),
+    });
+
+    try {
+      const daemonReplies: LayeredCard[] = [];
+      await daemon.handleInboundMessage(
+        {
+          id: crypto.randomUUID(),
+          channel: "feishu",
+          senderId: "ou_doc",
+          text: "/doctor",
+          sessionId: "feishu:oc_doc_chat",
+          receivedAt: new Date().toISOString(),
+        },
+        async (card) => {
+          daemonReplies.push(card);
+        },
+      );
+
+      expect(daemonReplies).toHaveLength(1);
+      const daemonCard = daemonReplies[0];
+      expect(daemonCard?.kind).toBe("system");
+      expect(daemonCard?.title).toBe("Nano 健康自检 (/doctor)");
+      const daemonBody = daemonCard?.body ?? "";
+      expect(daemonBody).toContain("**LLM 模型**");
+      expect(daemonBody).toContain("GEMINI_API_KEY");
+      expect(daemonBody).toContain("Fallback: google/gemini-4-hydrogen");
+      expect(daemonBody).toContain("**飞书连接**");
+      expect(daemonBody).toContain("模式: websocket");
+      expect(daemonBody).toContain("**Tern / Herdr**");
+      expect(daemonBody).toContain("**Obelisk 账本**");
+      expect(daemonBody).toContain("**任务状态**");
+      expect(daemonBody).toContain("**Worktrees**");
+      expect(daemonBody).toContain("**定时与记忆**");
+      expect(daemonBody).not.toContain(sentinelSecret);
+
+      expect(await cli.handleLine("/doctor")).toBe(true);
+      const cliOut = cliOutputs.at(-1) ?? "";
+      expect(cliOut).toContain("Nano 健康自检 (/doctor)");
+      expect(cliOut).toContain("LLM 模型");
+      expect(cliOut).toContain("GEMINI_API_KEY");
+      expect(cliOut).toContain("飞书连接");
+      expect(cliOut).toContain("未启用");
+      expect(cliOut).toContain("Tern / Herdr");
+      expect(cliOut).toContain("Obelisk 账本");
+      expect(cliOut).toContain("任务状态");
+      expect(cliOut).toContain("Worktrees");
+      expect(cliOut).toContain("定时与记忆");
+      expect(cliOut).not.toContain(sentinelSecret);
+    } finally {
+      if (prevGeminiKey === undefined) delete process.env.GEMINI_API_KEY;
+      else process.env.GEMINI_API_KEY = prevGeminiKey;
+      if (prevDeepSeekKey === undefined) delete process.env.DEEPSEEK_API_KEY;
+      else process.env.DEEPSEEK_API_KEY = prevDeepSeekKey;
+      if (prevFallbackModels === undefined) delete process.env.PA_FALLBACK_MODELS;
+      else process.env.PA_FALLBACK_MODELS = prevFallbackModels;
+      await daemon.stop();
+      await cli.close();
+      if (fs.existsSync(daemonSock)) fs.rmSync(daemonSock, { force: true });
+      if (fs.existsSync(cliSock)) fs.rmSync(cliSock, { force: true });
+    }
+  });
+
+  it("surfaces a Dreaming report card on a routine completed run when alwaysSurfaceDreamCard is true", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pa-dream-surface-e2e-"));
+    tempDirs.push(tmpDir);
+
+    const dataDir = path.join(tmpDir, "data");
+    const l0Dir = path.join(dataDir, "l0");
+    fs.mkdirSync(l0Dir, { recursive: true });
+    fs.writeFileSync(path.join(l0Dir, "identity.md"), "# Identity\nDream Surface E2E", "utf8");
+    fs.writeFileSync(path.join(l0Dir, "profile.md"), "# Profile\nOwner: Test", "utf8");
+    fs.writeFileSync(path.join(l0Dir, "rules.md"), "# Rules\nKeep L0 safe.", "utf8");
+
+    const sockPath = path.join(testSocketDir, `pa-dream-surf-${process.pid}-${Date.now()}.sock`);
+    const emittedCards: LayeredCard[] = [];
+    const imBodies: string[] = [];
+
+    const daemon = await createDaemonRuntime({
+      dataDir,
+      socketPath: sockPath,
+      startImAdapters: false,
+      enableDreamScheduler: false,
+      alwaysSurfaceDreamCard: true,
+      enableCronScheduler: false,
+      telegram: {
+        botToken: "test-dream-token",
+        defaultChatId: "99999",
+        fetchImpl: async (_input, init) => {
+          imBodies.push(typeof init?.body === "string" ? init.body : "");
+          return new Response(JSON.stringify({ ok: true, result: { message_id: 1 } }), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          });
+        },
+      },
+      onCard: (card) => emittedCards.push(card),
+      dreamGenerator: async () => ({
+        upsertSlots: [],
+        deleteSlots: [],
+        upsertTopics: [],
+        archiveTopics: [],
+        pruneNarrativeIds: [],
+        l0Proposals: [],
+      }),
+    });
+
+    try {
+      daemon.memory.l1.narratives.append("Routine daily note", ["ops"], 1.0);
+      const record = await daemon.memory.dream.run({
+        triggerMode: "manual",
+        force: true,
+        generator: async () => ({
+          upsertSlots: [],
+          deleteSlots: [],
+          upsertTopics: [],
+          archiveTopics: [],
+          pruneNarrativeIds: [],
+          l0Proposals: [],
+        }),
+      });
+      expect(record.status).toBe("completed");
+      expect(record.error).toBeUndefined();
+
+      const res = daemon.router.notifyDreamCompleted(record);
+      expect(res.shouldSurface).toBe(true);
+      expect(res.card).toBeDefined();
+      expect(res.card?.kind).toBe("memory");
+      expect(res.card?.title).toBe("Dreaming 记忆整理报告");
+      expect(emittedCards.some((c) => c.id === res.card?.id)).toBe(true);
+    } finally {
+      await daemon.stop();
+      if (fs.existsSync(sockPath)) {
+        fs.rmSync(sockPath, { force: true });
       }
     }
   });

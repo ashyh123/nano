@@ -213,6 +213,17 @@ export type FeishuWsClientFactory = (params: {
   loggerLevel: LoggerLevel;
 }) => FeishuWsClientLike;
 
+export interface FeishuWsHealth {
+  mode: FeishuConnectionMode;
+  state: "idle" | "connected" | "reconnecting" | "error" | "stopped";
+  wsErrorCount: number;
+  consecutiveErrors: number;
+  reconnectCount: number;
+  lastError?: string;
+  lastErrorAt?: string;
+  lastInboundAt?: string;
+}
+
 export interface FeishuAdapterOptions {
   config: FeishuAdapterConfig;
   fetchImpl?: typeof fetch;
@@ -224,6 +235,7 @@ export interface FeishuAdapterOptions {
   dialogueCardMode?: boolean;
   replyInThreadMode?: FeishuReplyInThreadMode;
   wsClientFactory?: FeishuWsClientFactory;
+  wsReconnectWatchdogMs?: number;
   onError?: (context: string, err: unknown) => void;
   logger?: (message: string) => void;
 }
@@ -756,6 +768,7 @@ export class FeishuAdapter implements ChannelAdapter {
   private readonly dialogueCardMode?: boolean;
   private readonly replyInThreadMode: FeishuReplyInThreadMode;
   private readonly wsClientFactory?: FeishuWsClientFactory;
+  private readonly wsReconnectWatchdogMs: number;
   private readonly onError?: (context: string, err: unknown) => void;
   private readonly logger?: (message: string) => void;
   private readonly handlers: ChannelMessageHandler[] = [];
@@ -768,6 +781,16 @@ export class FeishuAdapter implements ChannelAdapter {
   private inFlightTokenPromise: Promise<string> | null = null;
   private lastReceiveId: string | undefined;
   private wsClient: FeishuWsClientLike | null = null;
+  private eventDispatcher: EventDispatcher | null = null;
+  private wsWatchdogTimer: ReturnType<typeof setInterval> | null = null;
+  private wsState: FeishuWsHealth["state"] = "idle";
+  private wsErrorCount = 0;
+  private consecutiveErrors = 0;
+  private reconnectCount = 0;
+  private lastError?: string;
+  private lastErrorAt?: string;
+  private lastInboundAt?: string;
+  private reconnectInFlight = false;
   private running = false;
 
   constructor(options: FeishuAdapterOptions) {
@@ -783,12 +806,31 @@ export class FeishuAdapter implements ChannelAdapter {
     this.replyInThreadMode =
       options.replyInThreadMode ?? parseReplyInThreadMode(process.env.PA_FEISHU_REPLY_IN_THREAD);
     this.wsClientFactory = options.wsClientFactory;
+    this.wsReconnectWatchdogMs =
+      options.wsReconnectWatchdogMs !== undefined
+        ? Math.max(0, options.wsReconnectWatchdogMs)
+        : this.connectionMode === "websocket" && !this.wsClientFactory
+          ? 60_000
+          : 0;
     this.onError = options.onError;
     this.logger = options.logger;
   }
 
   getConnectionMode(): FeishuConnectionMode {
     return this.connectionMode;
+  }
+
+  getHealth(): FeishuWsHealth {
+    return {
+      mode: this.connectionMode,
+      state: this.wsState,
+      wsErrorCount: this.wsErrorCount,
+      consecutiveErrors: this.consecutiveErrors,
+      reconnectCount: this.reconnectCount,
+      ...(this.lastError !== undefined ? { lastError: this.lastError } : {}),
+      ...(this.lastErrorAt !== undefined ? { lastErrorAt: this.lastErrorAt } : {}),
+      ...(this.lastInboundAt !== undefined ? { lastInboundAt: this.lastInboundAt } : {}),
+    };
   }
 
   getWebhookPath(): string {
@@ -803,15 +845,7 @@ export class FeishuAdapter implements ChannelAdapter {
     this.handlers.push(handler);
   }
 
-  async start(): Promise<void> {
-    if (this.running) {
-      return;
-    }
-    this.running = true;
-    if (this.connectionMode === "webhook") {
-      return;
-    }
-
+  private createEventDispatcher(): EventDispatcher {
     const eventDispatcher = new EventDispatcher({
       ...(this.config.verificationToken
         ? { verificationToken: this.config.verificationToken }
@@ -841,36 +875,157 @@ export class FeishuAdapter implements ChannelAdapter {
         });
       },
     });
+    return eventDispatcher;
+  }
 
+  private async startWsClient(eventDispatcher: EventDispatcher): Promise<void> {
     const wsParams = {
       appId: this.config.appId,
       appSecret: this.config.appSecret,
       loggerLevel: LoggerLevel.error,
     };
     const wsClient = this.wsClientFactory ? this.wsClientFactory(wsParams) : new WSClient(wsParams);
-
     this.wsClient = wsClient;
     try {
       await wsClient.start({ eventDispatcher });
     } catch (err) {
+      if (this.wsClient === wsClient) {
+        this.wsClient = null;
+      }
+      throw err;
+    }
+  }
+
+  private async closeWsClient(client: FeishuWsClientLike | null): Promise<void> {
+    if (!client) {
+      return;
+    }
+    if (typeof client.close === "function") {
+      await client.close({ force: true });
+    } else if (typeof client.stop === "function") {
+      await client.stop();
+    }
+  }
+
+  private startWsWatchdog(): void {
+    this.clearWsWatchdog();
+    if (this.connectionMode !== "websocket" || this.wsReconnectWatchdogMs <= 0 || !this.running) {
+      return;
+    }
+    const timer = setInterval(() => {
+      if (this.running && !this.reconnectInFlight && this.consecutiveErrors >= 3) {
+        void this.reconnectWs();
+      }
+    }, this.wsReconnectWatchdogMs);
+    if (typeof timer.unref === "function") {
+      timer.unref();
+    }
+    this.wsWatchdogTimer = timer;
+  }
+
+  private clearWsWatchdog(): void {
+    if (this.wsWatchdogTimer !== null) {
+      clearInterval(this.wsWatchdogTimer);
+      this.wsWatchdogTimer = null;
+    }
+  }
+
+  private markWsInbound(): void {
+    this.lastInboundAt = new Date().toISOString();
+    this.consecutiveErrors = 0;
+    if (this.running) {
+      this.wsState = "connected";
+    }
+  }
+
+  async reconnectWs(): Promise<boolean> {
+    if (this.connectionMode !== "websocket" || !this.running || this.reconnectInFlight) {
+      return false;
+    }
+    this.reconnectInFlight = true;
+    this.wsState = "reconnecting";
+    const previousClient = this.wsClient;
+    this.wsClient = null;
+    try {
+      try {
+        await this.closeWsClient(previousClient);
+      } catch (err) {
+        this.logInfo(
+          `[feishu] reconnect close error: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+      if (!this.running) {
+        this.wsState = "stopped";
+        return false;
+      }
+      this.reconnectCount += 1;
+      const dispatcher = this.eventDispatcher ?? this.createEventDispatcher();
+      this.eventDispatcher = dispatcher;
+      await this.startWsClient(dispatcher);
+      if (!this.running) {
+        const createdClient = this.wsClient;
+        this.wsClient = null;
+        try {
+          await this.closeWsClient(createdClient);
+        } catch {
+          // Best-effort cleanup after concurrent stop().
+        }
+        this.wsState = "stopped";
+        return false;
+      }
+      this.wsState = "connected";
+      this.consecutiveErrors = 0;
+      return true;
+    } catch (err) {
+      const redacted = this.redactSecret(err instanceof Error ? err.message : String(err));
+      this.lastError = redacted;
+      this.lastErrorAt = new Date().toISOString();
+      if (this.running) {
+        this.wsState = "error";
+      }
+      this.onError?.("ws:reconnect", new Error(redacted));
+      return false;
+    } finally {
+      this.reconnectInFlight = false;
+    }
+  }
+
+  async start(): Promise<void> {
+    if (this.running) {
+      return;
+    }
+    this.running = true;
+    if (this.connectionMode === "webhook") {
+      return;
+    }
+
+    const eventDispatcher = this.createEventDispatcher();
+    this.eventDispatcher = eventDispatcher;
+
+    try {
+      await this.startWsClient(eventDispatcher);
+      this.wsState = "connected";
+      this.startWsWatchdog();
+    } catch (err) {
       this.wsClient = null;
       this.running = false;
-      const message = err instanceof Error ? err.message : String(err);
-      throw new Error(`Feishu WebSocket start failed: ${this.redactSecret(message)}`);
+      const message = this.redactSecret(err instanceof Error ? err.message : String(err));
+      this.wsState = "error";
+      this.wsErrorCount += 1;
+      this.consecutiveErrors += 1;
+      this.lastError = message;
+      this.lastErrorAt = new Date().toISOString();
+      throw new Error(`Feishu WebSocket start failed: ${message}`);
     }
   }
 
   async stop(): Promise<void> {
     this.running = false;
+    this.wsState = "stopped";
+    this.clearWsWatchdog();
     const client = this.wsClient;
     this.wsClient = null;
-    if (client) {
-      if (typeof client.close === "function") {
-        await client.close({ force: true });
-      } else if (typeof client.stop === "function") {
-        await client.stop();
-      }
-    }
+    await this.closeWsClient(client);
   }
 
   isRunning(): boolean {
@@ -1342,6 +1497,7 @@ export class FeishuAdapter implements ChannelAdapter {
   private async handleSdkReceiveMessage(payload: unknown): Promise<void> {
     const wrapped = FeishuReceiveMessageEventSchema.safeParse(payload);
     if (wrapped.success) {
+      this.markWsInbound();
       await this.handleReceiveMessageEvent({
         eventId: wrapped.data.header.event_id ?? undefined,
         eventType: wrapped.data.header.event_type,
@@ -1356,6 +1512,7 @@ export class FeishuAdapter implements ChannelAdapter {
       this.reportError("ws:parse_receive_message", flattened.error.message);
       return;
     }
+    this.markWsInbound();
     await this.handleReceiveMessageEvent({
       eventId: flattened.data.event_id ?? undefined,
       eventType: flattened.data.event_type ?? "im.message.receive_v1",
@@ -1367,6 +1524,7 @@ export class FeishuAdapter implements ChannelAdapter {
   private async handleSdkCardAction(payload: unknown): Promise<void> {
     const wrapped = FeishuCardActionV2Schema.safeParse(payload);
     if (wrapped.success) {
+      this.markWsInbound();
       const { header, event } = wrapped.data;
       await this.handleCardActionEvent({
         eventId: header.event_id,
@@ -1386,6 +1544,7 @@ export class FeishuAdapter implements ChannelAdapter {
       this.reportError("ws:parse_card_action", flattened.error.message);
       return;
     }
+    this.markWsInbound();
     const data = flattened.data;
     await this.handleCardActionEvent({
       eventId: data.event_id ?? undefined,
@@ -1609,11 +1768,21 @@ export class FeishuAdapter implements ChannelAdapter {
   }
 
   private reportError(context: string, err: unknown): void {
+    const raw = err instanceof Error ? err.message : String(err);
+    const redacted = this.redactSecret(raw);
+    if (context.startsWith("ws:")) {
+      this.wsErrorCount += 1;
+      this.consecutiveErrors += 1;
+      this.lastError = redacted;
+      this.lastErrorAt = new Date().toISOString();
+      if (this.wsState !== "stopped") {
+        this.wsState = "error";
+      }
+    }
     if (!this.onError) {
       return;
     }
-    const raw = err instanceof Error ? err.message : String(err);
-    this.onError(context, new Error(this.redactSecret(raw)));
+    this.onError(context, new Error(redacted));
   }
 
   private async formatHttpError(prefix: string, response: Response): Promise<Error> {

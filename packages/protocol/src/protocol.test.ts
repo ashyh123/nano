@@ -5,6 +5,7 @@ import {
   BlockEventSchema,
   CardImageSchema,
   CompletionReportSchema,
+  CronActionKindSchema,
   DurableTaskRecordSchema,
   DurableWaveRecordSchema,
   ExitEventSchema,
@@ -15,10 +16,15 @@ import {
   L2RollingRecapSchema,
   LayeredCardSchema,
   MemoryWriteBudgetConfigSchema,
+  PopupDisplayActionSchema,
+  PopupDisplayResultSchema,
+  PopupReminderDeliverySchema,
+  PopupReminderPayloadSchema,
   ProgressEventSchema,
   ProgressKindSchema,
   parseAgentRef,
   ReceiptWorktreeSummarySchema,
+  ReminderRecordSchema,
   RouteOutcomeSchema,
   RouteTypeSchema,
   RoutingRecordSchema,
@@ -1017,6 +1023,182 @@ describe("@pa/protocol", () => {
       LayeredCardSchema.parse({
         ...baseCard,
         images: [...fourImages, { imageKey: "img_v3_fifth" }],
+      }),
+    ).toThrow();
+  });
+
+  it("validates popup_reminder action kind, payload defaults, ReminderRecord, and PopupDisplayResult", () => {
+    expect(CronActionKindSchema.options).toEqual([
+      "router_prompt",
+      "worker_dispatch",
+      "heartbeat",
+      "popup_reminder",
+    ]);
+    expect(CronActionKindSchema.parse("popup_reminder")).toBe("popup_reminder");
+    expect(PopupReminderDeliverySchema.options).toEqual(["popup", "notification", "both"]);
+    expect(PopupDisplayActionSchema.options).toEqual([
+      "dismissed",
+      "snoozed",
+      "timed_out",
+      "notified",
+      "failed",
+    ]);
+
+    const defaultPayload = PopupReminderPayloadSchema.parse({
+      title: "Drink water",
+      message: "Take a quick break",
+    });
+    expect(defaultPayload).toEqual({
+      title: "Drink water",
+      message: "Take a quick break",
+      delivery: "popup",
+      snoozeMinutes: 5,
+      timeoutSeconds: 120,
+      syncFeishu: true,
+      oneShot: false,
+    });
+
+    const fullPayload = PopupReminderPayloadSchema.parse({
+      title: "Standup",
+      message: "Daily sync in 5 minutes",
+      sound: "Glass",
+      delivery: "both",
+      snoozeMinutes: 10,
+      timeoutSeconds: 60,
+      syncFeishu: false,
+      oneShot: true,
+    });
+    expect(fullPayload.sound).toBe("Glass");
+    expect(fullPayload.delivery).toBe("both");
+    expect(fullPayload.oneShot).toBe(true);
+
+    expect(() =>
+      PopupReminderPayloadSchema.parse({
+        title: "",
+        message: "body",
+      }),
+    ).toThrow();
+    expect(() =>
+      PopupReminderPayloadSchema.parse({
+        title: "title",
+        message: "body",
+        sound: "",
+      }),
+    ).toThrow();
+    expect(() =>
+      PopupReminderPayloadSchema.parse({
+        title: "title",
+        message: "body",
+        delivery: "sms",
+      }),
+    ).toThrow();
+    expect(() =>
+      PopupReminderPayloadSchema.parse({
+        title: "title",
+        message: "body",
+        snoozeMinutes: 0,
+      }),
+    ).toThrow();
+    expect(() =>
+      PopupReminderPayloadSchema.parse({
+        title: "title",
+        message: "body",
+        timeoutSeconds: -1,
+      }),
+    ).toThrow();
+    expect(() =>
+      PopupReminderPayloadSchema.parse({
+        title: "title",
+        message: "body",
+        snoozeMinutes: 1.5,
+      }),
+    ).toThrow();
+
+    const record = ReminderRecordSchema.parse({
+      id: "rem-1",
+      name: "reminder-standup",
+      title: "Standup",
+      message: "Join call",
+      scheduleExpr: "once:2026-12-22T09:00:00.000Z",
+      oneShot: true,
+      enabled: true,
+      nextRunAt: "2026-12-22T09:00:00.000Z",
+      lastRunAt: "2026-12-21T09:00:00.000Z",
+      lastStatus: "completed",
+      delivery: "both",
+      snoozeMinutes: 5,
+      syncFeishu: true,
+      createdAt: "2026-12-21T08:00:00.000Z",
+      updatedAt: "2026-12-21T08:00:00.000Z",
+    });
+    expect(record.oneShot).toBe(true);
+    expect(record.delivery).toBe("both");
+
+    const minimalRecord = ReminderRecordSchema.parse({
+      id: "rem-2",
+      name: "reminder-break",
+      title: "Break",
+      message: "Stretch",
+      scheduleExpr: "every:1h",
+      oneShot: false,
+      enabled: false,
+      delivery: "notification",
+      snoozeMinutes: 10,
+      syncFeishu: false,
+      createdAt: "2026-12-21T08:00:00.000Z",
+      updatedAt: "2026-12-21T08:00:00.000Z",
+    });
+    expect(minimalRecord.nextRunAt).toBeUndefined();
+    expect(minimalRecord.lastRunAt).toBeUndefined();
+    expect(minimalRecord.lastStatus).toBeUndefined();
+
+    expect(() =>
+      ReminderRecordSchema.parse({
+        ...minimalRecord,
+        snoozeMinutes: 0,
+      }),
+    ).toThrow();
+    expect(() =>
+      ReminderRecordSchema.parse({
+        ...minimalRecord,
+        delivery: "email",
+      }),
+    ).toThrow();
+
+    const dismissed = PopupDisplayResultSchema.parse({
+      shown: true,
+      action: "dismissed",
+      buttonClicked: "OK",
+    });
+    expect(dismissed.shown).toBe(true);
+    expect(dismissed.action).toBe("dismissed");
+
+    const snoozed = PopupDisplayResultSchema.parse({
+      shown: true,
+      action: "snoozed",
+      buttonClicked: "Snooze",
+      snoozeMinutes: 5,
+    });
+    expect(snoozed.snoozeMinutes).toBe(5);
+
+    const failed = PopupDisplayResultSchema.parse({
+      shown: false,
+      action: "failed",
+      error: "osascript exited 1",
+    });
+    expect(failed.error).toBe("osascript exited 1");
+
+    expect(() =>
+      PopupDisplayResultSchema.parse({
+        shown: true,
+        action: "ignored",
+      }),
+    ).toThrow();
+    expect(() =>
+      PopupDisplayResultSchema.parse({
+        shown: true,
+        action: "snoozed",
+        snoozeMinutes: 0,
       }),
     ).toThrow();
   });

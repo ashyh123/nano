@@ -15,6 +15,8 @@ import {
 } from "../feishu-adapter.js";
 import { extractMediaFromReceipt, TaskProgressTracker } from "../progress-tracker.js";
 
+const testSocketDir = process.env.PA_TEST_SOCKET_DIR ?? "/tmp";
+
 function jsonResponse(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), {
     status,
@@ -536,7 +538,7 @@ describe("P2 Feishu thread replies & fallback", () => {
 describe("P2 daemon thread routing, stale epoch filtering & agent:// refs", () => {
   it("routes progress card, block approval card, and completion callback to originating Feishu thread, and skips fallback on stale epoch null", async () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pa-p2-daemon-"));
-    const sockPath = path.join("/tmp", `pa-p2d-${process.pid}-${Date.now()}.sock`);
+    const sockPath = path.join(testSocketDir, `pa-p2d-${process.pid}-${Date.now()}.sock`);
     makeTmpL0Dir(tmpDir);
 
     const feishuCalls: Array<{ method: string; url: string; body: Record<string, unknown> }> = [];
@@ -793,7 +795,7 @@ describe("P2 daemon thread routing, stale epoch filtering & agent:// refs", () =
     expect(parseMergeCommand("/merge agent://")).toMatchObject({ ok: false });
 
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pa-p2-cli-"));
-    const sockPath = path.join("/tmp", `pa-p2c-${process.pid}-${Date.now()}.sock`);
+    const sockPath = path.join(testSocketDir, `pa-p2c-${process.pid}-${Date.now()}.sock`);
     makeTmpL0Dir(tmpDir);
     const outputs: string[] = [];
 

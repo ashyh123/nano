@@ -36,14 +36,14 @@ import {
   ThinRouter,
   type WorkerCompletionUpdate,
 } from "@pa/router";
-import { defaultSocketPath, HerdrAdapter, SocketBusClient, TaskSupervisor } from "@pa/supervisor";
+import { defaultSocketPath, SocketBusClient, TaskSupervisor, TernAdapter } from "@pa/supervisor";
 import {
   CuaWorker,
   DreamingWorker,
+  EgoBrowserWorker,
   HeadlessWorker,
-  HerdrAgentWorker,
   PiWorker,
-  SednaWorker,
+  TernAgentWorker,
 } from "@pa/workers";
 import { z } from "zod";
 import type {
@@ -52,6 +52,7 @@ import type {
   TelegramAdapterConfig,
 } from "./adapter.js";
 import {
+  buildDoctorCard,
   buildWorkerCompletionFallbackCard,
   buildWorkerCompletionUpdate,
   computeExitReason,
@@ -73,6 +74,7 @@ import {
   formatSettledInterruptedWavesCard,
   formatSlotsCard,
   formatTasksBody,
+  formatTernStatusBody,
   formatWorktreesBody,
   loadDotEnv,
   mapExitEventToRouteOutcome,
@@ -93,6 +95,7 @@ import {
   type FeishuWsClientFactory,
 } from "./feishu-adapter.js";
 import { extractMediaFromReceipt, TaskProgressTracker } from "./progress-tracker.js";
+import { type PopupRunner, ReminderService, runRemindCommand } from "./reminder-service.js";
 import { TelegramAdapter } from "./telegram-adapter.js";
 import { DEFAULT_WEBHOOK_HOST, SednaWebhookServer } from "./webhook-server.js";
 
@@ -149,12 +152,14 @@ export interface DaemonOptions {
   webhookPort?: number;
   webhookSecret?: string;
   enableDreamScheduler?: boolean;
+  alwaysSurfaceDreamCard?: boolean;
   enableCronScheduler?: boolean;
   enableWorkerCompletionCallback?: boolean;
   workerCompletionCoalesceMs?: number;
   routerBackend?: RouterModelBackend;
   startImAdapters?: boolean;
   cronPollIntervalMs?: number;
+  popupRunner?: PopupRunner;
   dreamGenerator?: DreamPatchGenerator;
   calmGuard?: CalmGuard;
   telegram?: DaemonTelegramOptions;
@@ -169,6 +174,7 @@ export interface DaemonRuntime {
   router: ThinRouter;
   dreamScheduler: DreamScheduler;
   cronScheduler: CronScheduler;
+  reminderService: ReminderService;
   webhookServer: SednaWebhookServer | null;
   webhookAddress: { host: string; port: number } | null;
   telegram: TelegramAdapter | null;
@@ -385,24 +391,29 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
 
   const memory = new MemoryStore({ dbPath, l0Dir });
   const dreamGenerator = options.dreamGenerator ?? createDeepSeekDreamPatchGenerator();
-  const herdr = new HerdrAdapter();
+  const tern = new TernAdapter();
   const supervisor = new TaskSupervisor({
     socketPath,
     ledger: memory.l3,
-    herdr,
+    tern,
     storePath: supervisorStorePath,
+    artifactDir: path.join(dataDir, "artifacts"),
   });
   supervisor.registerRunner(
     "pi",
     new PiWorker(workerSessionDir ? { sessionDir: workerSessionDir } : {}),
   );
-  supervisor.registerRunner("headless", new HeadlessWorker());
-  supervisor.registerRunner("sedna", new SednaWorker());
+  supervisor.registerRunner(
+    "headless",
+    new HeadlessWorker({ artifactDir: path.join(dataDir, "artifacts") }),
+  );
+  supervisor.registerRunner("ego", new EgoBrowserWorker({ workerKind: "ego" }));
+  supervisor.registerRunner("sedna", new EgoBrowserWorker({ workerKind: "sedna" }));
   supervisor.registerRunner(
     "cua",
     new CuaWorker(workerSessionDir ? { sessionDir: workerSessionDir } : {}),
   );
-  supervisor.registerRunner("herdr", new HerdrAgentWorker({ herdr }));
+  supervisor.registerRunner("herdr", new TernAgentWorker({ tern }));
   supervisor.registerRunner("dreaming", new DreamingWorker({ memory, generator: dreamGenerator }));
 
   const recovered = supervisor.recover();
@@ -741,14 +752,34 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
   const calmGuard = options.calmGuard ?? new CalmGuard();
   let dreamScheduler!: DreamScheduler;
 
+  const cronScheduler = new CronScheduler({
+    dbPath: cronDbPath,
+    onTrigger: executeCronJob,
+    pollIntervalMs: options.cronPollIntervalMs,
+  });
+
+  const reminderService = new ReminderService({
+    cronScheduler,
+    popupRunner: options.popupRunner,
+    onCard: (card, cardOpts) => {
+      options.onCard?.(card);
+      if (cardOpts?.syncFeishu !== false) {
+        return broadcastToIm(card);
+      }
+      return undefined;
+    },
+  });
+
   const activeNeedInputTaskIds = new Map<string, number>();
   const routerOptions: ThinRouterOptionsWithWave = {
     memory,
     supervisor,
+    reminders: reminderService,
     ...(options.routerBackend ? { backend: options.routerBackend } : {}),
     sessionDir: routerSessionDir,
     persistSession: true,
     calmGuard,
+    alwaysSurfaceDreamCard: options.alwaysSurfaceDreamCard ?? false,
     channel: "daemon",
     onActivity: () => {
       dreamScheduler?.recordUserActivity();
@@ -980,6 +1011,11 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
   });
 
   async function executeCronJob(job: CronJob): Promise<void> {
+    if (job.actionKind === "popup_reminder") {
+      reminderService.triggerReminderJob(job);
+      return;
+    }
+
     const rawPayload = parseJsonPayload(job.payloadJson);
 
     if (job.actionKind === "heartbeat") {
@@ -1092,12 +1128,6 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
       await broadcastToIm(dispatchedCard);
     }
   }
-
-  const cronScheduler = new CronScheduler({
-    dbPath: cronDbPath,
-    onTrigger: executeCronJob,
-    pollIntervalMs: options.cronPollIntervalMs,
-  });
 
   if (options.enableCronScheduler) {
     cronScheduler.start(options.cronPollIntervalMs);
@@ -1353,6 +1383,42 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
       return;
     }
 
+    if (line === "/doctor") {
+      await sendReply(
+        await buildDoctorCard({
+          memory,
+          supervisor,
+          reminderService,
+          cronScheduler,
+          feishuHealth: feishu ? feishu.getHealth() : null,
+          repoRoot,
+        }),
+      );
+      return;
+    }
+
+    if (line === "/tern" || line === "/herdr") {
+      try {
+        const [st, agents] = await Promise.all([
+          tern.status(),
+          tern.checkInstalledAgents(["gemini", "codex", "devin", "pi", "agy"]),
+        ]);
+        const sessions = st.available ? await tern.listSessions().catch(() => []) : [];
+        const pool = supervisor.getHerdrPoolStatus();
+        await sendReply(
+          makeSystemCard(
+            "Tern Status",
+            formatTernStatusBody({ status: st, sessions, agents, pool }),
+          ),
+        );
+      } catch (err) {
+        await sendReply(
+          makeSystemCard("Tern Unavailable", err instanceof Error ? err.message : String(err)),
+        );
+      }
+      return;
+    }
+
     if (line === "/routes" || line.startsWith("/routes ")) {
       const limit = parseRoutesLimit(line.slice("/routes".length));
       if (limit === null) {
@@ -1550,6 +1616,16 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
       return;
     }
 
+    if (
+      line === "/remind" ||
+      line.startsWith("/remind ") ||
+      line === "/reminders" ||
+      line.startsWith("/reminders ")
+    ) {
+      await sendReply(await runRemindCommand(reminderService, line));
+      return;
+    }
+
     if (line === "/worktrees" || line.startsWith("/worktrees ")) {
       const parsed = parseWorktreesCommand(line);
       if (!parsed.ok) {
@@ -1706,7 +1782,7 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
       await sendReply(
         makeSystemCard(
           "No LLM API Key Configured",
-          "Set an LLM API key for natural-language Router triage. Available commands: /slots, /recap, /new, /compact, /prompt-budget, /obelisk <query>, /approve <id>, /deny <id>, /resume <id> [answer...], /msg <id> <text>, /inspect <id>, /tasks, /cancel-wave <waveId>, /worktrees [prune [--force]], /merge <taskId> [--strategy=squash|ff-only|merge], /discard <taskId>, /routes [limit], /dream [status|diff|rollback|now|proposals|approve|reject], /cron [list|add|del], /dispatch <pi|headless|sedna|cua|herdr|dreaming> [auto|agy|codex|devin|gemini|pi|force] <goal>.",
+          "Set an LLM API key for natural-language Router triage. Available commands: /doctor, /slots, /recap, /new, /compact, /prompt-budget, /obelisk <query>, /approve <id>, /deny <id>, /resume <id> [answer...], /msg <id> <text>, /inspect <id>, /tasks, /cancel-wave <waveId>, /worktrees [prune [--force]], /merge <taskId> [--strategy=squash|ff-only|merge], /discard <taskId>, /routes [limit], /dream [status|diff|rollback|now|proposals|approve|reject], /cron [list|add|del], /remind <when> <msg>, /reminders [--all], /tern (/herdr), /dispatch <pi|headless|ego|sedna|cua|herdr|dreaming> [auto|agy|codex|devin|gemini|pi|force] <goal>.",
         ),
       );
       return;
@@ -2359,6 +2435,7 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
       await socketClient.close();
       await router.dispose();
       await supervisor.stop();
+      reminderService.close();
       cronScheduler.close();
       memory.close();
     })();
@@ -2371,6 +2448,7 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
     router,
     dreamScheduler,
     cronScheduler,
+    reminderService,
     webhookServer,
     webhookAddress,
     telegram,
@@ -2395,9 +2473,11 @@ export async function runDaemon(options: DaemonOptions = {}): Promise<DaemonRunt
   try {
     runtime = await createDaemonRuntime({
       enableDreamScheduler: true,
+      alwaysSurfaceDreamCard: true,
       enableCronScheduler: true,
       startImAdapters: true,
       ...options,
+      cronPollIntervalMs: options.cronPollIntervalMs ?? 5_000,
       repoRoot: options.repoRoot ?? (process.env.PA_REPO_ROOT?.trim() || process.cwd()),
       logger,
     });

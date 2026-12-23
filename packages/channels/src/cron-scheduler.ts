@@ -65,7 +65,198 @@ interface ParsedCronField {
 const EVERY_MINUTES_RE = /^every:(\d+)m$/;
 const EVERY_HOURS_RE = /^every:(\d+)h$/;
 const DAILY_RE = /^daily:(\d{2}):(\d{2})$/;
+const ONCE_PREFIX_RE = /^once:/i;
+const RELATIVE_DURATION_RE = /^(?:in:)?((?:\d+h)?(?:\d+m)?(?:\d+s)?)$/i;
+const TIME_OF_DAY_RE = /^(?:at:)?(\d{2}):(\d{2})$/i;
+const LOCAL_DATETIME_RE = /^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2})(?::(\d{2}))?$/;
+const ISO_TZ_RE =
+  /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2})(?:\.\d{1,9})?)?(Z|([+-])(\d{2}):?(\d{2}))$/i;
 const UINT_RE = /^\d+$/;
+
+function isValidTimeParts(hour: number, minute: number, second: number): boolean {
+  return hour >= 0 && hour <= 23 && minute >= 0 && minute <= 59 && second >= 0 && second <= 59;
+}
+
+function parseOneShotTimestamp(raw: string): Date {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    throw new Error("One-shot timestamp must not be empty");
+  }
+
+  const localMatch = LOCAL_DATETIME_RE.exec(trimmed);
+  if (localMatch) {
+    const year = Number.parseInt(localMatch[1] ?? "", 10);
+    const month = Number.parseInt(localMatch[2] ?? "", 10);
+    const day = Number.parseInt(localMatch[3] ?? "", 10);
+    const hour = Number.parseInt(localMatch[4] ?? "", 10);
+    const minute = Number.parseInt(localMatch[5] ?? "", 10);
+    const second = Number.parseInt(localMatch[6] ?? "0", 10);
+
+    if (!isValidTimeParts(hour, minute, second)) {
+      throw new Error(`Invalid one-shot timestamp "${raw}"`);
+    }
+
+    const parsed = new Date(year, month - 1, day, hour, minute, second, 0);
+    if (
+      !Number.isFinite(parsed.getTime()) ||
+      parsed.getFullYear() !== year ||
+      parsed.getMonth() !== month - 1 ||
+      parsed.getDate() !== day ||
+      parsed.getHours() !== hour ||
+      parsed.getMinutes() !== minute ||
+      parsed.getSeconds() !== second
+    ) {
+      throw new Error(`Invalid one-shot timestamp "${raw}"`);
+    }
+    return parsed;
+  }
+
+  const isoMatch = ISO_TZ_RE.exec(trimmed);
+  if (isoMatch) {
+    const year = Number.parseInt(isoMatch[1] ?? "", 10);
+    const month = Number.parseInt(isoMatch[2] ?? "", 10);
+    const day = Number.parseInt(isoMatch[3] ?? "", 10);
+    const hour = Number.parseInt(isoMatch[4] ?? "", 10);
+    const minute = Number.parseInt(isoMatch[5] ?? "", 10);
+    const second = Number.parseInt(isoMatch[6] ?? "0", 10);
+    const tzToken = isoMatch[7] ?? "";
+
+    if (!isValidTimeParts(hour, minute, second)) {
+      throw new Error(`Invalid one-shot timestamp "${raw}"`);
+    }
+
+    const dateCheck = new Date(Date.UTC(year, month - 1, day));
+    if (
+      dateCheck.getUTCFullYear() !== year ||
+      dateCheck.getUTCMonth() !== month - 1 ||
+      dateCheck.getUTCDate() !== day
+    ) {
+      throw new Error(`Invalid one-shot timestamp "${raw}"`);
+    }
+
+    if (tzToken.toUpperCase() !== "Z") {
+      const tzHour = Number.parseInt(isoMatch[9] ?? "", 10);
+      const tzMinute = Number.parseInt(isoMatch[10] ?? "", 10);
+      if (tzHour > 23 || tzMinute > 59) {
+        throw new Error(`Invalid timezone offset in one-shot timestamp "${raw}"`);
+      }
+    }
+
+    const ms = Date.parse(trimmed);
+    if (!Number.isFinite(ms)) {
+      throw new Error(`Invalid one-shot timestamp "${raw}"`);
+    }
+    return new Date(ms);
+  }
+
+  throw new Error(`Invalid one-shot timestamp "${raw}"`);
+}
+
+export function isOneShotSchedule(expr: string): boolean {
+  return ONCE_PREFIX_RE.test(expr.trim());
+}
+
+export interface ParsedReminderSchedule {
+  scheduleExpr: string;
+  oneShot: boolean;
+  nextRunAt: Date;
+}
+
+/**
+ * Parses a reminder schedule expression into a normalized scheduler expression:
+ * - Relative durations: `30s`, `10m`, `2h`, `1h30m`, `1h30m15s`, `in:10m` -> `once:<ISO>`
+ * - Time of day (local): `at:HH:MM` or `HH:MM` (today if > `now`, else tomorrow) -> `once:<ISO>`
+ * - Explicit one-shot: `once:<ISO|YYYY-MM-DD HH:MM>`, `YYYY-MM-DD HH:MM`, or ISO-8601 -> `once:<ISO>`
+ * - Recurring: `daily:HH:MM`, `every:<N>m`, `every:<N>h`, or 5-field cron
+ */
+export function parseReminderSchedule(
+  input: string,
+  now: Date = new Date(),
+): ParsedReminderSchedule {
+  if (!(now instanceof Date) || !Number.isFinite(now.getTime())) {
+    throw new Error("parseReminderSchedule requires a valid Date");
+  }
+
+  const trimmed = input.trim();
+  if (!trimmed) {
+    throw new Error("Reminder schedule must not be empty");
+  }
+
+  const durationMatch = RELATIVE_DURATION_RE.exec(trimmed);
+  if (durationMatch?.[1]) {
+    const body = durationMatch[1];
+    const hours = Number.parseInt(/(\d+)h/i.exec(body)?.[1] ?? "0", 10);
+    const minutes = Number.parseInt(/(\d+)m/i.exec(body)?.[1] ?? "0", 10);
+    const seconds = Number.parseInt(/(\d+)s/i.exec(body)?.[1] ?? "0", 10);
+    const totalSeconds = hours * 3600 + minutes * 60 + seconds;
+
+    if (!Number.isSafeInteger(totalSeconds) || totalSeconds <= 0) {
+      throw new Error(`Invalid duration "${input}": must be positive`);
+    }
+
+    const next = new Date(now.getTime() + totalSeconds * 1000);
+    return {
+      scheduleExpr: `once:${next.toISOString()}`,
+      oneShot: true,
+      nextRunAt: next,
+    };
+  }
+
+  const timeMatch = TIME_OF_DAY_RE.exec(trimmed);
+  if (timeMatch) {
+    const hour = Number.parseInt(timeMatch[1] ?? "", 10);
+    const minute = Number.parseInt(timeMatch[2] ?? "", 10);
+    if (hour > 23 || minute > 59) {
+      throw new Error(`Invalid time of day "${input}": expected HH in 00-23 and MM in 00-59`);
+    }
+
+    const next = new Date(now.getTime());
+    next.setHours(hour, minute, 0, 0);
+    if (next.getTime() <= now.getTime()) {
+      next.setDate(next.getDate() + 1);
+    }
+
+    return {
+      scheduleExpr: `once:${next.toISOString()}`,
+      oneShot: true,
+      nextRunAt: next,
+    };
+  }
+
+  if (isOneShotSchedule(trimmed)) {
+    const target = trimmed.slice(5).trim();
+    const next = parseOneShotTimestamp(target);
+    if (next.getTime() <= now.getTime()) {
+      throw new Error(`One-shot schedule "${input}" must be in the future`);
+    }
+
+    return {
+      scheduleExpr: `once:${next.toISOString()}`,
+      oneShot: true,
+      nextRunAt: next,
+    };
+  }
+
+  if (LOCAL_DATETIME_RE.test(trimmed) || ISO_TZ_RE.test(trimmed)) {
+    const next = parseOneShotTimestamp(trimmed);
+    if (next.getTime() <= now.getTime()) {
+      throw new Error(`One-shot schedule "${input}" must be in the future`);
+    }
+
+    return {
+      scheduleExpr: `once:${next.toISOString()}`,
+      oneShot: true,
+      nextRunAt: next,
+    };
+  }
+
+  const nextRunAt = computeNextRunAt(trimmed, now);
+  return {
+    scheduleExpr: trimmed,
+    oneShot: false,
+    nextRunAt,
+  };
+}
 
 function parseCronField(
   raw: string,
@@ -152,7 +343,8 @@ function parseCronField(
 }
 
 /**
- * Computes the next run time strictly after `from` for:
+ * Computes the next run time for:
+ * - `once:<ISO>` (or `once:YYYY-MM-DD HH:MM`, parsed directly into a Date)
  * - `every:<N>m` (e.g. `every:15m`)
  * - `every:<N>h` (e.g. `every:2h`)
  * - `daily:HH:MM` (local time)
@@ -166,6 +358,10 @@ export function computeNextRunAt(expr: string, from: Date): Date {
   const trimmed = expr.trim();
   if (!trimmed) {
     throw new Error("Schedule expression must not be empty");
+  }
+
+  if (isOneShotSchedule(trimmed)) {
+    return parseOneShotTimestamp(trimmed.slice(5));
   }
 
   const everyMinutesMatch = EVERY_MINUTES_RE.exec(trimmed);
@@ -204,7 +400,7 @@ export function computeNextRunAt(expr: string, from: Date): Date {
   const fields = trimmed.split(/\s+/);
   if (fields.length !== 5) {
     throw new Error(
-      `Invalid schedule expression "${expr}": expected every:<N>m, every:<N>h, daily:HH:MM, or 5-field cron`,
+      `Invalid schedule expression "${expr}": expected once:<ISO>, every:<N>m, every:<N>h, daily:HH:MM, or 5-field cron`,
     );
   }
 
@@ -272,6 +468,7 @@ export interface AddCronJobInput {
   payload: unknown;
   enabled?: boolean;
   now?: Date;
+  allowPast?: boolean;
 }
 
 export interface CronRunSummary {
@@ -335,7 +532,16 @@ export class CronScheduler {
 
     const actionKind = CronActionKindSchema.parse(input.actionKind);
     const now = input.now ?? new Date();
-    const nextRunAt = computeNextRunAt(input.scheduleExpr, now).toISOString();
+    const scheduleExpr = input.scheduleExpr.trim();
+    const nextRunDate = computeNextRunAt(scheduleExpr, now);
+    if (
+      isOneShotSchedule(scheduleExpr) &&
+      input.allowPast !== true &&
+      nextRunDate.getTime() <= now.getTime()
+    ) {
+      throw new Error(`One-shot schedule "${scheduleExpr}" must be in the future`);
+    }
+    const nextRunAt = nextRunDate.toISOString();
     const payloadJson = input.payload === undefined ? "{}" : JSON.stringify(input.payload);
     const enabled = input.enabled ?? true;
     const nowIso = now.toISOString();
@@ -351,7 +557,7 @@ export class CronScheduler {
       .run(
         id,
         name,
-        input.scheduleExpr.trim(),
+        scheduleExpr,
         actionKind,
         payloadJson,
         enabled ? 1 : 0,
@@ -363,7 +569,7 @@ export class CronScheduler {
     return CronJobSchema.parse({
       id,
       name,
-      scheduleExpr: input.scheduleExpr.trim(),
+      scheduleExpr,
       actionKind,
       payloadJson,
       enabled,
@@ -371,6 +577,31 @@ export class CronScheduler {
       createdAt: nowIso,
       updatedAt: nowIso,
     });
+  }
+
+  getJobByIdOrName(idOrName: string): CronJob | null {
+    const key = idOrName.trim();
+    if (!key) {
+      return null;
+    }
+
+    const byId = this.db.prepare("SELECT * FROM pa_cron_jobs WHERE id = ?").get(key);
+    if (byId) {
+      return rowToCronJob(byId);
+    }
+
+    const byName = this.db.prepare("SELECT * FROM pa_cron_jobs WHERE name = ?").get(key);
+    return byName ? rowToCronJob(byName) : null;
+  }
+
+  removeJobByIdOrName(idOrName: string): CronJob | null {
+    const job = this.getJobByIdOrName(idOrName);
+    if (!job) {
+      return null;
+    }
+
+    const result = this.db.prepare("DELETE FROM pa_cron_jobs WHERE id = ?").run(job.id);
+    return result.changes > 0 ? job : null;
   }
 
   removeJob(name: string): boolean {
@@ -415,6 +646,11 @@ export class CronScheduler {
          SET last_run_at = ?, next_run_at = ?, last_status = ?, last_error = ?, updated_at = ?
          WHERE id = ?`,
       );
+      const completeOneShotStmt = this.db.prepare(
+        `UPDATE pa_cron_jobs
+         SET enabled = 0, next_run_at = NULL, last_run_at = ?, last_status = ?, last_error = ?, updated_at = ?
+         WHERE id = ?`,
+      );
       const insertRunStmt = this.db.prepare(
         `INSERT INTO pa_cron_runs (job_id, job_name, status, error, started_at, finished_at)
          VALUES (?, ?, ?, ?, ?, ?)`,
@@ -427,12 +663,15 @@ export class CronScheduler {
 
         const job = rowToCronJob(rawRow);
         const startedAt = nowIso;
-        let nextRunAt = job.nextRunAt ?? nowIso;
+        const oneShot = isOneShotSchedule(job.scheduleExpr);
+        let nextRunAt = oneShot ? "" : (job.nextRunAt ?? nowIso);
         let status: "completed" | "failed" = "completed";
         let errorMessage: string | undefined;
 
         try {
-          nextRunAt = computeNextRunAt(job.scheduleExpr, now).toISOString();
+          if (!oneShot) {
+            nextRunAt = computeNextRunAt(job.scheduleExpr, now).toISOString();
+          }
           await this.onTrigger(job);
         } catch (err) {
           status = "failed";
@@ -441,7 +680,18 @@ export class CronScheduler {
 
         const finishedAt = new Date().toISOString();
         if (!this.closed) {
-          updateJobStmt.run(startedAt, nextRunAt, status, errorMessage ?? null, finishedAt, job.id);
+          if (oneShot) {
+            completeOneShotStmt.run(startedAt, status, errorMessage ?? null, finishedAt, job.id);
+          } else {
+            updateJobStmt.run(
+              startedAt,
+              nextRunAt,
+              status,
+              errorMessage ?? null,
+              finishedAt,
+              job.id,
+            );
+          }
           insertRunStmt.run(job.id, job.name, status, errorMessage ?? null, startedAt, finishedAt);
         }
 

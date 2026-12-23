@@ -44,6 +44,7 @@ import {
 import {
   CalmGuard,
   createDeepSeekDreamPatchGenerator,
+  ENV_LLM_API_KEYS,
   formatCompletionReport,
   hasConfiguredLlmKey,
   presentTaskProgress,
@@ -56,26 +57,32 @@ import {
   type CancelWaveResult,
   type DiscardWorktreeResult,
   defaultSocketPath,
-  HerdrAdapter,
+  type HerdrPoolAgentStatus,
+  type InstalledAgentCheck,
   type PruneOrphanWorktreesResult,
   SocketBusClient,
   type TaskStatus,
   TaskSupervisor,
+  TernAdapter,
+  type TernSessionInfo,
+  type TernStatus,
 } from "@pa/supervisor";
 import {
   CuaWorker,
   DreamingWorker,
+  EgoBrowserWorker,
   HeadlessWorker,
-  HerdrAgentWorker,
   PiWorker,
   SednaRunner,
-  SednaWorker,
+  TernAgentWorker,
 } from "@pa/workers";
 import { z } from "zod";
 import type { ChannelAdapter, ChannelInboundMessage, ChannelMessageHandler } from "./adapter.js";
 import { CronScheduler, computeNextRunAt } from "./cron-scheduler.js";
+import type { FeishuWsHealth } from "./feishu-adapter.js";
 import { formatLayeredCard } from "./formatter.js";
 import { extractMediaFromReceipt } from "./progress-tracker.js";
+import { type PopupRunner, ReminderService, runRemindCommand } from "./reminder-service.js";
 
 const CliCronRouterPromptPayloadSchema = z.object({
   prompt: z.string().min(1),
@@ -361,6 +368,7 @@ export interface CliChannelOptions {
   enableCronScheduler?: boolean;
   enableWorkerCompletionCallback?: boolean;
   workerCompletionCoalesceMs?: number;
+  popupRunner?: PopupRunner;
   routerBackend?: RouterModelBackend;
   dreamGenerator?: DreamPatchGenerator;
   calmGuard?: CalmGuard;
@@ -629,6 +637,215 @@ export function parseWorktreesCommand(line: string): ParsedWorktreesCommand {
     title: "Usage",
     message: "Usage: /worktrees [prune [--force]]",
   };
+}
+
+export interface BuildDoctorCardOptions {
+  memory: MemoryStore;
+  supervisor: TaskSupervisor;
+  reminderService: ReminderService;
+  cronScheduler: CronScheduler;
+  feishuHealth?: FeishuWsHealth | null;
+  repoRoot?: string;
+  env?: Record<string, string | undefined>;
+}
+
+/**
+ * Builds a fast, read-only health self-check `[System]` card without leaking any secrets.
+ */
+export async function buildDoctorCard(options: BuildDoctorCardOptions): Promise<LayeredCard> {
+  const env = options.env ?? process.env;
+  const sections: string[] = [];
+
+  // 1. LLM 模型
+  try {
+    const detectedKeys = ENV_LLM_API_KEYS.filter((k) => {
+      const value = env[k];
+      return typeof value === "string" && value.trim().length > 0;
+    });
+    const provider =
+      env.PA_PROVIDER?.trim() ||
+      (env.GEMINI_API_KEY?.trim()
+        ? "google"
+        : env.DEEPSEEK_API_KEY?.trim()
+          ? "deepseek"
+          : "未设置");
+    const model =
+      env.PA_MODEL?.trim() ||
+      (provider === "google"
+        ? "gemini-4-helium"
+        : provider === "deepseek"
+          ? "deepseek-flash"
+          : "未设置");
+    const thinking = env.PA_THINKING_LEVEL?.trim() || "off";
+    const fallback = env.PA_FALLBACK_MODELS?.trim() || "auto";
+    sections.push(
+      [
+        "**LLM 模型**",
+        `- Provider: ${provider} | Model: ${model} | Thinking: ${thinking}`,
+        `- 已检测 Key: ${detectedKeys.length > 0 ? detectedKeys.join(", ") : "无"}`,
+        `- Fallback: ${fallback}`,
+      ].join("\n"),
+    );
+  } catch (err) {
+    sections.push(`**LLM 模型**\n- 检查失败: ${err instanceof Error ? err.message : String(err)}`);
+  }
+
+  // 2. 飞书连接
+  if (options.feishuHealth) {
+    const h = options.feishuHealth;
+    const lines = [
+      "**飞书连接**",
+      `- 模式: ${h.mode} | 状态: ${h.state}`,
+      `- WS 错误: ${h.wsErrorCount} (连续 ${h.consecutiveErrors}) | 重连次数: ${h.reconnectCount}`,
+      `- 最近入站: ${h.lastInboundAt ?? "无"}`,
+    ];
+    if (h.lastError) {
+      const shortErr = h.lastError.replace(/\s+/g, " ").trim().slice(0, 120);
+      lines.push(`- 最近错误: ${shortErr}`);
+    }
+    sections.push(lines.join("\n"));
+  } else {
+    sections.push("**飞书连接**\n- 未启用");
+  }
+
+  // 3. Tern / Herdr (fast fs.existsSync only)
+  try {
+    const ternSock =
+      env.TERN_SOCKET_PATH?.trim() ||
+      env.TERN_DAEMON_SOCKET?.trim() ||
+      path.join(os.homedir(), ".config", "tern", "tern.sock");
+    const herdrSock =
+      env.HERDR_SOCKET_PATH?.trim() || path.join(os.homedir(), ".config", "herdr", "herdr.sock");
+    const ternExists = fs.existsSync(ternSock);
+    const herdrExists = fs.existsSync(herdrSock);
+    sections.push(
+      [
+        "**Tern / Herdr**",
+        `- Tern Socket: ${ternExists ? "存在" : "未找到"} (${ternSock})`,
+        `- Herdr Socket: ${herdrExists ? "存在" : "未找到"} (${herdrSock})`,
+      ].join("\n"),
+    );
+  } catch (err) {
+    sections.push(
+      `**Tern / Herdr**\n- 检查失败: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+
+  // Run async read-only probes in parallel
+  const [obeliskResult, worktreesResult] = await Promise.allSettled([
+    options.memory.obelisk.status(),
+    options.supervisor.listWorktrees(options.repoRoot),
+  ]);
+
+  // 4. Obelisk 账本
+  if (obeliskResult.status === "fulfilled") {
+    const st = obeliskResult.value;
+    const shortDetail = st.detail.replace(/\s+/g, " ").trim().slice(0, 140);
+    sections.push(
+      [
+        "**Obelisk 账本**",
+        `- Available: ${st.available} | Source: ${st.source}`,
+        `- 详情: ${shortDetail || "无"}`,
+      ].join("\n"),
+    );
+  } else {
+    const reason =
+      obeliskResult.reason instanceof Error
+        ? obeliskResult.reason.message
+        : String(obeliskResult.reason);
+    sections.push(`**Obelisk 账本**\n- 检查失败: ${reason}`);
+  }
+
+  // 5. 任务状态
+  try {
+    const tasks = options.supervisor.listTasks();
+    const blocked = tasks.filter((t) => t.status === "blocked");
+    const queued = tasks.filter((t) => t.status === "queued");
+    const failed = tasks.filter((t) => t.status === "failed");
+    const active = tasks.filter(
+      (t) => t.status === "running" || t.status === "blocked" || t.status === "queued",
+    );
+    const lines = [
+      "**任务状态**",
+      `- 活跃: ${active.length} | 阻塞: ${blocked.length} | 排队: ${queued.length} | 失败: ${failed.length}`,
+    ];
+    if (blocked.length > 0) {
+      const ids = blocked
+        .slice(0, 5)
+        .map((t) => t.taskId)
+        .join(", ");
+      const more = blocked.length > 5 ? ` 等 ${blocked.length} 个` : "";
+      lines.push(`- 阻塞任务: ${ids}${more}（可用 /approve <id> 或 /deny <id> 处理）`);
+    }
+    sections.push(lines.join("\n"));
+  } catch (err) {
+    sections.push(`**任务状态**\n- 检查失败: ${err instanceof Error ? err.message : String(err)}`);
+  }
+
+  // 6. Worktrees
+  if (worktreesResult.status === "fulfilled") {
+    const orphans = worktreesResult.value.filter((wt) => wt.state === "orphan");
+    const hint = orphans.length > 0 ? "（可运行 /worktrees prune 清理）" : "";
+    sections.push(`**Worktrees**\n- Orphan: ${orphans.length}${hint}`);
+  } else {
+    const reason =
+      worktreesResult.reason instanceof Error
+        ? worktreesResult.reason.message
+        : String(worktreesResult.reason);
+    sections.push(`**Worktrees**\n- 检查失败: ${reason}`);
+  }
+
+  // 7. 定时与记忆
+  try {
+    const enabledReminders = options.reminderService.listReminders({
+      includeDisabled: false,
+    }).length;
+    const cronCount = options.cronScheduler.listJobs().length;
+    const dream = options.memory.dream.getStatus();
+    const lastRunDate = dream.latestRun?.runDate ?? "无";
+    const proposalHint = dream.pendingL0ProposalCount > 0 ? "（可用 /dream proposals 查看）" : "";
+    sections.push(
+      [
+        "**定时与记忆**",
+        `- 启用提醒: ${enabledReminders} | Cron 任务: ${cronCount}`,
+        `- Dreaming: 最近运行 ${lastRunDate} | 待审批 L0 提案: ${dream.pendingL0ProposalCount}${proposalHint}`,
+      ].join("\n"),
+    );
+  } catch (err) {
+    sections.push(
+      `**定时与记忆**\n- 检查失败: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+
+  return makeSystemCard("Nano 健康自检 (/doctor)", sections.join("\n\n"));
+}
+
+export function formatTernStatusBody(params: {
+  status: TernStatus;
+  sessions: TernSessionInfo[];
+  agents: InstalledAgentCheck[];
+  pool: HerdrPoolAgentStatus[];
+}): string {
+  const { status, sessions, agents, pool } = params;
+  const agentLines = agents.map(
+    (a) => `  - ${a.kind}: ${a.installed ? `installed (${a.path})` : "missing"}`,
+  );
+  const poolLines = pool.map((entry) => {
+    const cooldown = entry.coolingDown
+      ? ` (cooldown ${Math.ceil(entry.cooldownRemainingMs / 1000)}s)`
+      : "";
+    return `  - ${entry.agent}: ${entry.active}/${entry.limit}${cooldown}`;
+  });
+  const lines = [
+    `Tern Daemon Available: ${status.available}`,
+    `Sessions: ${status.sessionCount} (listed: ${sessions.length}) | Panes: ${status.paneCount} | Clients: ${status.clientCount}`,
+    "Installed CLIs:",
+    ...agentLines,
+  ];
+  if (poolLines.length > 0) {
+    lines.push("Overflow Pool:", ...poolLines);
+  }
+  return lines.join("\n");
 }
 
 export function formatWorktreesBody(items: WorktreeSummary[]): string {
@@ -961,7 +1178,7 @@ export function parseDispatchArgs(
       ok: false,
       title: "Usage",
       message:
-        "/dispatch <pi|headless|sedna|cua|herdr|dreaming> [auto|agy|codex|devin|gemini|pi|force] <goal>",
+        "/dispatch <pi|headless|ego|sedna|cua|herdr|dreaming> [auto|agy|codex|devin|gemini|pi|force] <goal>",
     };
   }
 
@@ -995,6 +1212,7 @@ export function parseDispatchArgs(
   if (
     kind !== "pi" &&
     kind !== "headless" &&
+    kind !== "ego" &&
     kind !== "sedna" &&
     kind !== "cua" &&
     kind !== "herdr"
@@ -1002,7 +1220,7 @@ export function parseDispatchArgs(
     return {
       ok: false,
       title: "Invalid Worker",
-      message: `Unsupported workerKind "${kind}". Use "pi", "headless", "sedna", "cua", "herdr", or "dreaming".`,
+      message: `Unsupported workerKind "${kind}". Use "pi", "headless", "ego", "sedna", "cua", "herdr", or "dreaming".`,
     };
   }
 
@@ -1149,6 +1367,21 @@ export function formatInspectBody(snapshot: WorkerInspectResult): string {
   } else {
     lines.push("Recent Messages: none");
   }
+  if (snapshot.outputMeta) {
+    const metaParts: string[] = [
+      `total=${snapshot.outputMeta.totalLines} lines / ${snapshot.outputMeta.totalBytes} bytes`,
+    ];
+    if (snapshot.outputMeta.mode) {
+      metaParts.push(`mode=${snapshot.outputMeta.mode}`);
+    }
+    if (snapshot.outputMeta.matchCount !== undefined) {
+      metaParts.push(`matches=${snapshot.outputMeta.matchCount}`);
+    }
+    if (snapshot.outputMeta.artifactPath) {
+      metaParts.push(`artifact=${snapshot.outputMeta.artifactPath}`);
+    }
+    lines.push(`Output Meta: ${metaParts.join(" | ")}`);
+  }
   if (snapshot.outputTail !== undefined) {
     lines.push(`Output Tail (truncated=${snapshot.truncated}):`);
     lines.push(snapshot.outputTail.trimEnd() || "(empty)");
@@ -1164,6 +1397,7 @@ export interface CliRuntime {
   router: ThinRouter;
   dreamScheduler: DreamScheduler;
   cronScheduler: CronScheduler;
+  reminderService: ReminderService;
   startupCatchUpPromise?: Promise<DreamRunRecord | null>;
   socketClient: SocketBusClient;
   channel: CliChannel;
@@ -1214,24 +1448,27 @@ export async function createCliRuntime(options: CliChannelOptions = {}): Promise
 
   const memory = new MemoryStore({ dbPath, l0Dir });
   const dreamGenerator = options.dreamGenerator ?? createDeepSeekDreamPatchGenerator();
-  const herdr = new HerdrAdapter();
+  const tern = new TernAdapter();
+  const artifactDir = path.join(dataDir, "artifacts");
   const supervisor = new TaskSupervisor({
     socketPath,
     ledger: memory.l3,
-    herdr,
+    tern,
     storePath: path.join(dataDir, "supervisor.db"),
+    artifactDir,
   });
   supervisor.registerRunner(
     "pi",
     new PiWorker(workerSessionDir ? { sessionDir: workerSessionDir } : {}),
   );
-  supervisor.registerRunner("headless", new HeadlessWorker());
-  supervisor.registerRunner("sedna", new SednaWorker());
+  supervisor.registerRunner("headless", new HeadlessWorker({ artifactDir }));
+  supervisor.registerRunner("ego", new EgoBrowserWorker({ workerKind: "ego" }));
+  supervisor.registerRunner("sedna", new EgoBrowserWorker({ workerKind: "sedna" }));
   supervisor.registerRunner(
     "cua",
     new CuaWorker(workerSessionDir ? { sessionDir: workerSessionDir } : {}),
   );
-  supervisor.registerRunner("herdr", new HerdrAgentWorker({ herdr }));
+  supervisor.registerRunner("herdr", new TernAgentWorker({ tern }));
   supervisor.registerRunner("dreaming", new DreamingWorker({ memory, generator: dreamGenerator }));
   const recovery = supervisor.recover();
   await supervisor.start();
@@ -1340,9 +1577,21 @@ export async function createCliRuntime(options: CliChannelOptions = {}): Promise
     Boolean(options.enableWorkerCompletionCallback ?? true) &&
     (Boolean(options.routerBackend) || hasConfiguredLlmKey());
 
+  const cronScheduler = new CronScheduler({
+    dbPath: path.join(dataDir, "cron.db"),
+    onTrigger: executeCronJob,
+  });
+
+  const reminderService = new ReminderService({
+    cronScheduler,
+    popupRunner: options.popupRunner,
+    onCard: (card) => channel.sendCard(card),
+  });
+
   const routerOptions: ThinRouterOptionsWithWave = {
     memory,
     supervisor,
+    reminders: reminderService,
     ...(options.routerBackend ? { backend: options.routerBackend } : {}),
     sessionDir: routerSessionDir,
     persistSession: true,
@@ -1476,6 +1725,11 @@ export async function createCliRuntime(options: CliChannelOptions = {}): Promise
   }
 
   async function executeCronJob(job: CronJob): Promise<void> {
+    if (job.actionKind === "popup_reminder") {
+      reminderService.triggerReminderJob(job);
+      return;
+    }
+
     const rawPayload = job.payloadJson.trim() ? JSON.parse(job.payloadJson) : {};
     if (job.actionKind === "heartbeat") {
       const payload = CliCronHeartbeatPayloadSchema.parse(rawPayload);
@@ -1545,10 +1799,6 @@ export async function createCliRuntime(options: CliChannelOptions = {}): Promise
     );
   }
 
-  const cronScheduler = new CronScheduler({
-    dbPath: path.join(dataDir, "cron.db"),
-    onTrigger: executeCronJob,
-  });
   if (options.enableCronScheduler) {
     cronScheduler.start();
   }
@@ -2294,6 +2544,16 @@ export async function createCliRuntime(options: CliChannelOptions = {}): Promise
       return true;
     }
 
+    if (
+      line === "/remind" ||
+      line.startsWith("/remind ") ||
+      line === "/reminders" ||
+      line.startsWith("/reminders ")
+    ) {
+      await channel.sendCard(await runRemindCommand(reminderService, line));
+      return true;
+    }
+
     if (line === "/routes" || line.startsWith("/routes ")) {
       const limit = parseRoutesLimit(line.slice("/routes".length));
       if (limit === null) {
@@ -2322,31 +2582,36 @@ export async function createCliRuntime(options: CliChannelOptions = {}): Promise
       return true;
     }
 
-    if (line === "/herdr") {
+    if (line === "/doctor") {
+      await channel.sendCard(
+        await buildDoctorCard({
+          memory,
+          supervisor,
+          reminderService,
+          cronScheduler,
+          repoRoot,
+        }),
+      );
+      return true;
+    }
+
+    if (line === "/tern" || line === "/herdr") {
       try {
-        const [st, agents, intStatus] = await Promise.all([
-          herdr.status(),
-          herdr.checkInstalledAgents(["gemini", "codex", "devin", "pi", "agy"]),
-          herdr.integrationStatus().catch(() => "(unavailable)"),
+        const [st, agents] = await Promise.all([
+          tern.status(),
+          tern.checkInstalledAgents(["gemini", "codex", "devin", "pi", "agy"]),
         ]);
-        const agentLines = agents
-          .map((a) => `  - ${a.kind}: ${a.installed ? `installed (${a.path})` : "missing"}`)
-          .join("\n");
+        const sessions = st.available ? await tern.listSessions().catch(() => []) : [];
+        const pool = supervisor.getHerdrPoolStatus();
         await channel.sendCard(
           makeSystemCard(
-            "Herdr Status & Subscriptions",
-            [
-              `Herdr Server Available: ${st.available} (HERDR_ENV=${st.insideHerdr ? "1" : "unset"})`,
-              "Subscriptions / CLIs:",
-              agentLines,
-              "Integrations:",
-              intStatus.trim(),
-            ].join("\n"),
+            "Tern Status",
+            formatTernStatusBody({ status: st, sessions, agents, pool }),
           ),
         );
       } catch (err) {
         await channel.sendCard(
-          makeSystemCard("Herdr Unavailable", err instanceof Error ? err.message : String(err)),
+          makeSystemCard("Tern Unavailable", err instanceof Error ? err.message : String(err)),
         );
       }
       return true;
@@ -2500,7 +2765,7 @@ export async function createCliRuntime(options: CliChannelOptions = {}): Promise
       await channel.sendCard(
         makeSystemCard(
           "No LLM API Key Configured",
-          "Set DEEPSEEK_API_KEY, ANTHROPIC_API_KEY, OPENAI_API_KEY, GEMINI_API_KEY, or OPENROUTER_API_KEY for natural-language Router triage.\nYou can still use /slots, /recap, /tasks, /cancel-wave <waveId>, /worktrees [prune [--force]], /merge <taskId> [--strategy=squash|ff-only|merge], /discard <taskId>, /routes [limit], /dream, /cron, /prompt-budget, /obelisk <query>, /resume <taskId> [answer...], /msg <id> <text>, /inspect <id>, /sedna, /ledger <query>, /dispatch <pi|headless|sedna|cua|herdr|dreaming> [auto|agy|codex|devin|gemini|pi|force] <goal>, and /quit.",
+          "Set DEEPSEEK_API_KEY, ANTHROPIC_API_KEY, OPENAI_API_KEY, GEMINI_API_KEY, or OPENROUTER_API_KEY for natural-language Router triage.\nYou can still use /doctor, /slots, /recap, /tasks, /cancel-wave <waveId>, /worktrees [prune [--force]], /merge <taskId> [--strategy=squash|ff-only|merge], /discard <taskId>, /routes [limit], /dream, /cron, /remind <when> <msg>, /reminders [--all], /prompt-budget, /obelisk <query>, /resume <taskId> [answer...], /msg <id> <text>, /inspect <id>, /tern (/herdr), /sedna, /ledger <query>, /dispatch <pi|headless|ego|sedna|cua|herdr|dreaming> [auto|agy|codex|devin|gemini|pi|force] <goal>, and /quit.",
         ),
       );
       return true;
@@ -2525,6 +2790,7 @@ export async function createCliRuntime(options: CliChannelOptions = {}): Promise
     await router.dispose();
     await socketClient.close();
     await supervisor.stop();
+    reminderService.close();
     cronScheduler.close();
     memory.close();
   }
@@ -2535,6 +2801,7 @@ export async function createCliRuntime(options: CliChannelOptions = {}): Promise
     router,
     dreamScheduler,
     cronScheduler,
+    reminderService,
     startupCatchUpPromise,
     socketClient,
     channel,
@@ -2554,14 +2821,14 @@ export async function runCli(options: CliChannelOptions = {}): Promise<void> {
     await runtime.channel.sendCard(
       makeSystemCard(
         "Personal Agent CLI (Offline Triage Mode)",
-        "No LLM API key detected (DEEPSEEK_API_KEY / ANTHROPIC_API_KEY / OPENAI_API_KEY / GEMINI_API_KEY / OPENROUTER_API_KEY).\nCommands available: /slots, /recap, /tasks, /cancel-wave <waveId>, /worktrees [prune [--force]], /merge <taskId> [--strategy=squash|ff-only|merge], /discard <taskId>, /routes [limit], /new, /compact, /dream [status|diff|rollback|now|proposals|approve|reject], /cron [list|add|del], /prompt-budget, /obelisk <query>, /approve <id>, /deny <id>, /resume <id> [answer...], /msg <id> <text>, /inspect <id>, /herdr, /sedna, /ledger <query>, /dispatch <pi|headless|sedna|cua|herdr|dreaming> [auto|agy|codex|devin|gemini|pi|force] <goal>, /quit.",
+        "No LLM API key detected (DEEPSEEK_API_KEY / ANTHROPIC_API_KEY / OPENAI_API_KEY / GEMINI_API_KEY / OPENROUTER_API_KEY).\nCommands available: /doctor, /slots, /recap, /tasks, /cancel-wave <waveId>, /worktrees [prune [--force]], /merge <taskId> [--strategy=squash|ff-only|merge], /discard <taskId>, /routes [limit], /new, /compact, /dream [status|diff|rollback|now|proposals|approve|reject], /cron [list|add|del], /remind <when> <msg>, /reminders [--all], /prompt-budget, /obelisk <query>, /approve <id>, /deny <id>, /resume <id> [answer...], /msg <id> <text>, /inspect <id>, /tern (/herdr), /sedna, /ledger <query>, /dispatch <pi|headless|ego|sedna|cua|herdr|dreaming> [auto|agy|codex|devin|gemini|pi|force] <goal>, /quit.",
       ),
     );
   } else {
     await runtime.channel.sendCard(
       makeSystemCard(
         "Personal Agent CLI Ready",
-        "Commands: /slots, /recap, /tasks, /cancel-wave <waveId>, /worktrees [prune [--force]], /merge <taskId> [--strategy=squash|ff-only|merge], /discard <taskId>, /routes [limit], /new, /compact, /dream [status|diff|rollback|now|proposals|approve|reject], /cron [list|add|del], /prompt-budget, /obelisk <query>, /approve <id>, /deny <id>, /resume <id> [answer...], /msg <id> <text>, /inspect <id>, /herdr, /sedna, /ledger <query>, /dispatch <pi|headless|sedna|cua|herdr|dreaming> [auto|agy|codex|devin|gemini|pi|force] <goal>, /quit.",
+        "Commands: /doctor, /slots, /recap, /tasks, /cancel-wave <waveId>, /worktrees [prune [--force]], /merge <taskId> [--strategy=squash|ff-only|merge], /discard <taskId>, /routes [limit], /new, /compact, /dream [status|diff|rollback|now|proposals|approve|reject], /cron [list|add|del], /remind <when> <msg>, /reminders [--all], /prompt-budget, /obelisk <query>, /approve <id>, /deny <id>, /resume <id> [answer...], /msg <id> <text>, /inspect <id>, /tern (/herdr), /sedna, /ledger <query>, /dispatch <pi|headless|ego|sedna|cua|herdr|dreaming> [auto|agy|codex|devin|gemini|pi|force] <goal>, /quit.",
       ),
     );
   }

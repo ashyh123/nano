@@ -4,6 +4,8 @@ import { describe, expect, it } from "vitest";
 import { SednaWebhookVerifier, verifySednaSignature } from "./adapter.js";
 import { formatLayeredCard, formatLayeredCards } from "./formatter.js";
 
+const testSocketDir = process.env.PA_TEST_SOCKET_DIR ?? "/tmp";
+
 describe("LayeredCard formatter", () => {
   it("formats [Dialogue], [Task], [System], and [Memory Provenance] cards cleanly", () => {
     const now = "2026-12-17T00:00:00.000Z";
@@ -131,7 +133,7 @@ describe("CliRuntime Phase 1.5 commands", () => {
       dataDir: tmpDir,
       l0Dir,
       dbPath: path.join(tmpDir, "memory.db"),
-      socketPath: path.join("/tmp", `pa-c15-${process.pid}-${Date.now().toString(36)}.sock`),
+      socketPath: path.join(testSocketDir, `pa-c15-${process.pid}-${Date.now().toString(36)}.sock`),
       color: false,
       output: (t) => outputs.push(t),
     });
@@ -272,7 +274,10 @@ describe("CUA worker wiring & session dir resolution", () => {
       dataDir: tmpDir,
       l0Dir,
       dbPath: path.join(tmpDir, "memory.db"),
-      socketPath: path.join("/tmp", `pa-dcua-${process.pid}-${Date.now().toString(36)}.sock`),
+      socketPath: path.join(
+        testSocketDir,
+        `pa-dcua-${process.pid}-${Date.now().toString(36)}.sock`,
+      ),
       startImAdapters: false,
       enableDreamScheduler: false,
       enableCronScheduler: false,

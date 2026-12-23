@@ -122,8 +122,65 @@ export const DurableWaveRecordSchema = z.object({
 });
 export type DurableWaveRecord = z.infer<typeof DurableWaveRecordSchema>;
 
-export const CronActionKindSchema = z.enum(["router_prompt", "worker_dispatch", "heartbeat"]);
+export const CronActionKindSchema = z.enum([
+  "router_prompt",
+  "worker_dispatch",
+  "heartbeat",
+  "popup_reminder",
+]);
 export type CronActionKind = z.infer<typeof CronActionKindSchema>;
+
+export const PopupReminderDeliverySchema = z.enum(["popup", "notification", "both"]);
+export type PopupReminderDelivery = z.infer<typeof PopupReminderDeliverySchema>;
+
+export const PopupReminderPayloadSchema = z.object({
+  title: z.string().min(1),
+  message: z.string().min(1),
+  sound: z.string().min(1).optional(),
+  delivery: PopupReminderDeliverySchema.default("popup"),
+  snoozeMinutes: z.number().int().positive().default(5),
+  timeoutSeconds: z.number().int().positive().default(120),
+  syncFeishu: z.boolean().default(true),
+  oneShot: z.boolean().default(false),
+});
+export type PopupReminderPayload = z.infer<typeof PopupReminderPayloadSchema>;
+
+export const ReminderRecordSchema = z.object({
+  id: z.string().min(1),
+  name: z.string().min(1),
+  title: z.string().min(1),
+  message: z.string().min(1),
+  scheduleExpr: z.string().min(1),
+  oneShot: z.boolean(),
+  enabled: z.boolean(),
+  nextRunAt: z.string().optional(),
+  lastRunAt: z.string().optional(),
+  lastStatus: z.string().optional(),
+  delivery: PopupReminderDeliverySchema,
+  snoozeMinutes: z.number().int().positive(),
+  syncFeishu: z.boolean(),
+  createdAt: z.string().min(1),
+  updatedAt: z.string().min(1),
+});
+export type ReminderRecord = z.infer<typeof ReminderRecordSchema>;
+
+export const PopupDisplayActionSchema = z.enum([
+  "dismissed",
+  "snoozed",
+  "timed_out",
+  "notified",
+  "failed",
+]);
+export type PopupDisplayAction = z.infer<typeof PopupDisplayActionSchema>;
+
+export const PopupDisplayResultSchema = z.object({
+  shown: z.boolean(),
+  action: PopupDisplayActionSchema,
+  buttonClicked: z.string().optional(),
+  snoozeMinutes: z.number().int().positive().optional(),
+  error: z.string().optional(),
+});
+export type PopupDisplayResult = z.infer<typeof PopupDisplayResultSchema>;
 
 export const CronJobSchema = z.object({
   id: z.string().min(1),

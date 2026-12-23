@@ -21,6 +21,8 @@ import {
 import { formatElapsed, TaskProgressTracker, workerRoleLabel } from "./progress-tracker.js";
 import { formatTelegramCard, TelegramAdapter } from "./telegram-adapter.js";
 
+const testSocketDir = process.env.PA_TEST_SOCKET_DIR ?? "/tmp";
+
 function jsonResponse(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), {
     status,
@@ -1327,8 +1329,8 @@ describe("FeishuAdapter", () => {
 
   it("mounts /webhooks/feishu only in webhook mode and falls back to lastReceiveId in broadcastToIm", async () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pa-daemon-feishu-mode-"));
-    const wsSock = path.join("/tmp", `pa-fwsm-${process.pid}-${Date.now()}.sock`);
-    const whSock = path.join("/tmp", `pa-fwhm-${process.pid}-${Date.now() + 1}.sock`);
+    const wsSock = path.join(testSocketDir, `pa-fwsm-${process.pid}-${Date.now()}.sock`);
+    const whSock = path.join(testSocketDir, `pa-fwhm-${process.pid}-${Date.now() + 1}.sock`);
     const l0Dir = path.join(tmpDir, "data", "l0");
     fs.mkdirSync(l0Dir, { recursive: true });
     fs.writeFileSync(path.join(l0Dir, "identity.md"), "# Identity\nTest", "utf8");
@@ -1464,7 +1466,7 @@ describe("FeishuAdapter", () => {
 
   it("wires daemon Feishu WebSocket startup, startImAdapters=false, and originating chatId replies", async () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pa-daemon-feishu-ws-"));
-    const sockPath = path.join("/tmp", `pa-fws-${process.pid}-${Date.now()}.sock`);
+    const sockPath = path.join(testSocketDir, `pa-fws-${process.pid}-${Date.now()}.sock`);
     const l0Dir = path.join(tmpDir, "data", "l0");
     fs.mkdirSync(l0Dir, { recursive: true });
     fs.writeFileSync(path.join(l0Dir, "identity.md"), "# Identity\nTest", "utf8");
@@ -1528,7 +1530,7 @@ describe("FeishuAdapter", () => {
 
   it("suppresses Memory Provenance cards on Feishu IM while sending plain-text dialogue replies", async () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pa-daemon-feishu-quiet-"));
-    const sockPath = path.join("/tmp", `pa-fq-${process.pid}-${Date.now()}.sock`);
+    const sockPath = path.join(testSocketDir, `pa-fq-${process.pid}-${Date.now()}.sock`);
     const l0Dir = path.join(tmpDir, "data", "l0");
     fs.mkdirSync(l0Dir, { recursive: true });
     fs.writeFileSync(path.join(l0Dir, "identity.md"), "# Identity\nNano", "utf8");
@@ -1739,7 +1741,7 @@ describe("FeishuAdapter", () => {
 
   it("wires custom feishu.webhookPath in createDaemonRuntime", async () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pa-daemon-feishu-path-"));
-    const sockPath = path.join("/tmp", `pa-fpath-${process.pid}-${Date.now()}.sock`);
+    const sockPath = path.join(testSocketDir, `pa-fpath-${process.pid}-${Date.now()}.sock`);
     const l0Dir = path.join(tmpDir, "data", "l0");
     fs.mkdirSync(l0Dir, { recursive: true });
     fs.writeFileSync(path.join(l0Dir, "identity.md"), "# Identity\nTest", "utf8");
@@ -2027,7 +2029,7 @@ describe("FeishuAdapter", () => {
 
   it("suppresses provenance, intermediate state, duplicate exit, and fast headless success cards on IM while preserving onCard and failed/blocked delivery", async () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pa-daemon-presence-filter-"));
-    const sockPath = path.join("/tmp", `pa-pf-${process.pid}-${Date.now()}.sock`);
+    const sockPath = path.join(testSocketDir, `pa-pf-${process.pid}-${Date.now()}.sock`);
     const l0Dir = path.join(tmpDir, "data", "l0");
     fs.mkdirSync(l0Dir, { recursive: true });
     fs.writeFileSync(path.join(l0Dir, "identity.md"), "# Identity\nNano", "utf8");
@@ -2931,5 +2933,111 @@ describe("TaskProgressTracker", () => {
     if (!missingGoalAgy.ok) {
       expect(missingGoalAgy.message).toContain("[auto|agy|codex|devin|gemini|pi]");
     }
+  });
+
+  it("tracks Feishu WS health, resets consecutiveErrors on inbound, reconnects cleanly, and triggers watchdog", async () => {
+    vi.useFakeTimers();
+    const dispatchers: EventDispatcher[] = [];
+    const closeSpies: ReturnType<typeof vi.fn>[] = [];
+    let factoryCount = 0;
+
+    const adapter = new FeishuAdapter({
+      config: { appId: "cli_health_test", appSecret: "health-secret-redact-me" },
+      fetchImpl: async () => jsonResponse({ code: 0 }),
+      wsReconnectWatchdogMs: 500,
+      wsClientFactory: () => {
+        factoryCount += 1;
+        const closeSpy = vi.fn(() => {
+          if (factoryCount === 2) {
+            throw new Error("close failure should be ignored");
+          }
+        });
+        closeSpies.push(closeSpy);
+        return {
+          start: async ({ eventDispatcher }) => {
+            dispatchers.push(eventDispatcher);
+          },
+          close: closeSpy,
+        };
+      },
+    });
+
+    // 1. Initial idle state
+    expect(adapter.getHealth()).toEqual({
+      mode: "websocket",
+      state: "idle",
+      wsErrorCount: 0,
+      consecutiveErrors: 0,
+      reconnectCount: 0,
+    });
+
+    // 2. Connected after start()
+    await adapter.start();
+    expect(adapter.getHealth().state).toBe("connected");
+    expect(factoryCount).toBe(1);
+
+    const receiveHandler = dispatchers[0]?.handles.get("im.message.receive_v1");
+    expect(typeof receiveHandler).toBe("function");
+
+    // 3. WS parse errors increment error counters and set state to "error"
+    await receiveHandler?.({ bad: "payload" });
+    const afterErr = adapter.getHealth();
+    expect(afterErr.state).toBe("error");
+    expect(afterErr.wsErrorCount).toBe(1);
+    expect(afterErr.consecutiveErrors).toBe(1);
+    expect(afterErr.lastError).toBeTruthy();
+    expect(afterErr.lastErrorAt).toBeTruthy();
+
+    // 4. Valid inbound WS message sets lastInboundAt, resets consecutiveErrors, restores "connected"
+    await receiveHandler?.({
+      event_id: "evt-health-1",
+      sender: { sender_id: { open_id: "ou_health" } },
+      message: {
+        message_id: "om_health_1",
+        chat_id: "oc_health",
+        chat_type: "p2p",
+        message_type: "text",
+        content: JSON.stringify({ text: "ping" }),
+      },
+    });
+    const afterInbound = adapter.getHealth();
+    expect(afterInbound.state).toBe("connected");
+    expect(afterInbound.wsErrorCount).toBe(1);
+    expect(afterInbound.consecutiveErrors).toBe(0);
+    expect(afterInbound.lastInboundAt).toBeTruthy();
+
+    // 5. Manual reconnectWs() restarts client and increments reconnectCount
+    const reconnected = await adapter.reconnectWs();
+    expect(reconnected).toBe(true);
+    expect(factoryCount).toBe(2);
+    expect(closeSpies[0]).toHaveBeenCalledTimes(1);
+    const afterManualReconnect = adapter.getHealth();
+    expect(afterManualReconnect.state).toBe("connected");
+    expect(afterManualReconnect.reconnectCount).toBe(1);
+
+    // 6. 3 consecutive WS errors trigger watchdog auto-reconnect (even when previous close throws)
+    const receiveHandler2 = dispatchers[1]?.handles.get("im.message.receive_v1");
+    await receiveHandler2?.({ bad: 1 });
+    await receiveHandler2?.({ bad: 2 });
+    await receiveHandler2?.({ bad: 3 });
+    expect(adapter.getHealth().consecutiveErrors).toBe(3);
+
+    await vi.advanceTimersByTimeAsync(550);
+    // Allow microtasks from reconnectWs() to settle
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(factoryCount).toBe(3);
+    expect(adapter.getHealth().reconnectCount).toBe(2);
+    expect(adapter.getHealth().state).toBe("connected");
+    expect(adapter.getHealth().consecutiveErrors).toBe(0);
+
+    // 7. stop() sets state to "stopped", clears watchdog, and disables reconnectWs()
+    await adapter.stop();
+    expect(adapter.getHealth().state).toBe("stopped");
+    expect(await adapter.reconnectWs()).toBe(false);
+    await vi.advanceTimersByTimeAsync(1500);
+    expect(factoryCount).toBe(3);
+    vi.useRealTimers();
   });
 });

@@ -5,5 +5,6 @@ export * from "./daemon.js";
 export * from "./feishu-adapter.js";
 export * from "./formatter.js";
 export * from "./progress-tracker.js";
+export * from "./reminder-service.js";
 export * from "./telegram-adapter.js";
 export * from "./webhook-server.js";

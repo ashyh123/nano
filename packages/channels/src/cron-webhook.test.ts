@@ -5,7 +5,12 @@ import path from "node:path";
 import { openSqliteDb } from "@pa/memory";
 import type { CronJob, SednaWebhookEvent } from "@pa/protocol";
 import { afterEach, describe, expect, it } from "vitest";
-import { CronScheduler, computeNextRunAt } from "./cron-scheduler.js";
+import {
+  CronScheduler,
+  computeNextRunAt,
+  isOneShotSchedule,
+  parseReminderSchedule,
+} from "./cron-scheduler.js";
 import { SednaWebhookServer } from "./webhook-server.js";
 
 function signSednaBody(body: string | Buffer, secret: string): string {
@@ -91,6 +96,189 @@ describe("computeNextRunAt", () => {
 
     for (const expr of invalid) {
       expect(() => computeNextRunAt(expr, base), `expected "${expr}" to throw`).toThrow();
+    }
+  });
+
+  it("supports once:<ISO> and rejects invalid once timestamps", () => {
+    const base = new Date("2026-12-21T08:00:00.000Z");
+
+    expect(isOneShotSchedule("once:2026-12-22T09:00:00.000Z")).toBe(true);
+    expect(isOneShotSchedule("ONCE:2026-12-22T09:00:00Z")).toBe(true);
+    expect(isOneShotSchedule("  once:2026-12-22T09:00:00+08:00  ")).toBe(true);
+    expect(isOneShotSchedule("every:15m")).toBe(false);
+    expect(isOneShotSchedule("daily:09:00")).toBe(false);
+
+    expect(computeNextRunAt("once:2026-12-22T09:00:00.000Z", base).toISOString()).toBe(
+      "2026-12-22T09:00:00.000Z",
+    );
+    expect(computeNextRunAt("once:2026-12-22T09:00:00+08:00", base).toISOString()).toBe(
+      "2026-12-22T01:00:00.000Z",
+    );
+
+    const localOnce = computeNextRunAt("once:2026-12-22 09:30", base);
+    expect(localOnce.getFullYear()).toBe(2026);
+    expect(localOnce.getMonth()).toBe(11);
+    expect(localOnce.getDate()).toBe(22);
+    expect(localOnce.getHours()).toBe(9);
+    expect(localOnce.getMinutes()).toBe(30);
+
+    for (const bad of [
+      "once:",
+      "once:not-a-date",
+      "once:2026-02-30T09:00:00Z",
+      "once:2026-12-22 25:00",
+      "once:2026-12-22T09:00:00+24:00",
+    ]) {
+      expect(() => computeNextRunAt(bad, base), `expected "${bad}" to throw`).toThrow();
+    }
+  });
+});
+
+describe("parseReminderSchedule", () => {
+  it("parses relative durations with and without in: prefix", () => {
+    const now = new Date("2026-12-21T10:00:00.000Z");
+
+    const thirtySec = parseReminderSchedule("30s", now);
+    expect(thirtySec.oneShot).toBe(true);
+    expect(thirtySec.nextRunAt.toISOString()).toBe("2026-12-21T10:00:30.000Z");
+    expect(thirtySec.scheduleExpr).toBe("once:2026-12-21T10:00:30.000Z");
+
+    const tenMin = parseReminderSchedule("10m", now);
+    expect(tenMin.scheduleExpr).toBe("once:2026-12-21T10:10:00.000Z");
+
+    const twoHours = parseReminderSchedule("2h", now);
+    expect(twoHours.scheduleExpr).toBe("once:2026-12-21T12:00:00.000Z");
+
+    const combined = parseReminderSchedule("1h30m", now);
+    expect(combined.scheduleExpr).toBe("once:2026-12-21T11:30:00.000Z");
+
+    const combinedWithSec = parseReminderSchedule("1h30m15s", now);
+    expect(combinedWithSec.scheduleExpr).toBe("once:2026-12-21T11:30:15.000Z");
+
+    const prefixed = parseReminderSchedule("in:10m", now);
+    expect(prefixed.oneShot).toBe(true);
+    expect(prefixed.scheduleExpr).toBe("once:2026-12-21T10:10:00.000Z");
+
+    expect(parseReminderSchedule("in:30s", now).scheduleExpr).toBe("once:2026-12-21T10:00:30.000Z");
+    expect(parseReminderSchedule("in:1h30m", now).scheduleExpr).toBe(
+      "once:2026-12-21T11:30:00.000Z",
+    );
+  });
+
+  it("parses at:HH:MM and HH:MM in local time with rollover to tomorrow", () => {
+    const before = new Date(2026, 11, 21, 17, 0, 0, 0);
+    const sameDay = parseReminderSchedule("at:18:30", before);
+    expect(sameDay.oneShot).toBe(true);
+    expect(sameDay.nextRunAt.getFullYear()).toBe(2026);
+    expect(sameDay.nextRunAt.getMonth()).toBe(11);
+    expect(sameDay.nextRunAt.getDate()).toBe(21);
+    expect(sameDay.nextRunAt.getHours()).toBe(18);
+    expect(sameDay.nextRunAt.getMinutes()).toBe(30);
+    expect(sameDay.scheduleExpr).toBe(`once:${sameDay.nextRunAt.toISOString()}`);
+
+    const bareSameDay = parseReminderSchedule("18:30", before);
+    expect(bareSameDay.scheduleExpr).toBe(sameDay.scheduleExpr);
+
+    const exact = new Date(2026, 11, 21, 18, 30, 0, 0);
+    const tomorrow = parseReminderSchedule("18:30", exact);
+    expect(tomorrow.oneShot).toBe(true);
+    expect(tomorrow.nextRunAt.getDate()).toBe(22);
+    expect(tomorrow.nextRunAt.getHours()).toBe(18);
+    expect(tomorrow.nextRunAt.getMinutes()).toBe(30);
+
+    const after = new Date(2026, 11, 21, 19, 0, 0, 0);
+    const atTomorrow = parseReminderSchedule("at:18:30", after);
+    expect(atTomorrow.nextRunAt.getDate()).toBe(22);
+  });
+
+  it("parses explicit local datetime, ISO-8601, and once:<ISO> timestamps", () => {
+    const now = new Date(2026, 11, 21, 8, 0, 0, 0);
+
+    const localDt = parseReminderSchedule("2026-12-22 09:45", now);
+    expect(localDt.oneShot).toBe(true);
+    expect(localDt.nextRunAt.getDate()).toBe(22);
+    expect(localDt.nextRunAt.getHours()).toBe(9);
+    expect(localDt.nextRunAt.getMinutes()).toBe(45);
+    expect(localDt.scheduleExpr).toBe(`once:${localDt.nextRunAt.toISOString()}`);
+
+    const isoUtc = parseReminderSchedule("2026-12-22T09:00:00Z", new Date("2026-12-21T08:00:00Z"));
+    expect(isoUtc.oneShot).toBe(true);
+    expect(isoUtc.scheduleExpr).toBe("once:2026-12-22T09:00:00.000Z");
+
+    const isoOffset = parseReminderSchedule(
+      "2026-12-22T09:00:00+08:00",
+      new Date("2026-12-21T08:00:00Z"),
+    );
+    expect(isoOffset.oneShot).toBe(true);
+    expect(isoOffset.scheduleExpr).toBe("once:2026-12-22T01:00:00.000Z");
+
+    const onceIso = parseReminderSchedule(
+      "once:2026-12-22T10:00:00Z",
+      new Date("2026-12-21T08:00:00Z"),
+    );
+    expect(onceIso.oneShot).toBe(true);
+    expect(onceIso.scheduleExpr).toBe("once:2026-12-22T10:00:00.000Z");
+
+    const onceLocal = parseReminderSchedule("once:2026-12-22 14:15", now);
+    expect(onceLocal.oneShot).toBe(true);
+    expect(onceLocal.nextRunAt.getDate()).toBe(22);
+    expect(onceLocal.nextRunAt.getHours()).toBe(14);
+    expect(onceLocal.nextRunAt.getMinutes()).toBe(15);
+  });
+
+  it("delegates recurring schedules to computeNextRunAt", () => {
+    const now = new Date(2026, 11, 21, 8, 0, 0, 0);
+
+    const daily = parseReminderSchedule("daily:09:30", now);
+    expect(daily.oneShot).toBe(false);
+    expect(daily.scheduleExpr).toBe("daily:09:30");
+    expect(daily.nextRunAt.getHours()).toBe(9);
+    expect(daily.nextRunAt.getMinutes()).toBe(30);
+
+    const everyMin = parseReminderSchedule("every:15m", now);
+    expect(everyMin.oneShot).toBe(false);
+    expect(everyMin.scheduleExpr).toBe("every:15m");
+    expect(everyMin.nextRunAt.getTime()).toBe(now.getTime() + 15 * 60_000);
+
+    const everyHour = parseReminderSchedule("every:2h", now);
+    expect(everyHour.oneShot).toBe(false);
+    expect(everyHour.scheduleExpr).toBe("every:2h");
+    expect(everyHour.nextRunAt.getTime()).toBe(now.getTime() + 2 * 3_600_000);
+
+    const cron = parseReminderSchedule("0 9 * * *", now);
+    expect(cron.oneShot).toBe(false);
+    expect(cron.scheduleExpr).toBe("0 9 * * *");
+    expect(cron.nextRunAt.getHours()).toBe(9);
+    expect(cron.nextRunAt.getMinutes()).toBe(0);
+  });
+
+  it("rejects past timestamps, zero/negative durations, and invalid inputs", () => {
+    const now = new Date("2026-12-21T10:00:00.000Z");
+
+    const invalid = [
+      "",
+      "   ",
+      "0s",
+      "0m",
+      "in:0m",
+      "in:0h0m0s",
+      "-10m",
+      "in:-5m",
+      "at:24:00",
+      "25:10",
+      "18:60",
+      "2026-12-21T09:59:59.000Z",
+      "2026-12-21T10:00:00.000Z",
+      "once:2026-12-21T09:00:00.000Z",
+      "once:2026-12-21T10:00:00.000Z",
+      "once:invalid",
+      "2026-02-30 10:00",
+      "tomorrowish",
+      "10d",
+    ];
+
+    for (const input of invalid) {
+      expect(() => parseReminderSchedule(input, now), `expected "${input}" to throw`).toThrow();
     }
   });
 });
@@ -240,6 +428,130 @@ describe("CronScheduler", () => {
     // Remove job
     expect(scheduler.removeJob("slow-fail")).toBe(true);
     expect(scheduler.removeJob("slow-fail")).toBe(false);
+    expect(scheduler.listJobs()).toEqual([]);
+  });
+
+  it("fires one-shot jobs exactly once on success or failure and disables them", async () => {
+    const dbPath = makeTempDb();
+    const base = new Date("2026-12-21T10:00:00.000Z");
+    const triggered: string[] = [];
+
+    const scheduler = new CronScheduler({
+      dbPath,
+      onTrigger: (job) => {
+        triggered.push(job.name);
+        if (job.name === "once-fail") {
+          throw new Error("popup failed");
+        }
+      },
+    });
+    schedulers.push(scheduler);
+
+    const okJob = scheduler.addJob({
+      name: "once-ok",
+      scheduleExpr: "once:2026-12-21T10:05:00.000Z",
+      actionKind: "popup_reminder",
+      payload: { title: "Water", message: "Drink" },
+      now: base,
+    });
+    const failJob = scheduler.addJob({
+      name: "once-fail",
+      scheduleExpr: "once:2026-12-21T10:06:00.000Z",
+      actionKind: "popup_reminder",
+      payload: { title: "Standup", message: "Join" },
+      now: base,
+    });
+
+    // Reject past one-shot by default, allow when allowPast=true
+    expect(() =>
+      scheduler.addJob({
+        name: "once-past-reject",
+        scheduleExpr: "once:2026-12-21T09:59:00.000Z",
+        actionKind: "popup_reminder",
+        payload: { title: "Past", message: "Nope" },
+        now: base,
+      }),
+    ).toThrow(/future/);
+
+    const pastAllowed = scheduler.addJob({
+      name: "once-past-ok",
+      scheduleExpr: "once:2026-12-21T09:59:00.000Z",
+      actionKind: "popup_reminder",
+      payload: { title: "Past", message: "Allowed" },
+      now: base,
+      allowPast: true,
+    });
+    expect(pastAllowed.enabled).toBe(true);
+    expect(pastAllowed.nextRunAt).toBe("2026-12-21T09:59:00.000Z");
+
+    const firstTick = await scheduler.tick(new Date("2026-12-21T10:10:00.000Z"));
+    expect(firstTick).toHaveLength(3);
+    expect(triggered).toEqual(["once-past-ok", "once-ok", "once-fail"]);
+
+    for (const summary of firstTick) {
+      expect(summary.nextRunAt).toBe("");
+    }
+    expect(firstTick.find((s) => s.jobId === okJob.id)?.status).toBe("completed");
+    expect(firstTick.find((s) => s.jobId === failJob.id)?.status).toBe("failed");
+    expect(firstTick.find((s) => s.jobId === failJob.id)?.error).toBe("popup failed");
+
+    const okAfter = scheduler.getJobByIdOrName(okJob.id);
+    expect(okAfter?.enabled).toBe(false);
+    expect(okAfter?.nextRunAt).toBeUndefined();
+    expect(okAfter?.lastStatus).toBe("completed");
+    expect(okAfter?.lastRunAt).toBe("2026-12-21T10:10:00.000Z");
+
+    const failAfter = scheduler.getJobByIdOrName(failJob.name);
+    expect(failAfter?.enabled).toBe(false);
+    expect(failAfter?.nextRunAt).toBeUndefined();
+    expect(failAfter?.lastStatus).toBe("failed");
+    expect(failAfter?.lastError).toBe("popup failed");
+
+    // Subsequent ticks must never re-fire one-shot jobs
+    const secondTick = await scheduler.tick(new Date("2026-12-21T11:00:00.000Z"));
+    expect(secondTick).toEqual([]);
+    expect(triggered).toHaveLength(3);
+  });
+
+  it("supports getJobByIdOrName and removeJobByIdOrName matching id before name", () => {
+    const dbPath = makeTempDb();
+    const base = new Date("2026-12-21T10:00:00.000Z");
+
+    const scheduler = new CronScheduler({
+      dbPath,
+      onTrigger: () => {},
+    });
+    schedulers.push(scheduler);
+
+    const first = scheduler.addJob({
+      name: "reminder-alpha",
+      scheduleExpr: "every:30m",
+      actionKind: "popup_reminder",
+      payload: { title: "Alpha", message: "First" },
+      now: base,
+    });
+    const second = scheduler.addJob({
+      name: first.id,
+      scheduleExpr: "every:1h",
+      actionKind: "popup_reminder",
+      payload: { title: "Shadow", message: "Named like first id" },
+      now: base,
+    });
+
+    // Exact id takes precedence over name
+    expect(scheduler.getJobByIdOrName(first.id)?.id).toBe(first.id);
+    expect(scheduler.getJobByIdOrName("reminder-alpha")?.id).toBe(first.id);
+    expect(scheduler.getJobByIdOrName(second.id)?.id).toBe(second.id);
+    expect(scheduler.getJobByIdOrName("missing")).toBeNull();
+    expect(scheduler.getJobByIdOrName("   ")).toBeNull();
+
+    // Remove by id removes exact id match
+    const removedById = scheduler.removeJobByIdOrName(first.id);
+    expect(removedById?.id).toBe(first.id);
+    // Now matching first.id resolves to `second` by name
+    const removedByName = scheduler.removeJobByIdOrName(first.id);
+    expect(removedByName?.id).toBe(second.id);
+    expect(scheduler.removeJobByIdOrName("nonexistent")).toBeNull();
     expect(scheduler.listJobs()).toEqual([]);
   });
 });
