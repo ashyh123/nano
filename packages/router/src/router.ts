@@ -2661,6 +2661,7 @@ export class ThinRouter {
   ): DreamCompletionResult {
     if (record.status === "completed") {
       this.pendingMemoryRefresh = true;
+      void this.memory.l1.backfillEmbeddings(100).catch(() => {});
     }
 
     const pendingProposals =
@@ -2863,7 +2864,7 @@ export class ThinRouter {
       }),
       execute: async (_toolCallId, params) => {
         this.turnUsedMemoryRecall = true;
-        const result = this.memory.l1.recall(params.query, {
+        const result = await this.memory.l1.recallHybrid(params.query, {
           limit: params.limit,
           slotPrefix: params.slotPrefix,
         });
@@ -2935,6 +2936,7 @@ export class ThinRouter {
               params.source ?? "router",
             );
             this.writeBudgetTracker.consume(1);
+            void this.memory.l1.indexSlot(slot).catch(() => {});
             this.turnProvenance.push(
               MemoryProvenanceSchema.parse({
                 layer: "L1_SLOT",
@@ -2951,6 +2953,7 @@ export class ThinRouter {
             params.importance,
           );
           this.writeBudgetTracker.consume(1);
+          void this.memory.l1.indexNarrative(entry).catch(() => {});
           this.turnProvenance.push(
             MemoryProvenanceSchema.parse({
               layer: "L1_NARRATIVE",
@@ -3587,14 +3590,14 @@ export class ThinRouter {
           };
 
           const bindings: PtcToolBindings = {
-            memory_recall: (query: unknown, opts?: unknown) => {
+            memory_recall: async (query: unknown, opts?: unknown) => {
               this.turnUsedMemoryRecall = true;
               const q = typeof query === "string" ? query : "";
               const optObj =
                 opts && typeof opts === "object"
                   ? (opts as { limit?: unknown; slotPrefix?: unknown })
                   : undefined;
-              const result = this.memory.l1.recall(q, {
+              const result = await this.memory.l1.recallHybrid(q, {
                 limit: typeof optObj?.limit === "number" ? optObj.limit : undefined,
                 slotPrefix: typeof optObj?.slotPrefix === "string" ? optObj.slotPrefix : undefined,
               });
@@ -4531,7 +4534,7 @@ export class ThinRouter {
       return { answered: false, provenance: [] };
     }
 
-    let recalled = this.memory.l1.recall(event.reason, { limit: 5 });
+    let recalled = await this.memory.l1.recallHybrid(event.reason, { limit: 5 });
     let match = matchSlotForNeedInput(event.reason, event.choices, recalled.slots);
 
     if (!match) {
@@ -4539,7 +4542,7 @@ export class ThinRouter {
         .join(" ")
         .trim();
       if (fallbackQuery.length > 0 && fallbackQuery !== event.reason.trim()) {
-        recalled = this.memory.l1.recall(fallbackQuery, { limit: 5 });
+        recalled = await this.memory.l1.recallHybrid(fallbackQuery, { limit: 5 });
         match = matchSlotForNeedInput(event.reason, event.choices, recalled.slots);
       }
     }

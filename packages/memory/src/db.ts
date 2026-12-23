@@ -1,6 +1,9 @@
 import { mkdirSync } from "node:fs";
+import { createRequire } from "node:module";
 import { dirname } from "node:path";
 import Database from "better-sqlite3";
+
+const require = createRequire(import.meta.url);
 
 const SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS l1_state_slots (
@@ -227,7 +230,45 @@ CREATE INDEX IF NOT EXISTS idx_routing_records_created_at
 
 CREATE INDEX IF NOT EXISTS idx_routing_records_task_id
   ON routing_records(task_id);
+
+CREATE TABLE IF NOT EXISTS l1_embeddings (
+  entity_type TEXT NOT NULL,
+  entity_id TEXT NOT NULL,
+  model TEXT NOT NULL,
+  dims INTEGER NOT NULL,
+  content_hash TEXT NOT NULL,
+  vector BLOB NOT NULL,
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY (entity_type, entity_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_l1_embeddings_type ON l1_embeddings(entity_type);
 `;
+
+const L1_VEC_TABLE_SQL = `
+CREATE VIRTUAL TABLE IF NOT EXISTS l1_semantic_vec USING vec0(
+  entity_key TEXT PRIMARY KEY,
+  embedding float[1024] distance_metric=cosine
+);
+`;
+
+/**
+ * Best-effort load of the native `sqlite-vec` extension and creation of `l1_semantic_vec`.
+ * Returns `false` when the extension cannot be loaded so SQLite callers keep working.
+ */
+export function tryLoadSqliteVec(db: Database.Database): boolean {
+  try {
+    const sqliteVec = require("sqlite-vec") as { load?: (target: Database.Database) => void };
+    if (typeof sqliteVec?.load !== "function") {
+      return false;
+    }
+    sqliteVec.load(db);
+    db.exec(L1_VEC_TABLE_SQL);
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 /**
  * Open a general-purpose SQLite database with WAL mode and foreign keys enabled.
@@ -278,6 +319,7 @@ export function openMemoryDb(dbPath: string, options?: { readonly?: boolean }): 
   const db = openSqliteDb(dbPath, SCHEMA_SQL, options);
   if (!options?.readonly) {
     migrateMemoryDb(db);
+    tryLoadSqliteVec(db);
   }
   return db;
 }

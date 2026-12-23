@@ -10,6 +10,7 @@ import {
 } from "@pa/protocol";
 import type Database from "better-sqlite3";
 import { sanitizeFtsQuery } from "./db.js";
+import { fuseRrf, L1VectorStore, type VectorSearchHit } from "./l1-vector.js";
 import { containsForbiddenPromptMarker } from "./system-prompt-budget.js";
 
 const HALF_LIFE_DAYS = 10;
@@ -242,6 +243,7 @@ export class StateSlots {
   constructor(
     private readonly db: Database.Database,
     writeBudget?: Partial<MemoryWriteBudgetConfig>,
+    private readonly vectorStore?: L1VectorStore,
   ) {
     this.guard = new MemoryWriteGuard(writeBudget);
   }
@@ -318,12 +320,17 @@ export class StateSlots {
 
   deleteSlot(key: string): boolean {
     const result = this.db.prepare("DELETE FROM l1_state_slots WHERE key = ?").run(key);
-    return result.changes > 0;
+    if (result.changes > 0) {
+      this.vectorStore?.delete("slot", key);
+      return true;
+    }
+    return false;
   }
 
   replaceAllSlots(slots: StateSlot[]): void {
     const run = this.db.transaction(() => {
       this.db.prepare("DELETE FROM l1_state_slots").run();
+      this.vectorStore?.clearByType("slot");
       const insert = this.db.prepare(
         `INSERT INTO l1_state_slots (key, value, source, updated_at, version)
          VALUES (?, ?, ?, ?, ?)`,
@@ -383,6 +390,7 @@ export class NarrativeStream {
   constructor(
     private readonly db: Database.Database,
     writeBudget?: Partial<MemoryWriteBudgetConfig>,
+    private readonly vectorStore?: L1VectorStore,
   ) {
     this.guard = new MemoryWriteGuard(writeBudget);
   }
@@ -419,17 +427,22 @@ export class NarrativeStream {
 
       const excess = countRow.cnt - maxNarratives;
       if (excess > 0) {
-        this.db
+        const toEvict = this.db
           .prepare(
-            `DELETE FROM l1_narrative_stream
-             WHERE id IN (
-               SELECT id FROM l1_narrative_stream
-               WHERE id != ?
-               ORDER BY importance ASC, created_at ASC, rowid ASC
-               LIMIT ?
-             )`,
+            `SELECT id FROM l1_narrative_stream
+             WHERE id != ?
+             ORDER BY importance ASC, created_at ASC, rowid ASC
+             LIMIT ?`,
           )
-          .run(id, excess);
+          .all(id, excess) as Array<{ id: string }>;
+        if (toEvict.length > 0) {
+          const evictedIds = toEvict.map((row) => row.id);
+          const placeholders = evictedIds.map(() => "?").join(", ");
+          this.db
+            .prepare(`DELETE FROM l1_narrative_stream WHERE id IN (${placeholders})`)
+            .run(...evictedIds);
+          this.vectorStore?.deleteMany("narrative", evictedIds);
+        }
       }
     });
 
@@ -538,6 +551,27 @@ export class NarrativeStream {
     }));
   }
 
+  getByIds(ids: string[]): NarrativeEntry[] {
+    if (ids.length === 0) {
+      return [];
+    }
+    const placeholders = ids.map(() => "?").join(", ");
+    const rows = this.db
+      .prepare(
+        `SELECT id, content, tags, importance, created_at
+         FROM l1_narrative_stream
+         WHERE id IN (${placeholders})`,
+      )
+      .all(...ids) as NarrativeRow[];
+    return rows.map((row) => ({
+      id: row.id,
+      content: row.content,
+      tags: parseTags(row.tags),
+      importance: row.importance,
+      createdAt: row.created_at,
+    }));
+  }
+
   deleteByIds(ids: string[]): number {
     if (ids.length === 0) {
       return 0;
@@ -546,12 +580,16 @@ export class NarrativeStream {
     const result = this.db
       .prepare(`DELETE FROM l1_narrative_stream WHERE id IN (${placeholders})`)
       .run(...ids);
+    if (result.changes > 0) {
+      this.vectorStore?.deleteMany("narrative", ids);
+    }
     return result.changes;
   }
 
   replaceAllNarratives(entries: NarrativeEntry[]): void {
     const run = this.db.transaction(() => {
       this.db.prepare("DELETE FROM l1_narrative_stream").run();
+      this.vectorStore?.clearByType("narrative");
       const insert = this.db.prepare(
         `INSERT INTO l1_narrative_stream (id, content, tags, importance, created_at)
          VALUES (?, ?, ?, ?, ?)`,
@@ -610,7 +648,10 @@ function mapTopicRow(row: TopicRow): TopicEntry {
 }
 
 export class TopicIndex {
-  constructor(private readonly db: Database.Database) {}
+  constructor(
+    private readonly db: Database.Database,
+    private readonly vectorStore?: L1VectorStore,
+  ) {}
 
   upsertTopic(input: UpsertTopicInput): TopicEntry {
     const fieldsToCheck: ReadonlyArray<[string, string]> = [
@@ -675,6 +716,9 @@ export class TopicIndex {
   }
 
   archiveTopic(slug: string): boolean {
+    const existing = this.db.prepare("SELECT id FROM l1_topic_index WHERE slug = ?").get(slug) as
+      | { id: string }
+      | undefined;
     const updatedAt = new Date().toISOString();
     const result = this.db
       .prepare(
@@ -683,7 +727,29 @@ export class TopicIndex {
          WHERE slug = ? AND status != 'archived'`,
       )
       .run(updatedAt, slug);
-    return result.changes > 0;
+    if (result.changes > 0) {
+      if (existing) {
+        this.vectorStore?.delete("topic", existing.id);
+      }
+      return true;
+    }
+    return false;
+  }
+
+  getActiveByIds(ids: string[]): TopicEntry[] {
+    if (ids.length === 0) {
+      return [];
+    }
+    const placeholders = ids.map(() => "?").join(", ");
+    const rows = this.db
+      .prepare(
+        `SELECT id, slug, title, summary, synonyms_json, ledger_refs_json,
+                weight, status, updated_at, created_at
+         FROM l1_topic_index
+         WHERE status = 'active' AND id IN (${placeholders})`,
+      )
+      .all(...ids) as TopicRow[];
+    return rows.map(mapTopicRow);
   }
 
   getBySlug(slug: string): TopicEntry | null {
@@ -751,6 +817,7 @@ export class TopicIndex {
   replaceAllTopics(topics: TopicEntry[]): void {
     const run = this.db.transaction(() => {
       this.db.prepare("DELETE FROM l1_topic_index").run();
+      this.vectorStore?.clearByType("topic");
       const insert = this.db.prepare(
         `INSERT INTO l1_topic_index (
            id, slug, title, summary, synonyms_json, ledger_refs_json,
@@ -788,6 +855,42 @@ export interface UnifiedRecallResult {
   narratives: NarrativeRecallResult[];
   topics: TopicEntry[];
   provenance: MemoryProvenance[];
+  retrievalMode?: "hybrid" | "fts_only";
+}
+
+function buildProvenance(
+  slots: StateSlot[],
+  topics: TopicEntry[],
+  narratives: NarrativeRecallResult[],
+): MemoryProvenance[] {
+  return [
+    ...slots.map((slot) =>
+      MemoryProvenanceSchema.parse({
+        layer: "L1_SLOT",
+        refId: slot.key,
+        label: `${slot.key}=${slot.value}`,
+        timestamp: slot.updatedAt,
+      }),
+    ),
+    ...topics.map((topic) =>
+      MemoryProvenanceSchema.parse({
+        layer: "L1_TOPIC",
+        refId: topic.slug,
+        label: `${topic.title}: ${topic.summary}`.slice(0, 80),
+        score: topic.weight,
+        timestamp: topic.updatedAt,
+      }),
+    ),
+    ...narratives.map((n) =>
+      MemoryProvenanceSchema.parse({
+        layer: "L1_NARRATIVE",
+        refId: n.id,
+        label: n.content.slice(0, 80),
+        score: n.score,
+        timestamp: n.createdAt,
+      }),
+    ),
+  ];
 }
 
 export class L1RightBrain {
@@ -795,12 +898,18 @@ export class L1RightBrain {
   readonly narratives: NarrativeStream;
   readonly topics: TopicIndex;
   readonly writeBudget: MemoryWriteBudgetConfig;
+  readonly vectors: L1VectorStore;
 
-  constructor(db: Database.Database, writeBudget?: Partial<MemoryWriteBudgetConfig>) {
+  constructor(
+    db: Database.Database,
+    writeBudget?: Partial<MemoryWriteBudgetConfig>,
+    vectorStore?: L1VectorStore,
+  ) {
     this.writeBudget = resolveWriteBudgetConfig(writeBudget);
-    this.slots = new StateSlots(db, this.writeBudget);
-    this.narratives = new NarrativeStream(db, this.writeBudget);
-    this.topics = new TopicIndex(db);
+    this.vectors = vectorStore ?? new L1VectorStore(db, null);
+    this.slots = new StateSlots(db, this.writeBudget, this.vectors);
+    this.narratives = new NarrativeStream(db, this.writeBudget, this.vectors);
+    this.topics = new TopicIndex(db, this.vectors);
   }
 
   recall(query: string, opts?: UnifiedRecallOptions): UnifiedRecallResult {
@@ -821,35 +930,7 @@ export class L1RightBrain {
 
     const narratives = this.narratives.recall(query, limit, opts?.now);
     const topics = this.topics.search(query, limit);
-
-    const provenance: MemoryProvenance[] = [
-      ...matchedSlots.map((slot) =>
-        MemoryProvenanceSchema.parse({
-          layer: "L1_SLOT",
-          refId: slot.key,
-          label: `${slot.key}=${slot.value}`,
-          timestamp: slot.updatedAt,
-        }),
-      ),
-      ...topics.map((topic) =>
-        MemoryProvenanceSchema.parse({
-          layer: "L1_TOPIC",
-          refId: topic.slug,
-          label: `${topic.title}: ${topic.summary}`.slice(0, 80),
-          score: topic.weight,
-          timestamp: topic.updatedAt,
-        }),
-      ),
-      ...narratives.map((n) =>
-        MemoryProvenanceSchema.parse({
-          layer: "L1_NARRATIVE",
-          refId: n.id,
-          label: n.content.slice(0, 80),
-          score: n.score,
-          timestamp: n.createdAt,
-        }),
-      ),
-    ];
+    const provenance = buildProvenance(matchedSlots, topics, narratives);
 
     return {
       slots: matchedSlots,
@@ -857,5 +938,180 @@ export class L1RightBrain {
       topics,
       provenance,
     };
+  }
+
+  async recallHybrid(query: string, opts?: UnifiedRecallOptions): Promise<UnifiedRecallResult> {
+    const ftsResult = this.recall(query, opts);
+    const trimmedQuery = query.trim();
+    if (!this.vectors.hasProvider || !trimmedQuery || trimmedQuery === "*") {
+      return {
+        ...ftsResult,
+        retrievalMode: "fts_only",
+      };
+    }
+
+    const limit = Math.max(1, opts?.limit ?? 10);
+    let vecHits: VectorSearchHit[];
+    try {
+      vecHits = await this.vectors.search(trimmedQuery, {
+        entityTypes: ["narrative", "topic", "slot"],
+        limit: Math.max(limit * 3, 20),
+        minSimilarity: 0.35,
+      });
+    } catch {
+      return {
+        ...ftsResult,
+        retrievalMode: "fts_only",
+      };
+    }
+
+    const narrativeVecHits = vecHits
+      .filter((h) => h.entityType === "narrative")
+      .map((h) => ({ id: h.entityId, similarity: h.similarity }));
+    const topicVecHits = vecHits
+      .filter((h) => h.entityType === "topic")
+      .map((h) => ({ id: h.entityId, similarity: h.similarity }));
+    const slotVecHits = vecHits
+      .filter((h) => h.entityType === "slot" && h.similarity >= 0.45)
+      .map((h) => ({ id: h.entityId, similarity: h.similarity }));
+
+    // Merge slots respecting slotPrefix
+    const slotByKey = new Map<string, StateSlot>();
+    for (const s of ftsResult.slots) {
+      slotByKey.set(s.key, s);
+    }
+    for (const hit of slotVecHits) {
+      if (slotByKey.has(hit.id)) {
+        continue;
+      }
+      if (opts?.slotPrefix !== undefined && !hit.id.startsWith(opts.slotPrefix)) {
+        continue;
+      }
+      const slot = this.slots.getSlot(hit.id);
+      if (slot) {
+        slotByKey.set(slot.key, slot);
+      }
+    }
+    const slotRrf = fuseRrf(
+      ftsResult.slots.map((s) => ({ id: s.key })),
+      slotVecHits.filter((h) => slotByKey.has(h.id)),
+    );
+    const mergedSlots = Array.from(slotByKey.values()).sort(
+      (a, b) => (slotRrf.get(b.key) ?? 0) - (slotRrf.get(a.key) ?? 0),
+    );
+
+    // Merge active topics
+    const topicById = new Map<string, TopicEntry>();
+    for (const t of ftsResult.topics) {
+      topicById.set(t.id, t);
+    }
+    const missingTopicIds = topicVecHits.map((h) => h.id).filter((id) => !topicById.has(id));
+    for (const t of this.topics.getActiveByIds(missingTopicIds)) {
+      topicById.set(t.id, t);
+    }
+    const topicRrf = fuseRrf(
+      ftsResult.topics,
+      topicVecHits.filter((h) => topicById.has(h.id)),
+    );
+    const mergedTopics = Array.from(topicById.values())
+      .sort((a, b) => (topicRrf.get(b.id) ?? 0) - (topicRrf.get(a.id) ?? 0))
+      .slice(0, limit);
+
+    // Merge narratives with mild half-life decay
+    const narrativeById = new Map<string, NarrativeEntry>();
+    for (const n of ftsResult.narratives) {
+      narrativeById.set(n.id, n);
+    }
+    const missingNarrativeIds = narrativeVecHits
+      .map((h) => h.id)
+      .filter((id) => !narrativeById.has(id));
+    for (const n of this.narratives.getByIds(missingNarrativeIds)) {
+      narrativeById.set(n.id, n);
+    }
+    const narrativeRrf = fuseRrf(
+      ftsResult.narratives,
+      narrativeVecHits.filter((h) => narrativeById.has(h.id)),
+    );
+    const mergedNarratives: NarrativeRecallResult[] = Array.from(narrativeById.values())
+      .map((n) => {
+        const rrfScore = narrativeRrf.get(n.id) ?? 0;
+        const decay = computeHalfLifeDecay(n.createdAt, opts?.now);
+        const score = rrfScore * (0.5 + 0.5 * decay);
+        return {
+          ...n,
+          score,
+        };
+      })
+      .sort((a, b) => b.score - a.score)
+      .slice(0, limit);
+
+    const provenance = buildProvenance(mergedSlots, mergedTopics, mergedNarratives);
+    return {
+      slots: mergedSlots,
+      narratives: mergedNarratives,
+      topics: mergedTopics,
+      provenance,
+      retrievalMode: "hybrid",
+    };
+  }
+
+  indexSlot(slot: StateSlot): Promise<boolean> {
+    return this.vectors.upsert("slot", slot.key, `${slot.key}: ${slot.value}`);
+  }
+
+  indexNarrative(entry: NarrativeEntry): Promise<boolean> {
+    const tagSuffix = entry.tags.length > 0 ? ` [${entry.tags.join(", ")}]` : "";
+    return this.vectors.upsert("narrative", entry.id, `${entry.content}${tagSuffix}`);
+  }
+
+  indexTopic(entry: TopicEntry): Promise<boolean> {
+    if (entry.status !== "active") {
+      this.vectors.delete("topic", entry.id);
+      return Promise.resolve(false);
+    }
+    const synSuffix = entry.synonyms.length > 0 ? ` (${entry.synonyms.join(", ")})` : "";
+    return this.vectors.upsert("topic", entry.id, `${entry.title}: ${entry.summary}${synSuffix}`);
+  }
+
+  async backfillEmbeddings(
+    limit: number = 200,
+  ): Promise<{ slots: number; topics: number; narratives: number }> {
+    const result = { slots: 0, topics: 0, narratives: 0 };
+    if (!this.vectors.hasProvider || limit <= 0) {
+      return result;
+    }
+
+    let updated = 0;
+    for (const slot of this.slots.listSlots()) {
+      if (updated >= limit) {
+        return result;
+      }
+      if (await this.indexSlot(slot)) {
+        result.slots += 1;
+        updated += 1;
+      }
+    }
+
+    for (const topic of this.topics.listActive(Math.max(limit, 100))) {
+      if (updated >= limit) {
+        return result;
+      }
+      if (await this.indexTopic(topic)) {
+        result.topics += 1;
+        updated += 1;
+      }
+    }
+
+    for (const entry of this.narratives.listRecent(Math.max(limit, 200))) {
+      if (updated >= limit) {
+        return result;
+      }
+      if (await this.indexNarrative(entry)) {
+        result.narratives += 1;
+        updated += 1;
+      }
+    }
+
+    return result;
   }
 }

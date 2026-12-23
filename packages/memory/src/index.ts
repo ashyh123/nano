@@ -4,6 +4,7 @@ import { openMemoryDb } from "./db.js";
 import { DreamConsolidator } from "./dreaming.js";
 import { type L0CoreResult, loadL0StaticCore } from "./l0-static-core.js";
 import { L1RightBrain } from "./l1-right-brain.js";
+import { type EmbeddingProvider, L1VectorStore } from "./l1-vector.js";
 import { L2Compaction } from "./l2-compaction.js";
 import { L3Ledger } from "./l3-ledger.js";
 import { ObeliskAdapter, type ObeliskAdapterOptions } from "./obelisk-adapter.js";
@@ -14,6 +15,7 @@ export * from "./db.js";
 export * from "./dreaming.js";
 export * from "./l0-static-core.js";
 export * from "./l1-right-brain.js";
+export * from "./l1-vector.js";
 export * from "./l2-compaction.js";
 export * from "./l3-ledger.js";
 export * from "./obelisk-adapter.js";
@@ -27,6 +29,7 @@ export interface MemoryStoreOptions {
   bootstrapL0FromDir?: string;
   obelisk?: ObeliskAdapterOptions;
   writeBudget?: Partial<MemoryWriteBudgetConfig>;
+  embeddingProvider?: EmbeddingProvider | null;
 }
 
 /**
@@ -49,7 +52,8 @@ export class MemoryStore {
       bootstrapFromDir: options.bootstrapL0FromDir,
     });
     this.db = openMemoryDb(options.dbPath);
-    this.l1 = new L1RightBrain(this.db, options.writeBudget);
+    const vectorStore = new L1VectorStore(this.db, options.embeddingProvider ?? null);
+    this.l1 = new L1RightBrain(this.db, options.writeBudget, vectorStore);
     this.l2 = new L2Compaction(this.db);
     this.l3 = new L3Ledger(this.db);
     this.routing = new RoutingRecordStore(this.db);

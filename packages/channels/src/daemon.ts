@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import {
+  createEmbeddingProviderFromEnv,
   DEFAULT_DREAM_IDLE_MINUTES,
   DEFAULT_DREAM_SCHEDULE_HOUR,
   DEFAULT_DREAM_SCHEDULE_MINUTE,
@@ -389,7 +390,12 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
     workerSessionDir: options.workerSessionDir,
   });
 
-  const memory = new MemoryStore({ dbPath, l0Dir });
+  const memory = new MemoryStore({
+    dbPath,
+    l0Dir,
+    embeddingProvider: createEmbeddingProviderFromEnv(),
+  });
+  void memory.l1.backfillEmbeddings(200).catch(() => {});
   const dreamGenerator = options.dreamGenerator ?? createDeepSeekDreamPatchGenerator();
   const tern = new TernAdapter();
   const supervisor = new TaskSupervisor({

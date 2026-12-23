@@ -5,6 +5,7 @@ import path from "node:path";
 import readline from "node:readline";
 import { pathToFileURL } from "node:url";
 import {
+  createEmbeddingProviderFromEnv,
   DEFAULT_DREAM_IDLE_MINUTES,
   DEFAULT_DREAM_SCHEDULE_HOUR,
   DEFAULT_DREAM_SCHEDULE_MINUTE,
@@ -718,11 +719,13 @@ export async function buildDoctorCard(options: BuildDoctorCardOptions): Promise<
       env.HERDR_SOCKET_PATH?.trim() || path.join(os.homedir(), ".config", "herdr", "herdr.sock");
     const ternExists = fs.existsSync(ternSock);
     const herdrExists = fs.existsSync(herdrSock);
+    const ternStatus = ternExists ? "存在" : "未找到（direct spawn 自动降级已启用）";
+    const herdrStatus = herdrExists ? "存在" : "未找到";
     sections.push(
       [
         "**Tern / Herdr**",
-        `- Tern Socket: ${ternExists ? "存在" : "未找到"} (${ternSock})`,
-        `- Herdr Socket: ${herdrExists ? "存在" : "未找到"} (${herdrSock})`,
+        `- Tern Socket: ${ternStatus} (${ternSock})`,
+        `- Herdr Socket: ${herdrStatus} (${herdrSock})`,
       ].join("\n"),
     );
   } catch (err) {
@@ -804,11 +807,16 @@ export async function buildDoctorCard(options: BuildDoctorCardOptions): Promise<
     const dream = options.memory.dream.getStatus();
     const lastRunDate = dream.latestRun?.runDate ?? "无";
     const proposalHint = dream.pendingL0ProposalCount > 0 ? "（可用 /dream proposals 查看）" : "";
+    const vecStats = options.memory.l1.vectors.stats();
+    const vecProvider = vecStats.providerModel
+      ? `${vecStats.providerModel} (${vecStats.dims}d)`
+      : "disabled";
     sections.push(
       [
         "**定时与记忆**",
         `- 启用提醒: ${enabledReminders} | Cron 任务: ${cronCount}`,
         `- Dreaming: 最近运行 ${lastRunDate} | 待审批 L0 提案: ${dream.pendingL0ProposalCount}${proposalHint}`,
+        `- L1 Vector: sqlite-vec=${vecStats.vec0Available ? "ready" : "fallback"} | model=${vecProvider} | indexed=${vecStats.indexedCount}`,
       ].join("\n"),
     );
   } catch (err) {
@@ -1446,7 +1454,11 @@ export async function createCliRuntime(options: CliChannelOptions = {}): Promise
     workerSessionDir: options.workerSessionDir,
   });
 
-  const memory = new MemoryStore({ dbPath, l0Dir });
+  const memory = new MemoryStore({
+    dbPath,
+    l0Dir,
+    embeddingProvider: createEmbeddingProviderFromEnv(),
+  });
   const dreamGenerator = options.dreamGenerator ?? createDeepSeekDreamPatchGenerator();
   const tern = new TernAdapter();
   const artifactDir = path.join(dataDir, "artifacts");
