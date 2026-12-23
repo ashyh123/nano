@@ -19,6 +19,9 @@ import {
   type WorkerDoneReceipt,
   WorkerDoneReceiptSchema,
   type WorkerInspectEvent,
+  type WorkerInspectOutputMeta,
+  type WorkerInspectQuery,
+  WorkerInspectQuerySchema,
   type WorkerInspectResult,
   WorkerInspectResultSchema,
   type WorkerKind,
@@ -44,11 +47,29 @@ import {
   type PruneOrphanWorktreesOptions,
   type PruneOrphanWorktreesResult,
   pruneOrphanWorktrees,
+  type RemoveWorktreeOptions,
   safeRealpath,
 } from "./git-worktree.js";
-import { HerdrAdapter, type HerdrWorktreeResult } from "./herdr-adapter.js";
+import type { HerdrAdapter, HerdrWorktreeResult } from "./herdr-adapter.js";
+import {
+  type CleanupArtifactsOptions,
+  type CleanupArtifactsResult,
+  cleanupExpiredArtifacts,
+  DEFAULT_ARTIFACT_CLEANUP_INTERVAL_MS,
+  DEFAULT_ARTIFACT_MAX_FILES,
+  DEFAULT_ARTIFACT_RETENTION_MS,
+  DEFAULT_INSPECT_TAIL_LINES,
+  findWorkerOutputArtifactPath,
+  hasExplicitDrilldownQuery,
+  queryOutputFile,
+  queryOutputText,
+  resolveInspectMode,
+  truncateUtf8Head,
+  truncateUtf8Tail,
+} from "./output-artifacts.js";
 import { buildSessionId } from "./sedna-space.js";
 import { SocketBusServer } from "./socket-bus.js";
+import { TernAdapter } from "./tern-adapter.js";
 
 export interface SupervisorLedger {
   appendFailure(input: {
@@ -68,6 +89,17 @@ export interface SupervisorLedger {
   }): unknown;
 }
 
+export interface WorkerInspectorOutput {
+  text: string;
+  meta?: WorkerInspectOutputMeta;
+  truncated?: boolean;
+}
+
+export type WorkerInspectorFn = (
+  tailLines: number,
+  query?: WorkerInspectQuery,
+) => Promise<string | WorkerInspectorOutput> | string | WorkerInspectorOutput;
+
 export interface WorkerContext {
   taskId: string;
   emitState: (phase: StateEvent["phase"], summary: string) => void;
@@ -76,8 +108,9 @@ export interface WorkerContext {
   waitForResume: () => Promise<unknown>;
   askRouter: (question: string, choices?: string[]) => Promise<string>;
   onSteeringMessage: (handler: (msg: WorkerMessage) => Promise<void> | void) => void;
-  registerInspector: (fn: (tailLines: number) => Promise<string> | string) => void;
+  registerInspector: (fn: WorkerInspectorFn) => void;
   signal: AbortSignal;
+  artifactDir?: string;
   worktreePath?: string;
   worktreeBranch?: string;
   worktreeBaseRef?: string;
@@ -151,6 +184,7 @@ export const DEFAULT_PER_WORKER_KIND_CONCURRENCY: Readonly<Record<WorkerKind, nu
   pi: 3,
   herdr: 3,
   headless: 4,
+  ego: 2,
   sedna: 2,
   dreaming: 1,
 };
@@ -195,8 +229,13 @@ export interface TaskSupervisorOptions {
   socketPath: string;
   ledger?: SupervisorLedger;
   herdr?: HerdrAdapter;
+  tern?: TernAdapter;
   storePath?: string;
   durableStore?: DurableTaskStore;
+  artifactDir?: string;
+  artifactRetentionMs?: number;
+  artifactMaxFiles?: number;
+  artifactCleanupIntervalMs?: number;
   cleanupWorktreeOnExit?: boolean;
   worktreeAutoMerge?: boolean;
   worktreeMergeStrategy?: WorktreeMergeStrategy;
@@ -247,7 +286,7 @@ interface InternalTaskState {
   messages: WorkerMessage[];
   steeringInbox: WorkerMessage[];
   steeringHandler?: (msg: WorkerMessage) => Promise<void> | void;
-  inspector?: (tailLines: number) => Promise<string> | string;
+  inspector?: WorkerInspectorFn;
 }
 
 interface PendingQueueEntry {
@@ -316,36 +355,6 @@ function isApprovalDenied(payload: unknown): boolean {
     "approved" in payload &&
     (payload as { approved?: unknown }).approved === false
   );
-}
-
-function truncateUtf8Tail(input: string, maxBytes: number): { value: string; truncated: boolean } {
-  if (maxBytes <= 0) {
-    return { value: "", truncated: input.length > 0 };
-  }
-  const buf = Buffer.from(input, "utf8");
-  if (buf.length <= maxBytes) {
-    return { value: input, truncated: false };
-  }
-  let start = buf.length - maxBytes;
-  while (start < buf.length && ((buf[start] ?? 0) & 0xc0) === 0x80) {
-    start += 1;
-  }
-  return { value: buf.subarray(start).toString("utf8"), truncated: true };
-}
-
-function truncateUtf8Head(input: string, maxBytes: number): { value: string; truncated: boolean } {
-  if (maxBytes <= 0) {
-    return { value: "", truncated: input.length > 0 };
-  }
-  const buf = Buffer.from(input, "utf8");
-  if (buf.length <= maxBytes) {
-    return { value: input, truncated: false };
-  }
-  let end = maxBytes;
-  while (end > 0 && ((buf[end] ?? 0) & 0xc0) === 0x80) {
-    end -= 1;
-  }
-  return { value: buf.subarray(0, end).toString("utf8"), truncated: true };
 }
 
 function summarizeEventPayload(eventType: string, payload: unknown): string {
@@ -566,12 +575,20 @@ interface ResolvedWorktreeInfo {
   updatedAt: string;
 }
 
+type WorktreeBackendAdapter =
+  { kind: "tern"; adapter: TernAdapter } | { kind: "herdr"; adapter: HerdrAdapter };
+
 export class TaskSupervisor {
   private readonly bus: SocketBusServer;
   private readonly ledger?: SupervisorLedger;
-  private readonly herdr: HerdrAdapter;
+  private readonly worktreeAdapter: WorktreeBackendAdapter;
   private readonly durableStore?: DurableTaskStore;
   private readonly ownsDurableStore: boolean;
+  private readonly artifactDir?: string;
+  private readonly artifactRetentionMs: number;
+  private readonly artifactMaxFiles: number;
+  private readonly artifactCleanupIntervalMs: number;
+  private artifactCleanupTimer?: NodeJS.Timeout;
   private readonly cleanupWorktreeOnExit: boolean;
   private readonly worktreeAutoMerge: boolean;
   private readonly defaultMergeStrategy: WorktreeMergeStrategy;
@@ -600,7 +617,13 @@ export class TaskSupervisor {
   constructor(options: TaskSupervisorOptions) {
     this.bus = new SocketBusServer(options.socketPath);
     this.ledger = options.ledger;
-    this.herdr = options.herdr ?? new HerdrAdapter();
+    if (options.tern) {
+      this.worktreeAdapter = { kind: "tern", adapter: options.tern };
+    } else if (options.herdr) {
+      this.worktreeAdapter = { kind: "herdr", adapter: options.herdr };
+    } else {
+      this.worktreeAdapter = { kind: "tern", adapter: new TernAdapter() };
+    }
     if (options.durableStore) {
       this.durableStore = options.durableStore;
       this.ownsDurableStore = false;
@@ -612,6 +635,18 @@ export class TaskSupervisor {
       this.ownsDurableStore = false;
     }
     this.cleanupWorktreeOnExit = options.cleanupWorktreeOnExit ?? false;
+    this.artifactDir =
+      options.artifactDir ??
+      process.env.PA_ARTIFACTS_DIR?.trim() ??
+      (options.storePath ? path.join(path.dirname(options.storePath), "artifacts") : undefined);
+    this.artifactRetentionMs =
+      parsePositiveInt(options.artifactRetentionMs) ??
+      parsePositiveInt(process.env.PA_ARTIFACT_TTL_MS) ??
+      DEFAULT_ARTIFACT_RETENTION_MS;
+    this.artifactMaxFiles =
+      parsePositiveInt(options.artifactMaxFiles) ?? DEFAULT_ARTIFACT_MAX_FILES;
+    this.artifactCleanupIntervalMs =
+      parsePositiveInt(options.artifactCleanupIntervalMs) ?? DEFAULT_ARTIFACT_CLEANUP_INTERVAL_MS;
     this.worktreeAutoMerge =
       options.worktreeAutoMerge ?? process.env.PA_WORKTREE_AUTO_MERGE === "1";
     this.defaultMergeStrategy = resolveDefaultMergeStrategy(options.worktreeMergeStrategy);
@@ -641,11 +676,49 @@ export class TaskSupervisor {
 
   async start(): Promise<void> {
     await this.bus.start();
+    if (this.artifactDir) {
+      this.cleanupArtifacts();
+      if (!this.artifactCleanupTimer && this.artifactCleanupIntervalMs > 0) {
+        this.artifactCleanupTimer = setInterval(() => {
+          if (!this.stopping) {
+            this.cleanupArtifacts();
+          }
+        }, this.artifactCleanupIntervalMs);
+        this.artifactCleanupTimer.unref();
+      }
+    }
+  }
+
+  cleanupArtifacts(overrides?: Partial<CleanupArtifactsOptions>): CleanupArtifactsResult {
+    const dir = overrides?.artifactDir ?? this.artifactDir;
+    if (!dir) {
+      return { scanned: 0, deleted: 0, skipped: 0, deletedPaths: [], errors: [] };
+    }
+    const excludePaths = new Set<string>(overrides?.excludePaths ?? []);
+    for (const state of this.tasks.values()) {
+      if (!TERMINAL_TASK_STATUSES.has(state.record.status)) {
+        const artifactPath = findWorkerOutputArtifactPath(state.record.receipt);
+        if (artifactPath) {
+          excludePaths.add(artifactPath);
+        }
+      }
+    }
+    return cleanupExpiredArtifacts({
+      artifactDir: dir,
+      maxAgeMs: overrides?.maxAgeMs ?? this.artifactRetentionMs,
+      maxFiles: overrides?.maxFiles ?? this.artifactMaxFiles,
+      nowMs: overrides?.nowMs,
+      excludePaths,
+    });
   }
 
   async stop(): Promise<void> {
     this.stopping = true;
     this.clearHerdrCooldownTimer();
+    if (this.artifactCleanupTimer) {
+      clearInterval(this.artifactCleanupTimer);
+      this.artifactCleanupTimer = undefined;
+    }
     for (const entry of this.pendingVerifyTimers.values()) {
       clearTimeout(entry.timer);
     }
@@ -684,6 +757,34 @@ export class TaskSupervisor {
   registerRunner(workerKind: WorkerKind, runner: WorkerRunner): this {
     this.runners.set(workerKind, runner);
     return this;
+  }
+
+  private createWorktreeViaAdapter(
+    repoRoot: string,
+    taskId: string,
+    baseBranch?: string,
+  ): Promise<HerdrWorktreeResult> {
+    if (this.worktreeAdapter.kind === "tern") {
+      return this.worktreeAdapter.adapter.createWorktree(repoRoot, taskId, baseBranch);
+    }
+    return this.worktreeAdapter.adapter.createWorktree(repoRoot, taskId, baseBranch);
+  }
+
+  private removeWorktreeViaAdapter(
+    repoRoot: string,
+    worktreePath: string,
+    workspaceId?: string,
+    options?: RemoveWorktreeOptions,
+  ): Promise<void> {
+    if (this.worktreeAdapter.kind === "tern") {
+      return this.worktreeAdapter.adapter.removeWorktree(repoRoot, worktreePath, options);
+    }
+    return this.worktreeAdapter.adapter.removeWorktree(
+      repoRoot,
+      worktreePath,
+      workspaceId,
+      options,
+    );
   }
 
   private async withRepoLock<T>(repoRoot: string, fn: () => Promise<T>): Promise<T> {
@@ -867,7 +968,7 @@ export class TaskSupervisor {
         return false;
       }
 
-      await this.herdr.removeWorktree(info.repoRoot, info.worktreePath, info.workspaceId, {
+      await this.removeWorktreeViaAdapter(info.repoRoot, info.worktreePath, info.workspaceId, {
         force: true,
         deleteBranch: true,
         branch: info.branch,
@@ -994,11 +1095,16 @@ export class TaskSupervisor {
         if (shouldCleanup) {
           try {
             if (info.worktreePath && fs.existsSync(info.worktreePath)) {
-              await this.herdr.removeWorktree(info.repoRoot, info.worktreePath, info.workspaceId, {
-                force: true,
-                deleteBranch: true,
-                branch,
-              });
+              await this.removeWorktreeViaAdapter(
+                info.repoRoot,
+                info.worktreePath,
+                info.workspaceId,
+                {
+                  force: true,
+                  deleteBranch: true,
+                  branch,
+                },
+              );
             } else {
               await deleteWorktreeBranch(info.repoRoot, info.worktreePath ?? "", branch);
             }
@@ -1017,11 +1123,16 @@ export class TaskSupervisor {
         if (shouldCleanup) {
           try {
             if (info.worktreePath && fs.existsSync(info.worktreePath)) {
-              await this.herdr.removeWorktree(info.repoRoot, info.worktreePath, info.workspaceId, {
-                force: true,
-                deleteBranch: true,
-                branch,
-              });
+              await this.removeWorktreeViaAdapter(
+                info.repoRoot,
+                info.worktreePath,
+                info.workspaceId,
+                {
+                  force: true,
+                  deleteBranch: true,
+                  branch,
+                },
+              );
             } else {
               await deleteWorktreeBranch(info.repoRoot, info.worktreePath ?? "", branch);
             }
@@ -1154,7 +1265,7 @@ export class TaskSupervisor {
 
       try {
         if (info.worktreePath && wtExists) {
-          await this.herdr.removeWorktree(info.repoRoot, info.worktreePath, info.workspaceId, {
+          await this.removeWorktreeViaAdapter(info.repoRoot, info.worktreePath, info.workspaceId, {
             force: true,
             deleteBranch: true,
             branch,
@@ -1804,7 +1915,7 @@ export class TaskSupervisor {
     }
 
     const sednaSessionId =
-      spec.workerKind === "sedna"
+      spec.workerKind === "sedna" || spec.workerKind === "ego"
         ? (spec.sednaSessionId ?? buildSessionId(spec.taskId))
         : spec.sednaSessionId;
 
@@ -2492,7 +2603,10 @@ export class TaskSupervisor {
     return msg;
   }
 
-  async inspectTask(taskId: string, tailLines = 30): Promise<WorkerInspectResult> {
+  async inspectTask(
+    taskId: string,
+    tailLinesOrQuery: number | WorkerInspectQuery = DEFAULT_INSPECT_TAIL_LINES,
+  ): Promise<WorkerInspectResult> {
     const state = this.tasks.get(taskId);
     const persisted = !state ? this.durableStore?.getTask(taskId) : undefined;
     const record = state?.record ?? (persisted ? durableRecordToTaskRecord(persisted) : undefined);
@@ -2500,7 +2614,16 @@ export class TaskSupervisor {
       throw new Error(`Unknown taskId: ${taskId}`);
     }
 
-    const safeTailLines = Math.max(1, Math.floor(tailLines));
+    const query: WorkerInspectQuery =
+      typeof tailLinesOrQuery === "number"
+        ? { tailLines: Math.max(1, Math.floor(tailLinesOrQuery)) }
+        : WorkerInspectQuerySchema.parse(tailLinesOrQuery);
+    const safeTailLines = Math.max(1, Math.floor(query.tailLines ?? DEFAULT_INSPECT_TAIL_LINES));
+    const mode = resolveInspectMode(query);
+    const explicitDrilldown = hasExplicitDrilldownQuery(query);
+    const capOutput = (text: string, maxBytes: number) =>
+      mode === "tail" ? truncateUtf8Tail(text, maxBytes) : truncateUtf8Head(text, maxBytes);
+
     const recentEvents: WorkerInspectEvent[] = this.durableStore
       ? this.durableStore
           .listEvents(taskId, 200)
@@ -2517,22 +2640,69 @@ export class TaskSupervisor {
       : (state?.messages ?? []).slice(-MAX_INSPECT_ITEMS).map((msg) => ({ ...msg }));
 
     let outputTail: string | undefined;
+    let outputMeta: WorkerInspectOutputMeta | undefined;
     let truncated = false;
+
+    const receiptArtifactPath = findWorkerOutputArtifactPath(record.receipt);
+
     if (state?.inspector) {
       try {
-        const raw = await state.inspector(safeTailLines);
-        outputTail = typeof raw === "string" ? raw : String(raw ?? "");
+        const raw = await state.inspector(safeTailLines, query);
+        if (raw && typeof raw === "object" && "text" in raw && typeof raw.text === "string") {
+          outputTail = raw.text;
+          outputMeta = raw.meta;
+          if (raw.truncated) {
+            truncated = true;
+          }
+          const capped = capOutput(outputTail, MAX_INSPECT_OUTPUT_BYTES);
+          outputTail = capped.value;
+          if (capped.truncated) {
+            truncated = true;
+          }
+        } else {
+          const text = typeof raw === "string" ? raw : String(raw ?? "");
+          if (explicitDrilldown) {
+            const fromArtifact = receiptArtifactPath
+              ? queryOutputFile(receiptArtifactPath, query, MAX_INSPECT_OUTPUT_BYTES)
+              : null;
+            if (fromArtifact) {
+              outputTail = fromArtifact.text;
+              outputMeta = fromArtifact.meta;
+              truncated = fromArtifact.truncated;
+            } else {
+              const queried = queryOutputText(text, query, MAX_INSPECT_OUTPUT_BYTES);
+              outputTail = queried.text;
+              outputMeta = queried.meta;
+              truncated = queried.truncated;
+            }
+          } else {
+            const capped = capOutput(text, MAX_INSPECT_OUTPUT_BYTES);
+            outputTail = capped.value;
+            if (capped.truncated) {
+              truncated = true;
+            }
+          }
+        }
       } catch (err) {
         outputTail = `[inspector error: ${err instanceof Error ? err.message : String(err)}]`;
-      }
-      const capped = truncateUtf8Tail(outputTail, MAX_INSPECT_OUTPUT_BYTES);
-      outputTail = capped.value;
-      if (capped.truncated) {
-        truncated = true;
+        const capped = capOutput(outputTail, MAX_INSPECT_OUTPUT_BYTES);
+        outputTail = capped.value;
+        if (capped.truncated) {
+          truncated = true;
+        }
       }
     }
 
-    if (outputTail === undefined || outputTail.trim().length === 0) {
+    if (outputTail === undefined && receiptArtifactPath) {
+      const fromArtifact = queryOutputFile(receiptArtifactPath, query, MAX_INSPECT_OUTPUT_BYTES);
+      if (fromArtifact) {
+        outputTail = fromArtifact.text;
+        outputMeta = fromArtifact.meta;
+        truncated = fromArtifact.truncated;
+      }
+    }
+
+    if (outputTail === undefined || (!explicitDrilldown && outputTail.trim().length === 0)) {
       const fallbackParts: string[] = [];
       if (record.receipt) {
         fallbackParts.push(record.receipt.summary);
@@ -2544,10 +2714,20 @@ export class TaskSupervisor {
         fallbackParts.push(`Error: ${record.error.trim()}`);
       }
       if (fallbackParts.length > 0) {
-        const capped = truncateUtf8Tail(fallbackParts.join("\n"), MAX_INSPECT_OUTPUT_BYTES);
-        outputTail = capped.value;
-        if (capped.truncated) {
-          truncated = true;
+        const joinedFallback = fallbackParts.join("\n");
+        if (explicitDrilldown) {
+          const queried = queryOutputText(joinedFallback, query, MAX_INSPECT_OUTPUT_BYTES);
+          outputTail = queried.text;
+          outputMeta = queried.meta;
+          if (queried.truncated) {
+            truncated = true;
+          }
+        } else {
+          const capped = capOutput(joinedFallback, MAX_INSPECT_OUTPUT_BYTES);
+          outputTail = capped.value;
+          if (capped.truncated) {
+            truncated = true;
+          }
         }
       }
     }
@@ -2562,6 +2742,7 @@ export class TaskSupervisor {
       recentEvents,
       recentMessages,
       outputTail,
+      ...(outputMeta ? { outputMeta } : {}),
       truncated,
     };
 
@@ -2571,11 +2752,15 @@ export class TaskSupervisor {
         result.recentMessages.shift();
       } else if (result.recentEvents.length > 0) {
         result.recentEvents.shift();
+      } else if (result.outputMeta?.artifactPath) {
+        result.outputMeta = { ...result.outputMeta, artifactPath: undefined };
       } else if (result.outputTail !== undefined && result.outputTail.length > 0) {
         const currentBytes = Buffer.byteLength(result.outputTail, "utf8");
         const nextBytes = Math.max(0, Math.floor(currentBytes / 2) - 1);
-        const trimmed = truncateUtf8Tail(result.outputTail, nextBytes);
+        const trimmed = capOutput(result.outputTail, nextBytes);
         result.outputTail = trimmed.value.length > 0 ? trimmed.value : undefined;
+      } else if (result.outputMeta !== undefined) {
+        result.outputMeta = undefined;
       } else if (result.blockReason && result.blockReason.length > 16) {
         const currentBytes = Buffer.byteLength(result.blockReason, "utf8");
         const nextBytes = Math.max(16, Math.floor(currentBytes / 2));
@@ -2708,6 +2893,7 @@ export class TaskSupervisor {
         state.inspector = fn;
       },
       signal: state.controller.signal,
+      ...(this.artifactDir ? { artifactDir: this.artifactDir } : {}),
       worktreePath: state.record.worktreePath,
       worktreeBranch: state.record.worktreeBranch,
       worktreeBaseRef: state.record.worktreeBaseRef,
@@ -2719,7 +2905,7 @@ export class TaskSupervisor {
 
     try {
       if ((spec.workerKind === "pi" || spec.workerKind === "herdr") && spec.repoRoot) {
-        const worktree = await this.herdr.createWorktree(
+        const worktree = await this.createWorktreeViaAdapter(
           spec.repoRoot,
           spec.taskId,
           spec.branchBase,

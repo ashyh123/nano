@@ -1,6 +1,14 @@
 import { z } from "zod";
 
-export const WorkerKindSchema = z.enum(["pi", "sedna", "headless", "herdr", "dreaming", "cua"]);
+export const WorkerKindSchema = z.enum([
+  "pi",
+  "ego",
+  "sedna",
+  "headless",
+  "herdr",
+  "dreaming",
+  "cua",
+]);
 export type WorkerKind = z.infer<typeof WorkerKindSchema>;
 
 export const HerdrAgentKindSchema = z.enum(["gemini", "codex", "devin", "pi", "agy"]);
@@ -59,7 +67,7 @@ export const BatchDispatchSpecSchema = z.object({
 export type BatchDispatchSpec = z.infer<typeof BatchDispatchSpecSchema>;
 
 export const ArtifactSchema = z.object({
-  kind: z.enum(["file", "git_branch", "sedna_space", "url", "data", "screenshot"]),
+  kind: z.enum(["file", "git_branch", "ego_space", "sedna_space", "url", "data", "screenshot"]),
   location: z.string().min(1),
   description: z.string().min(1),
 });

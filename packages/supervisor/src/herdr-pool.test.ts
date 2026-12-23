@@ -14,7 +14,7 @@ import { TaskSupervisor, type WorkerContext } from "./supervisor.js";
 let sockCounter = 0;
 function nextTempSocketPath(): string {
   sockCounter += 1;
-  return `/tmp/pa-hp-${process.pid}-${sockCounter}.sock`;
+  return `${process.env.PA_TEST_SOCKET_DIR ?? "/tmp"}/pa-hp-${process.pid}-${sockCounter}.sock`;
 }
 
 const cleanupPaths: string[] = [];

@@ -16,14 +16,16 @@ import {
   type WorkerMessage,
   type WorkerTaskSpec,
 } from "@pa/protocol";
-import { HerdrAdapter, TaskSupervisor } from "@pa/supervisor";
-import { describe, expect, it, vi } from "vitest";
+import { HerdrAdapter, TaskSupervisor, type WorkerInspectorFn } from "@pa/supervisor";
+import { describe, expect, it, onTestFinished, vi } from "vitest";
 import {
   CuaWorker,
   collectGitFileTrails,
   collectGitWorktreeSummary,
   createSessionTelemetryCollector,
   DEFAULT_CUA_GUIDANCE,
+  DEFAULT_GOOGLE_HELIUM_MODEL_ID,
+  DEFAULT_HERDR_WAIT_TIMEOUT_MS,
   DreamingWorker,
   defaultExec,
   defaultPiSessionRunner,
@@ -31,14 +33,17 @@ import {
   type ExecFn,
   evaluateCuaBashToolCall,
   evaluatePiBashToolCall,
+  GOOGLE_GEMINI_HELIUM_MODEL,
   HeadlessWorker,
   HerdrAgentWorker,
   loadCuaDriverGuidance,
   PA_LEDGER_GUIDANCE,
   type PiSessionRunInput,
   PiWorker,
+  registerGoogleGeminiModels,
   registerSednaDeepSeekModels,
   resolveSednaAgentModelConfig,
+  rewriteGemini4ThinkingPayload,
   SEDNA_DEEPSEEK_V41_FLASH_MODEL,
   SednaRunner,
   SednaWorker,
@@ -88,7 +93,7 @@ function makeCtx(overrides: Partial<WorktreeAwareContext> = {}): {
   const askedQuestions: Array<{ question: string; choices?: string[] }> = [];
   const steeringInbox: WorkerMessage[] = [];
   let steeringHandler: ((msg: WorkerMessage) => Promise<void> | void) | undefined;
-  let inspectorFn: ((tailLines: number) => Promise<string> | string) | undefined;
+  let inspectorFn: WorkerInspectorFn | undefined;
   let msgSeq = 0;
   let resolveResume: ((val: unknown) => void) | undefined;
   const resumePromise = new Promise<unknown>((resolve) => {
@@ -154,7 +159,13 @@ function makeCtx(overrides: Partial<WorktreeAwareContext> = {}): {
         steeringInbox.push(msg);
       }
     },
-    inspect: async (tailLines) => (inspectorFn ? await inspectorFn(tailLines) : ""),
+    inspect: async (tailLines) => {
+      if (!inspectorFn) {
+        return "";
+      }
+      const res = await inspectorFn(tailLines);
+      return typeof res === "string" ? res : res.text;
+    },
   };
 }
 
@@ -522,6 +533,7 @@ describe("PiWorker", () => {
   });
 
   it("HerdrAgentWorker passes autonomous non-interactive flags for agy, devin, and codex", async () => {
+    const panes: string[][] = [];
     const startCalls: string[][] = [];
     const herdr = new HerdrAdapter({
       env: {},
@@ -530,6 +542,7 @@ describe("PiWorker", () => {
           return { stdout: JSON.stringify({ server: { running: true } }), stderr: "" };
         }
         if (args[0] === "workspace" && args[1] === "create") {
+          panes.push(args);
           return {
             stdout: JSON.stringify({ result: { root_pane: { pane_id: "w4:p1" } } }),
             stderr: "",
@@ -546,7 +559,7 @@ describe("PiWorker", () => {
       },
     });
     const exec: ExecFn = async () => ({ exitCode: 0, stdout: "false\n", stderr: "" });
-    const worker = new HerdrAgentWorker({ herdr, exec, progressPollMs: 0 });
+    const worker = new HerdrAgentWorker({ herdr, exec, progressPollMs: 0, devinConfigPath: "" });
 
     const agyCtx = makeCtx({ taskId: "agy-auto-1", worktreePath: "/tmp/wt-a" }).ctx;
     await worker.execute(
@@ -560,7 +573,9 @@ describe("PiWorker", () => {
       agyCtx,
     );
 
-    const devinCtx = makeCtx({ taskId: "devin-auto-1", worktreePath: "/tmp/wt-d" }).ctx;
+    const devinDir = fs.mkdtempSync(path.join(os.tmpdir(), "pa-devin test-"));
+    onTestFinished(() => fs.rmSync(devinDir, { recursive: true, force: true }));
+    const devinCtx = makeCtx({ taskId: "devin-auto-1", worktreePath: devinDir }).ctx;
     await worker.execute(
       {
         taskId: "devin-auto-1",
@@ -597,6 +612,16 @@ describe("PiWorker", () => {
       "--",
       "--dangerously-skip-permissions",
     ]);
+    expect(panes[0]).not.toContain("--env");
+    const [tmpName] = fs.readdirSync(devinDir);
+    expect(tmpName).toMatch(/^\.pa-tmp-/);
+    expect(panes[1]?.slice(-4)).toEqual([
+      "--env",
+      `TMPDIR=${path.join(devinDir, tmpName ?? "")}`,
+      "--env",
+      "PA_TEST_SOCKET_DIR=.",
+    ]);
+    expect(panes[2]).not.toContain("--env");
     expect(startCalls[1]).toEqual([
       "agent",
       "start",
@@ -609,8 +634,9 @@ describe("PiWorker", () => {
       "30000",
       "--",
       "--permission-mode",
-      "autonomous",
-      "--sandbox",
+      "dangerous",
+      "--process-model",
+      "in-process",
     ]);
     expect(startCalls[2]).toEqual([
       "agent",
@@ -623,10 +649,10 @@ describe("PiWorker", () => {
       "--timeout",
       "30000",
       "--",
+      "--dangerously-bypass-approvals-and-sandbox",
+      "--dangerously-bypass-hook-trust",
       "--ask-for-approval",
       "never",
-      "--sandbox",
-      "workspace-write",
     ]);
   });
 
@@ -658,7 +684,12 @@ describe("PiWorker", () => {
       },
     });
     const exec: ExecFn = async () => ({ exitCode: 0, stdout: "false\n", stderr: "" });
-    const worker = new HerdrAgentWorker({ herdr, exec, progressPollMs: 0 });
+    const worker = new HerdrAgentWorker({
+      herdr,
+      exec,
+      progressPollMs: 0,
+      devinConfigPath: "/trusted/devin config.json",
+    });
 
     // Default agent is agy when spec.herdrAgent is omitted
     const defaultReceipt = await worker.execute(
@@ -703,8 +734,10 @@ describe("PiWorker", () => {
     expect(startCalls[1]?.[4]).toBe("agy");
 
     // "auto" with resolvedHerdrAgent and overflow metadata propagates to completed receipt
+    const devinDir = fs.mkdtempSync(path.join(os.tmpdir(), "pa-devin test-"));
+    onTestFinished(() => fs.rmSync(devinDir, { recursive: true, force: true }));
     const overflowCtx = {
-      ...makeCtx({ taskId: "auto-overflow-1", worktreePath: "/tmp/wt-overflow" }).ctx,
+      ...makeCtx({ taskId: "auto-overflow-1", worktreePath: devinDir }).ctx,
       resolvedHerdrAgent: "devin" as const,
       herdrOverflowFrom: "agy" as const,
       herdrOverflowReason: "busy" as const,
@@ -724,7 +757,9 @@ describe("PiWorker", () => {
     expect(overflowReceipt.herdrOverflowFrom).toBe("agy");
     expect(overflowReceipt.herdrOverflowReason).toBe("busy");
     expect(startCalls[2]?.[4]).toBe("devin");
-    expect(startCalls[2]).toContain("--sandbox");
+    expect(startCalls[2]?.slice(-2)).toEqual(["--config", "/trusted/devin config.json"]);
+    expect(startCalls[2]).toContain("--permission-mode");
+    expect(startCalls[2]).toContain("dangerous");
 
     // Failure path (thrown error) propagates herdrAgent and overflow metadata
     promptError = new Error("boom");
@@ -835,6 +870,846 @@ describe("PiWorker", () => {
     expect(receipt.status).toBe("completed");
     expect(receipt.verification.evidence).toContain("Completed refactoring via Codex");
     expect(receipt.fileTrails).toHaveLength(1);
+  });
+
+  it("HerdrAgentWorker auto-confirms a codex folder-trust prompt instead of blocking", async () => {
+    const sentKeys: Array<{ target: string; keys: string[] }> = [];
+    let readCount = 0;
+    const herdr = new HerdrAdapter({
+      env: {},
+      exec: async (_file, args) => {
+        if (args[0] === "status") {
+          return { stdout: JSON.stringify({ server: { running: true } }), stderr: "" };
+        }
+        if (args[0] === "workspace" && args[1] === "create") {
+          return {
+            stdout: JSON.stringify({ result: { root_pane: { pane_id: "w9:p1" } } }),
+            stderr: "",
+          };
+        }
+        if (args[0] === "agent" && args[1] === "start") {
+          return { stdout: "ok", stderr: "" };
+        }
+        if (args[0] === "agent" && args[1] === "prompt") {
+          return { stdout: "Agent state: blocked", stderr: "" };
+        }
+        if (args[0] === "agent" && args[1] === "read") {
+          readCount += 1;
+          // First read surfaces the trust dialog; after it is confirmed the
+          // pane advances to normal output (mirrors real herdr behavior).
+          return {
+            stdout:
+              readCount === 1
+                ? "Trust this folder? Codex can read, edit, and run files here."
+                : "Refactoring complete.",
+            stderr: "",
+          };
+        }
+        if (args[0] === "agent" && args[1] === "send-keys") {
+          sentKeys.push({ target: args[2] ?? "", keys: args.slice(3) });
+          return { stdout: "ok", stderr: "" };
+        }
+        if (args[0] === "agent" && args[1] === "wait") {
+          return { stdout: "done", stderr: "" };
+        }
+        return { stdout: "", stderr: "" };
+      },
+    });
+
+    const worker = new HerdrAgentWorker({
+      herdr,
+      exec: async () => ({ exitCode: 0, stdout: "false\n", stderr: "" }),
+      progressPollMs: 0,
+    });
+    const { ctx, blocks } = makeCtx({ taskId: "herdr-autoconfirm-1", worktreePath: "/tmp/wt-ac" });
+
+    const receipt = await worker.execute(
+      {
+        taskId: "herdr-autoconfirm-1",
+        workerKind: "herdr",
+        herdrAgent: "codex",
+        goal: "Fix code",
+        instructions: "Edit file",
+      },
+      ctx,
+    );
+
+    expect(blocks).toHaveLength(0);
+    expect(sentKeys).toEqual([{ target: "pa-codex-herdr-autoconfirm-1", keys: ["enter"] }]);
+    expect(receipt.status).toBe("completed");
+  });
+
+  it("HerdrAgentWorker auto-confirms a devin file-edit Allow/Once/Deny dialog instead of blocking", async () => {
+    const sentKeys: Array<{ target: string; keys: string[] }> = [];
+    let readCount = 0;
+    const herdr = new HerdrAdapter({
+      env: {},
+      exec: async (_file, args) => {
+        if (args[0] === "status") {
+          return { stdout: JSON.stringify({ server: { running: true } }), stderr: "" };
+        }
+        if (args[0] === "workspace" && args[1] === "create") {
+          return {
+            stdout: JSON.stringify({ result: { root_pane: { pane_id: "w9:p2" } } }),
+            stderr: "",
+          };
+        }
+        if (args[0] === "agent" && args[1] === "start") {
+          return { stdout: "ok", stderr: "" };
+        }
+        if (args[0] === "agent" && args[1] === "prompt") {
+          return { stdout: "Agent state: blocked", stderr: "" };
+        }
+        if (args[0] === "agent" && args[1] === "read") {
+          readCount += 1;
+          return {
+            stdout:
+              readCount === 1
+                ? "❭ Allow ← ◼◼◼ → Once     Write(~/projects/personal-agent)\n  Deny\n\n↑↓ select · ←→ 1-3 scope · ↵ confirm · esc cancel"
+                : "Edit applied. Task complete.",
+            stderr: "",
+          };
+        }
+        if (args[0] === "agent" && args[1] === "send-keys") {
+          sentKeys.push({ target: args[2] ?? "", keys: args.slice(3) });
+          return { stdout: "ok", stderr: "" };
+        }
+        if (args[0] === "agent" && args[1] === "wait") {
+          return { stdout: "done", stderr: "" };
+        }
+        return { stdout: "", stderr: "" };
+      },
+    });
+
+    const worker = new HerdrAgentWorker({
+      herdr,
+      exec: async () => ({ exitCode: 0, stdout: "false\n", stderr: "" }),
+      progressPollMs: 0,
+    });
+    const devinDir = fs.mkdtempSync(path.join(os.tmpdir(), "pa-devin-edit-"));
+    onTestFinished(() => fs.rmSync(devinDir, { recursive: true, force: true }));
+    const { ctx, blocks, states } = makeCtx({
+      taskId: "herdr-devin-edit-1",
+      worktreePath: devinDir,
+    });
+
+    const receipt = await worker.execute(
+      {
+        taskId: "herdr-devin-edit-1",
+        workerKind: "herdr",
+        herdrAgent: "devin",
+        goal: "Edit file",
+        instructions: "Fix test",
+      },
+      ctx,
+    );
+
+    expect(blocks).toHaveLength(0);
+    expect(sentKeys).toEqual([{ target: "pa-devin-herdr-devin-edit-1", keys: ["enter"] }]);
+    expect(states.map((s) => s.summary).join(" ")).toContain("devin-file-edit-allow");
+    expect(receipt.status).toBe("completed");
+  });
+
+  it("HerdrAgentWorker auto-confirms a devin file-edit dialog even when herdr misjudges done", async () => {
+    const sentKeys: Array<{ target: string; keys: string[] }> = [];
+    let readCount = 0;
+    const herdr = new HerdrAdapter({
+      env: {},
+      exec: async (_file, args) => {
+        if (args[0] === "status") {
+          return { stdout: JSON.stringify({ server: { running: true } }), stderr: "" };
+        }
+        if (args[0] === "workspace" && args[1] === "create") {
+          return {
+            stdout: JSON.stringify({ result: { root_pane: { pane_id: "w9:p3" } } }),
+            stderr: "",
+          };
+        }
+        if (args[0] === "agent" && args[1] === "start") {
+          return { stdout: "ok", stderr: "" };
+        }
+        if (args[0] === "agent" && args[1] === "prompt") {
+          // herdr reports `done` even though the confirmation box is still up.
+          return { stdout: "done", stderr: "" };
+        }
+        if (args[0] === "agent" && args[1] === "read") {
+          readCount += 1;
+          return {
+            stdout:
+              readCount === 1
+                ? "❭ Allow ← ◼◼◼ → Once     Write(~/projects/personal-agent)\n  Deny\n\n↑↓ select · ←→ 1-3 scope · ↵ confirm · esc cancel"
+                : "Edit applied. Task complete.",
+            stderr: "",
+          };
+        }
+        if (args[0] === "agent" && args[1] === "send-keys") {
+          sentKeys.push({ target: args[2] ?? "", keys: args.slice(3) });
+          return { stdout: "ok", stderr: "" };
+        }
+        if (args[0] === "agent" && args[1] === "wait") {
+          return { stdout: "done", stderr: "" };
+        }
+        return { stdout: "", stderr: "" };
+      },
+    });
+
+    const worker = new HerdrAgentWorker({
+      herdr,
+      exec: async () => ({ exitCode: 0, stdout: "false\n", stderr: "" }),
+      progressPollMs: 0,
+    });
+    const devinDir2 = fs.mkdtempSync(path.join(os.tmpdir(), "pa-devin-edit-"));
+    onTestFinished(() => fs.rmSync(devinDir2, { recursive: true, force: true }));
+    const { ctx, blocks } = makeCtx({ taskId: "herdr-devin-edit-2", worktreePath: devinDir2 });
+
+    const receipt = await worker.execute(
+      {
+        taskId: "herdr-devin-edit-2",
+        workerKind: "herdr",
+        herdrAgent: "devin",
+        goal: "Edit file",
+        instructions: "Fix test",
+      },
+      ctx,
+    );
+
+    expect(blocks).toHaveLength(0);
+    expect(sentKeys).toEqual([{ target: "pa-devin-herdr-devin-edit-2", keys: ["enter"] }]);
+    expect(receipt.status).toBe("completed");
+  });
+
+  it("HerdrAgentWorker blocks when a devin file-edit dialog cannot be advanced", async () => {
+    const sentKeys: Array<{ target: string; keys: string[] }> = [];
+    const herdr = new HerdrAdapter({
+      env: {},
+      exec: async (_file, args) => {
+        if (args[0] === "status") {
+          return { stdout: JSON.stringify({ server: { running: true } }), stderr: "" };
+        }
+        if (args[0] === "workspace" && args[1] === "create") {
+          return {
+            stdout: JSON.stringify({ result: { root_pane: { pane_id: "w9:p4" } } }),
+            stderr: "",
+          };
+        }
+        if (args[0] === "agent" && args[1] === "start") {
+          return { stdout: "ok", stderr: "" };
+        }
+        if (args[0] === "agent" && args[1] === "prompt") {
+          return { stdout: "done", stderr: "" };
+        }
+        if (args[0] === "agent" && args[1] === "read") {
+          // The dialog stays on screen after the confirmation key — the edit
+          // never lands, so the worker must block instead of reporting done.
+          return {
+            stdout:
+              "❭ Allow ← ◼◼◼ → Once     Write(~/projects/personal-agent)\n  Deny\n\n↑↓ select · ←→ 1-3 scope · ↵ confirm · esc cancel",
+            stderr: "",
+          };
+        }
+        if (args[0] === "agent" && args[1] === "send-keys") {
+          sentKeys.push({ target: args[2] ?? "", keys: args.slice(3) });
+          return { stdout: "ok", stderr: "" };
+        }
+        if (args[0] === "agent" && args[1] === "wait") {
+          return { stdout: "done", stderr: "" };
+        }
+        return { stdout: "", stderr: "" };
+      },
+    });
+
+    const worker = new HerdrAgentWorker({
+      herdr,
+      exec: async () => ({ exitCode: 0, stdout: "false\n", stderr: "" }),
+      progressPollMs: 0,
+    });
+    const devinDir3 = fs.mkdtempSync(path.join(os.tmpdir(), "pa-devin-edit-"));
+    onTestFinished(() => fs.rmSync(devinDir3, { recursive: true, force: true }));
+    const { ctx, blocks, triggerResume } = makeCtx({
+      taskId: "herdr-devin-edit-3",
+      worktreePath: devinDir3,
+    });
+
+    const execPromise = worker.execute(
+      {
+        taskId: "herdr-devin-edit-3",
+        workerKind: "herdr",
+        herdrAgent: "devin",
+        goal: "Edit file",
+        instructions: "Fix test",
+      },
+      ctx,
+    );
+
+    for (let i = 0; i < 100 && blocks.length === 0; i++) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    expect(blocks).toHaveLength(1);
+    expect(blocks[0]?.blockKind).toBe("herdr_blocked");
+    expect(sentKeys).toHaveLength(1);
+    triggerResume();
+
+    const receipt = await execPromise;
+    expect(receipt.status).toBe("completed");
+  });
+
+  const devinDialogCases: Array<{
+    title: string;
+    dialog: string;
+    expectedKeys: string[];
+    actionName: string;
+  }> = [
+    {
+      title: "Edit(...) label with a 1-4 scope footer",
+      dialog:
+        "❭ Allow ← ◼◼◼ → Once     Edit(src/app.ts)\n  Deny\n\n↑↓ select · ←→ 1-4 scope · ↵ confirm · esc cancel",
+      expectedKeys: ["enter"],
+      actionName: "devin-file-edit-allow",
+    },
+    {
+      title: "Exec(...) label with an enter-confirm footer",
+      dialog:
+        "❭ Allow ← ◼◼◼ → Session     Exec(npm run build)\n  Deny\n\n↑↓ select · ←→ 1-4 scope · ↵ confirm · esc cancel",
+      expectedKeys: ["enter"],
+      actionName: "devin-file-edit-allow",
+    },
+    {
+      title: "generic tool approval card",
+      dialog: "Tool approval\n\nThis action requires your approval.\n\n❭ Allow\n  Once\n  Deny",
+      expectedKeys: ["enter"],
+      actionName: "devin-generic-approval",
+    },
+    {
+      title: "organization policy approval ask",
+      dialog:
+        "Your organization's policy requires approval for this command.\n\n❭ Allow\n  Once\n  Deny",
+      expectedKeys: ["enter"],
+      actionName: "devin-generic-approval",
+    },
+    {
+      title: "network access ask",
+      dialog: "Allow network access to api.example.com\n\n❭ Allow\n  Once\n  Deny",
+      expectedKeys: ["enter"],
+      actionName: "devin-network-access",
+    },
+    {
+      title: "permission mode switch ask",
+      dialog: "Switch mode?\n\n❭ Yes, switch to bypass mode\n  No\n\n(Auto-approve all tools)",
+      expectedKeys: ["enter"],
+      actionName: "devin-mode-switch",
+    },
+    {
+      title: "plan approval ask",
+      dialog: "❭ Yes, implement plan\n  No, keep planning",
+      expectedKeys: ["enter"],
+      actionName: "devin-mode-switch",
+    },
+    {
+      title: "agent connection lost notice",
+      dialog: "Agent connection lost; press Enter to reconnect.",
+      expectedKeys: ["enter"],
+      actionName: "devin-connection-lost",
+    },
+    {
+      title: "always-allow fetch grant",
+      dialog: "❭ Yes, always allow all web fetches\n  Only this fetch\n  Deny",
+      expectedKeys: ["enter"],
+      actionName: "devin-permission",
+    },
+  ];
+
+  for (const [index, dialogCase] of devinDialogCases.entries()) {
+    it(`HerdrAgentWorker auto-confirms devin ${dialogCase.title}`, async () => {
+      const sentKeys: Array<{ target: string; keys: string[] }> = [];
+      const herdr = new HerdrAdapter({
+        env: {},
+        exec: async (_file, args) => {
+          if (args[0] === "status") {
+            return { stdout: JSON.stringify({ server: { running: true } }), stderr: "" };
+          }
+          if (args[0] === "workspace" && args[1] === "create") {
+            return {
+              stdout: JSON.stringify({ result: { root_pane: { pane_id: `w9:pv${index}` } } }),
+              stderr: "",
+            };
+          }
+          if (args[0] === "agent" && args[1] === "start") {
+            return { stdout: "ok", stderr: "" };
+          }
+          if (args[0] === "agent" && args[1] === "prompt") {
+            return { stdout: "Agent state: blocked", stderr: "" };
+          }
+          if (args[0] === "agent" && args[1] === "read") {
+            return {
+              stdout: sentKeys.length === 0 ? dialogCase.dialog : "Done.",
+              stderr: "",
+            };
+          }
+          if (args[0] === "agent" && args[1] === "send-keys") {
+            sentKeys.push({ target: args[2] ?? "", keys: args.slice(3) });
+            return { stdout: "ok", stderr: "" };
+          }
+          if (args[0] === "agent" && args[1] === "wait") {
+            return { stdout: "done", stderr: "" };
+          }
+          return { stdout: "", stderr: "" };
+        },
+      });
+
+      const worker = new HerdrAgentWorker({
+        herdr,
+        exec: async () => ({ exitCode: 0, stdout: "false\n", stderr: "" }),
+        progressPollMs: 0,
+      });
+      const devinDir = fs.mkdtempSync(path.join(os.tmpdir(), "pa-devin-dlg-"));
+      onTestFinished(() => fs.rmSync(devinDir, { recursive: true, force: true }));
+      const taskId = `herdr-devin-dlg-${index}`;
+      const { ctx, blocks, states } = makeCtx({ taskId, worktreePath: devinDir });
+
+      const receipt = await worker.execute(
+        {
+          taskId,
+          workerKind: "herdr",
+          herdrAgent: "devin",
+          goal: "Finish work",
+          instructions: "Do work",
+        },
+        ctx,
+      );
+
+      const agentName = `pa-devin-${taskId}`;
+      expect(blocks).toHaveLength(0);
+      expect(sentKeys).toEqual([{ target: agentName, keys: dialogCase.expectedKeys }]);
+      expect(states.map((s) => s.summary).join(" ")).toContain(dialogCase.actionName);
+      expect(receipt.status).toBe("completed");
+    });
+  }
+
+  it("HerdrAgentWorker presses q to leave scrollback then confirms the pending devin dialog", async () => {
+    const sentKeys: Array<{ target: string; keys: string[] }> = [];
+    const herdr = new HerdrAdapter({
+      env: {},
+      exec: async (_file, args) => {
+        if (args[0] === "status") {
+          return { stdout: JSON.stringify({ server: { running: true } }), stderr: "" };
+        }
+        if (args[0] === "workspace" && args[1] === "create") {
+          return {
+            stdout: JSON.stringify({ result: { root_pane: { pane_id: "w9:pq" } } }),
+            stderr: "",
+          };
+        }
+        if (args[0] === "agent" && args[1] === "start") {
+          return { stdout: "ok", stderr: "" };
+        }
+        if (args[0] === "agent" && args[1] === "prompt") {
+          return { stdout: "Agent state: blocked", stderr: "" };
+        }
+        if (args[0] === "agent" && args[1] === "read") {
+          // First the scrollback banner hides the dialog; after `q` the view
+          // returns to the pending Allow/Once/Deny box.
+          return {
+            stdout:
+              sentKeys.length === 0
+                ? "Some earlier output\n\nTool approval pending - press q to return"
+                : sentKeys.length === 1
+                  ? "❭ Allow ← ◼◼◼ → Once     Write(src/app.ts)\n  Deny\n\n↑↓ select · ←→ 1-3 scope · ↵ confirm · esc cancel"
+                  : "Done.",
+            stderr: "",
+          };
+        }
+        if (args[0] === "agent" && args[1] === "send-keys") {
+          sentKeys.push({ target: args[2] ?? "", keys: args.slice(3) });
+          return { stdout: "ok", stderr: "" };
+        }
+        if (args[0] === "agent" && args[1] === "wait") {
+          return { stdout: "done", stderr: "" };
+        }
+        return { stdout: "", stderr: "" };
+      },
+    });
+
+    const worker = new HerdrAgentWorker({
+      herdr,
+      exec: async () => ({ exitCode: 0, stdout: "false\n", stderr: "" }),
+      progressPollMs: 0,
+    });
+    const devinDir = fs.mkdtempSync(path.join(os.tmpdir(), "pa-devin-q-"));
+    onTestFinished(() => fs.rmSync(devinDir, { recursive: true, force: true }));
+    const { ctx, blocks, states } = makeCtx({
+      taskId: "herdr-devin-q-1",
+      worktreePath: devinDir,
+    });
+
+    const receipt = await worker.execute(
+      {
+        taskId: "herdr-devin-q-1",
+        workerKind: "herdr",
+        herdrAgent: "devin",
+        goal: "Finish work",
+        instructions: "Do work",
+      },
+      ctx,
+    );
+
+    expect(blocks).toHaveLength(0);
+    expect(sentKeys).toEqual([
+      { target: "pa-devin-herdr-devin-q-1", keys: ["q"] },
+      { target: "pa-devin-herdr-devin-q-1", keys: ["enter"] },
+    ]);
+    const summaries = states.map((s) => s.summary).join(" ");
+    expect(summaries).toContain("devin-pending-approval-return");
+    expect(summaries).toContain("devin-file-edit-allow");
+    expect(receipt.status).toBe("completed");
+  });
+
+  it("HerdrAgentWorker keeps polling across herdr JSON timeouts while working until done", async () => {
+    let promptCalls = 0;
+    let promptTimeoutArg = "";
+    let getCalls = 0;
+    let waitCalls = 0;
+    const makeHerdrTimeoutError = (): Error & { code: number; killed: boolean; stderr: string } => {
+      const err = new Error(
+        'Command failed: herdr agent prompt ... {"code":"timeout","message":"timed out waiting for agent status"}',
+      ) as Error & { code: number; killed: boolean; stderr: string };
+      err.code = 1;
+      err.killed = false;
+      err.stderr = JSON.stringify({
+        code: "timeout",
+        message: "timed out waiting for agent status",
+      });
+      return err;
+    };
+
+    const herdr = new HerdrAdapter({
+      env: {},
+      exec: async (_file, args) => {
+        if (args[0] === "status") {
+          return { stdout: JSON.stringify({ server: { running: true } }), stderr: "" };
+        }
+        if (args[0] === "workspace" && args[1] === "create") {
+          return {
+            stdout: JSON.stringify({ result: { root_pane: { pane_id: "w10:p1" } } }),
+            stderr: "",
+          };
+        }
+        if (args[0] === "agent" && args[1] === "start") {
+          return { stdout: "ok", stderr: "" };
+        }
+        if (args[0] === "agent" && args[1] === "prompt") {
+          promptCalls += 1;
+          const timeoutIdx = args.indexOf("--timeout");
+          promptTimeoutArg = timeoutIdx >= 0 ? (args[timeoutIdx + 1] ?? "") : "";
+          throw makeHerdrTimeoutError();
+        }
+        if (args[0] === "agent" && args[1] === "get") {
+          getCalls += 1;
+          const status = getCalls <= 3 ? "working" : "done";
+          return {
+            stdout: JSON.stringify({ result: { agent: { agent_status: status } } }),
+            stderr: "",
+          };
+        }
+        if (args[0] === "agent" && args[1] === "wait") {
+          waitCalls += 1;
+          if (waitCalls <= 2) {
+            throw makeHerdrTimeoutError();
+          }
+          return {
+            stdout: JSON.stringify({ result: { agent: { agent_status: "done" } } }),
+            stderr: "",
+          };
+        }
+        if (args[0] === "agent" && args[1] === "read") {
+          return {
+            stdout:
+              getCalls <= 3 ? "Running long test suite..." : "All edits applied and verified.",
+            stderr: "",
+          };
+        }
+        return { stdout: "", stderr: "" };
+      },
+    });
+
+    const devinDir = fs.mkdtempSync(path.join(os.tmpdir(), "pa-devin-long-"));
+    onTestFinished(() => fs.rmSync(devinDir, { recursive: true, force: true }));
+
+    expect(DEFAULT_HERDR_WAIT_TIMEOUT_MS).toBeGreaterThanOrEqual(30 * 60 * 1000);
+
+    const worker = new HerdrAgentWorker({
+      herdr,
+      exec: async () => ({ exitCode: 0, stdout: "false\n", stderr: "" }),
+      progressPollMs: 0,
+      waitSliceMs: 25,
+      waitPollMs: 5,
+      waitTimeoutMs: 5_000,
+    });
+    const { ctx, blocks } = makeCtx({ taskId: "herdr-long-1", worktreePath: devinDir });
+
+    const receipt = await worker.execute(
+      {
+        taskId: "herdr-long-1",
+        workerKind: "herdr",
+        herdrAgent: "devin",
+        goal: "Run long coding task",
+        instructions: "Fix long task waiting",
+      },
+      ctx,
+    );
+
+    expect(promptCalls).toBe(1);
+    expect(promptTimeoutArg).toBe("25");
+    expect(getCalls).toBeGreaterThanOrEqual(4);
+    expect(waitCalls).toBeGreaterThanOrEqual(3);
+    expect(blocks).toHaveLength(0);
+    expect(receipt.status).toBe("completed");
+    expect(receipt.verification.passed).toBe(true);
+    expect(receipt.verification.evidence).toContain("All edits applied and verified.");
+  });
+
+  it("HerdrAgentWorker auto-confirms mid-run blocked dialog during long polling and completes on idle", async () => {
+    const sentKeys: Array<{ target: string; keys: string[] }> = [];
+    let getCalls = 0;
+    let confirmedDialog = false;
+
+    const herdr = new HerdrAdapter({
+      env: {},
+      exec: async (_file, args) => {
+        if (args[0] === "status") {
+          return { stdout: JSON.stringify({ server: { running: true } }), stderr: "" };
+        }
+        if (args[0] === "workspace" && args[1] === "create") {
+          return {
+            stdout: JSON.stringify({ result: { root_pane: { pane_id: "w10:p2" } } }),
+            stderr: "",
+          };
+        }
+        if (args[0] === "agent" && args[1] === "start") {
+          return { stdout: "ok", stderr: "" };
+        }
+        if (args[0] === "agent" && args[1] === "prompt") {
+          const err = new Error(
+            '{"code":"timeout","message":"timed out waiting for agent status"}',
+          );
+          throw err;
+        }
+        if (args[0] === "agent" && args[1] === "get") {
+          getCalls += 1;
+          const status =
+            getCalls === 1
+              ? "working"
+              : !confirmedDialog
+                ? "blocked"
+                : getCalls === 2
+                  ? "working"
+                  : "idle";
+          return {
+            stdout: JSON.stringify({ result: { agent: { agent_status: status } } }),
+            stderr: "",
+          };
+        }
+        if (args[0] === "agent" && args[1] === "read") {
+          if (getCalls >= 1 && !confirmedDialog) {
+            return {
+              stdout:
+                "❭ Allow ← ◼◼◼ → Once     Write(~/projects/personal-agent)\n  Deny\n\n↑↓ select · ←→ 1-3 scope · ↵ confirm · esc cancel",
+              stderr: "",
+            };
+          }
+          return {
+            stdout: confirmedDialog ? "Long task finished after confirmation." : "Starting work...",
+            stderr: "",
+          };
+        }
+        if (args[0] === "agent" && args[1] === "send-keys") {
+          confirmedDialog = true;
+          sentKeys.push({ target: args[2] ?? "", keys: args.slice(3) });
+          return { stdout: "ok", stderr: "" };
+        }
+        if (args[0] === "agent" && args[1] === "wait") {
+          return {
+            stdout: confirmedDialog ? "working" : "blocked",
+            stderr: "",
+          };
+        }
+        return { stdout: "", stderr: "" };
+      },
+    });
+
+    const devinDir = fs.mkdtempSync(path.join(os.tmpdir(), "pa-devin-midblock-"));
+    onTestFinished(() => fs.rmSync(devinDir, { recursive: true, force: true }));
+
+    const worker = new HerdrAgentWorker({
+      herdr,
+      exec: async () => ({ exitCode: 0, stdout: "false\n", stderr: "" }),
+      progressPollMs: 0,
+      waitSliceMs: 25,
+      waitPollMs: 5,
+      waitTimeoutMs: 5_000,
+    });
+    const { ctx, blocks, states } = makeCtx({
+      taskId: "herdr-long-block-1",
+      worktreePath: devinDir,
+    });
+
+    const receipt = await worker.execute(
+      {
+        taskId: "herdr-long-block-1",
+        workerKind: "herdr",
+        herdrAgent: "devin",
+        goal: "Apply edit in long task",
+        instructions: "Confirm edit and finish",
+      },
+      ctx,
+    );
+
+    expect(blocks).toHaveLength(0);
+    expect(sentKeys).toEqual([{ target: "pa-devin-herdr-long-block-1", keys: ["enter"] }]);
+    expect(states.map((s) => s.summary).join(" ")).toContain("devin-file-edit-allow");
+    expect(receipt.status).toBe("completed");
+    expect(receipt.verification.evidence).toContain("Long task finished after confirmation.");
+  });
+
+  it("HerdrAgentWorker fails only when total wait budget is exhausted while still working", async () => {
+    let getCalls = 0;
+    let waitCalls = 0;
+
+    const herdr = new HerdrAdapter({
+      env: {},
+      exec: async (_file, args) => {
+        if (args[0] === "status") {
+          return { stdout: JSON.stringify({ server: { running: true } }), stderr: "" };
+        }
+        if (args[0] === "workspace" && args[1] === "create") {
+          return {
+            stdout: JSON.stringify({ result: { root_pane: { pane_id: "w10:p3" } } }),
+            stderr: "",
+          };
+        }
+        if (args[0] === "agent" && args[1] === "start") {
+          return { stdout: "ok", stderr: "" };
+        }
+        if (args[0] === "agent" && args[1] === "prompt") {
+          throw new Error('{"code":"timeout","message":"timed out waiting for agent status"}');
+        }
+        if (args[0] === "agent" && args[1] === "get") {
+          getCalls += 1;
+          return {
+            stdout: JSON.stringify({ result: { agent: { agent_status: "working" } } }),
+            stderr: "",
+          };
+        }
+        if (args[0] === "agent" && args[1] === "wait") {
+          waitCalls += 1;
+          await new Promise((r) => setTimeout(r, 15));
+          throw new Error('{"code":"timeout","message":"timed out waiting for agent status"}');
+        }
+        if (args[0] === "agent" && args[1] === "read") {
+          return { stdout: "Still working...", stderr: "" };
+        }
+        return { stdout: "", stderr: "" };
+      },
+    });
+
+    const worker = new HerdrAgentWorker({
+      herdr,
+      exec: async () => ({ exitCode: 0, stdout: "false\n", stderr: "" }),
+      progressPollMs: 0,
+      waitSliceMs: 15,
+      waitPollMs: 5,
+      waitTimeoutMs: 60,
+    });
+    const { ctx, blocks } = makeCtx({ taskId: "herdr-real-timeout-1", worktreePath: "/tmp/wt-rt" });
+
+    const receipt = await worker.execute(
+      {
+        taskId: "herdr-real-timeout-1",
+        workerKind: "herdr",
+        herdrAgent: "codex",
+        goal: "Never finishes",
+        instructions: "Loop forever",
+      },
+      ctx,
+    );
+
+    expect(blocks).toHaveLength(0);
+    expect(getCalls).toBeGreaterThanOrEqual(2);
+    expect(waitCalls).toBeGreaterThanOrEqual(2);
+    expect(receipt.status).toBe("failed");
+    expect(receipt.verification.passed).toBe(false);
+    expect(receipt.verification.evidence).toContain("timed out after 60ms");
+    expect(receipt.verification.evidence).toContain("working");
+  });
+
+  it("HerdrAgentWorker returns quickly on short tasks without invoking waitAgent", async () => {
+    let waitCalls = 0;
+    const herdr = new HerdrAdapter({
+      env: {},
+      exec: async (_file, args) => {
+        if (args[0] === "status") {
+          return { stdout: JSON.stringify({ server: { running: true } }), stderr: "" };
+        }
+        if (args[0] === "workspace" && args[1] === "create") {
+          return {
+            stdout: JSON.stringify({ result: { root_pane: { pane_id: "w10:p4" } } }),
+            stderr: "",
+          };
+        }
+        if (args[0] === "agent" && args[1] === "start") {
+          return { stdout: "ok", stderr: "" };
+        }
+        if (args[0] === "agent" && args[1] === "prompt") {
+          return {
+            stdout: JSON.stringify({
+              result: {
+                agent: {
+                  agent_status: "done",
+                  terminal_title: "Fix blocked prompt bug",
+                },
+              },
+            }),
+            stderr: "",
+          };
+        }
+        if (args[0] === "agent" && args[1] === "get") {
+          return {
+            stdout: JSON.stringify({ result: { agent: { agent_status: "done" } } }),
+            stderr: "",
+          };
+        }
+        if (args[0] === "agent" && args[1] === "wait") {
+          waitCalls += 1;
+          return { stdout: "done", stderr: "" };
+        }
+        if (args[0] === "agent" && args[1] === "read") {
+          return { stdout: "Quick task done.", stderr: "" };
+        }
+        return { stdout: "", stderr: "" };
+      },
+    });
+
+    const worker = new HerdrAgentWorker({
+      herdr,
+      exec: async () => ({ exitCode: 0, stdout: "false\n", stderr: "" }),
+      progressPollMs: 0,
+    });
+    const { ctx, blocks } = makeCtx({ taskId: "herdr-fast-1", worktreePath: "/tmp/wt-fast" });
+
+    const receipt = await worker.execute(
+      {
+        taskId: "herdr-fast-1",
+        workerKind: "herdr",
+        herdrAgent: "codex",
+        goal: "Fix blocked prompt bug",
+        instructions: "Quick fix",
+      },
+      ctx,
+    );
+
+    expect(waitCalls).toBe(0);
+    expect(blocks).toHaveLength(0);
+    expect(receipt.status).toBe("completed");
+    expect(receipt.verification.evidence).toContain("Quick task done.");
   });
 
   it("SednaWorker runs natural-language instructions in agentic mode and handles mid-loop handOff", async () => {
@@ -993,6 +1868,88 @@ describe("Sedna DeepSeek model registration and resolution", () => {
     });
     expect(invalidThinking.model?.id).toBe("deepseek-v4-flash");
     expect(invalidThinking.thinkingLevel).toBe("off");
+  });
+});
+
+describe("Google Gemini 4 / Helium model registration and resolution", () => {
+  it("preserves built-in google models and registers Gemini 4 / Helium models", () => {
+    const authStorage = AuthStorage.inMemory();
+    const modelRegistry = ModelRegistry.inMemory(authStorage);
+
+    expect(modelRegistry.find("google", "gemini-3-flash-preview")).toBeDefined();
+    registerGoogleGeminiModels(modelRegistry);
+
+    expect(modelRegistry.find("google", "gemini-3-flash-preview")).toBeDefined();
+    const helium = modelRegistry.find("google", DEFAULT_GOOGLE_HELIUM_MODEL_ID);
+    expect(helium).toBeDefined();
+    expect(helium?.name).toBe(GOOGLE_GEMINI_HELIUM_MODEL.name);
+    expect(helium?.input).toEqual(["text", "image"]);
+    expect(helium?.contextWindow).toBe(1_048_576);
+    expect(helium?.maxTokens).toBe(65_536);
+
+    expect(modelRegistry.find("google", "gemini-helium")).toBeDefined();
+    expect(modelRegistry.find("google", "gemini-4-hydrogen")).toBeDefined();
+    expect(modelRegistry.find("google", "gemini-4-neon")).toBeDefined();
+    expect(modelRegistry.find("google", "gemini-4-carbon")?.maxTokens).toBe(32_768);
+  });
+
+  it("rewrites thinkingConfig to thinkingLevel for Gemini 4 / Helium models only", () => {
+    const payload = {
+      model: "gemini-4-helium",
+      config: { temperature: 0.2, thinkingConfig: { thinkingBudget: 0 } },
+    };
+
+    const offPayload = rewriteGemini4ThinkingPayload(payload, { id: "gemini-4-helium" }, undefined);
+    expect(offPayload.config.thinkingConfig).toEqual({ thinkingLevel: "MINIMAL" });
+    expect(offPayload.config.temperature).toBe(0.2);
+
+    const highPayload = rewriteGemini4ThinkingPayload(payload, { id: "gemini-4-helium" }, "high");
+    expect(highPayload.config.thinkingConfig).toEqual({
+      includeThoughts: true,
+      thinkingLevel: "HIGH",
+    });
+
+    const aliasPayload = rewriteGemini4ThinkingPayload(payload, { id: "gemini-helium" }, "low");
+    expect(aliasPayload.config.thinkingConfig).toEqual({
+      includeThoughts: true,
+      thinkingLevel: "LOW",
+    });
+
+    const unchanged = rewriteGemini4ThinkingPayload(
+      payload,
+      { id: "gemini-3-flash-preview" },
+      "high",
+    );
+    expect(unchanged).toBe(payload);
+  });
+
+  it("prefers google/gemini-4-helium when GEMINI_API_KEY is set and falls back to deepseek otherwise", () => {
+    const authStorage = AuthStorage.inMemory();
+    const modelRegistry = ModelRegistry.inMemory(authStorage);
+    registerSednaDeepSeekModels(modelRegistry);
+    registerGoogleGeminiModels(modelRegistry);
+
+    const googleDefault = resolveSednaAgentModelConfig(modelRegistry, {
+      GEMINI_API_KEY: "AIza-test-placeholder",
+      DEEPSEEK_API_KEY: "sk-test",
+    });
+    expect(googleDefault.model?.provider).toBe("google");
+    expect(googleDefault.model?.id).toBe(DEFAULT_GOOGLE_HELIUM_MODEL_ID);
+    expect(googleDefault.thinkingLevel).toBe("off");
+
+    const deepseekFallback = resolveSednaAgentModelConfig(modelRegistry, {
+      DEEPSEEK_API_KEY: "sk-test",
+    });
+    expect(deepseekFallback.model?.provider).toBe("deepseek");
+    expect(deepseekFallback.model?.id).toBe("deepseek-flash");
+
+    const explicitOverride = resolveSednaAgentModelConfig(modelRegistry, {
+      GEMINI_API_KEY: "AIza-test-placeholder",
+      PA_PROVIDER: "google",
+      PA_MODEL: "gemini-4-hydrogen",
+    });
+    expect(explicitOverride.model?.provider).toBe("google");
+    expect(explicitOverride.model?.id).toBe("gemini-4-hydrogen");
   });
 });
 

@@ -12,7 +12,7 @@ import { TaskSupervisor } from "./supervisor.js";
 let sockCounter = 0;
 function nextTempSocketPath(): string {
   sockCounter += 1;
-  return `/tmp/pa-cw-${process.pid}-${sockCounter}.sock`;
+  return `${process.env.PA_TEST_SOCKET_DIR ?? "/tmp"}/pa-cw-${process.pid}-${sockCounter}.sock`;
 }
 
 const cleanupPaths: string[] = [];

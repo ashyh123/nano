@@ -11,7 +11,7 @@ import { type TaskRecord, TaskSupervisor } from "./supervisor.js";
 let sockCounter = 0;
 function nextTempSocketPath(): string {
   sockCounter += 1;
-  return `/tmp/pa-dur-${process.pid}-${sockCounter}.sock`;
+  return `${process.env.PA_TEST_SOCKET_DIR ?? "/tmp"}/pa-dur-${process.pid}-${sockCounter}.sock`;
 }
 
 const cleanupPaths: string[] = [];

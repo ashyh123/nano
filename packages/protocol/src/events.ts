@@ -27,6 +27,7 @@ export const BlockEventSchema = z.object({
   taskId: z.string().min(1),
   workerKind: WorkerKindSchema,
   blockKind: z.enum([
+    "ego_handoff",
     "sedna_handoff",
     "herdr_blocked",
     "approval_required",
@@ -67,6 +68,30 @@ export const WorkerInspectEventSchema = z.object({
 });
 export type WorkerInspectEvent = z.infer<typeof WorkerInspectEventSchema>;
 
+export const WorkerInspectRangeSchema = z.object({
+  startLine: z.number().int().positive(),
+  endLine: z.number().int().positive(),
+});
+export type WorkerInspectRange = z.infer<typeof WorkerInspectRangeSchema>;
+
+export const WorkerInspectQuerySchema = z.object({
+  tailLines: z.number().int().positive().optional(),
+  head: z.number().int().positive().optional(),
+  range: WorkerInspectRangeSchema.optional(),
+  grep: z.string().min(1).optional(),
+});
+export type WorkerInspectQuery = z.infer<typeof WorkerInspectQuerySchema>;
+
+export const WorkerInspectOutputMetaSchema = z.object({
+  artifactPath: z.string().min(1).optional(),
+  totalLines: z.number().int().nonnegative(),
+  totalBytes: z.number().int().nonnegative(),
+  totalChars: z.number().int().nonnegative().optional(),
+  mode: z.enum(["tail", "head", "range", "grep"]).optional(),
+  matchCount: z.number().int().nonnegative().optional(),
+});
+export type WorkerInspectOutputMeta = z.infer<typeof WorkerInspectOutputMetaSchema>;
+
 export const WorkerInspectResultSchema = z.object({
   taskId: z.string().min(1),
   workerKind: WorkerKindSchema,
@@ -77,6 +102,7 @@ export const WorkerInspectResultSchema = z.object({
   recentEvents: z.array(WorkerInspectEventSchema).default([]),
   recentMessages: z.array(WorkerMessageSchema).default([]),
   outputTail: z.string().optional(),
+  outputMeta: WorkerInspectOutputMetaSchema.optional(),
   truncated: z.boolean().default(false),
 });
 export type WorkerInspectResult = z.infer<typeof WorkerInspectResultSchema>;

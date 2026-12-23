@@ -7,14 +7,13 @@ import {
   type WorkerContext,
   type WorkerRunner,
 } from "@pa/supervisor";
-import { collectGitFileTrails, sliceTailLines } from "./pi-worker.js";
+import { DEFAULT_SPILL_THRESHOLD_BYTES, OutputCapture } from "./output-capture.js";
+import { collectGitFileTrails } from "./pi-worker.js";
 import { createProgressBuffer, OUTPUT_FLUSH_CHARS } from "./progress.js";
 import { defaultExec, type ExecFn } from "./sedna-runner.js";
 
-const DEFAULT_MAX_OUTPUT_CHARS = 32_768;
 const DEFAULT_TIMEOUT_MS = 120_000;
 const EXEC_FILE_MAX_BUFFER_BYTES = 10 * 1024 * 1024;
-const EVIDENCE_TAIL_LINES = 40;
 const EVIDENCE_MAX_CHARS = 1200;
 
 export interface HeadlessWorkerOptions {
@@ -22,6 +21,8 @@ export interface HeadlessWorkerOptions {
   approvalConfig?: ApprovalPolicyConfig;
   defaultTimeoutMs?: number;
   maxOutputChars?: number;
+  spillThresholdBytes?: number;
+  artifactDir?: string;
 }
 
 interface ParsedCommandSpec {
@@ -54,13 +55,6 @@ function formatApprovalDetail(spec: ParsedCommandSpec): string {
     return `${spec.command} ${spec.args.join(" ")}`;
   }
   return spec.command;
-}
-
-function clampEvidence(text: string, maxChars: number): string {
-  if (text.length <= maxChars) {
-    return text;
-  }
-  return `${text.slice(0, maxChars)}\n…(${text.length - maxChars} chars truncated)`;
 }
 
 function runWithExecFile(
@@ -209,13 +203,16 @@ export class HeadlessWorker implements WorkerRunner {
   private readonly exec: ExecFn;
   private readonly approvalConfig?: ApprovalPolicyConfig;
   private readonly defaultTimeoutMs: number;
-  private readonly maxOutputChars: number;
+  private readonly spillThresholdBytes: number;
+  private readonly artifactDir?: string;
 
   constructor(options: HeadlessWorkerOptions = {}) {
     this.exec = options.exec ?? defaultExec;
     this.approvalConfig = options.approvalConfig;
     this.defaultTimeoutMs = options.defaultTimeoutMs ?? DEFAULT_TIMEOUT_MS;
-    this.maxOutputChars = options.maxOutputChars ?? DEFAULT_MAX_OUTPUT_CHARS;
+    this.spillThresholdBytes =
+      options.spillThresholdBytes ?? options.maxOutputChars ?? DEFAULT_SPILL_THRESHOLD_BYTES;
+    this.artifactDir = options.artifactDir;
   }
 
   async execute(spec: WorkerTaskSpec, ctx: WorkerContext): Promise<WorkerDoneReceipt> {
@@ -223,7 +220,11 @@ export class HeadlessWorker implements WorkerRunner {
     const parsed = parseCommandSpec(spec);
     const timeoutMs = spec.timeoutMs ?? this.defaultTimeoutMs;
 
-    let combinedOutput = "";
+    const capture = new OutputCapture({
+      taskId: spec.taskId,
+      artifactDir: this.artifactDir ?? ctx.artifactDir,
+      spillThresholdBytes: this.spillThresholdBytes,
+    });
     const outputProgress = createProgressBuffer({
       kind: "output",
       emit: (kind, text) => ctx.emitProgress(kind, text),
@@ -231,13 +232,15 @@ export class HeadlessWorker implements WorkerRunner {
     });
     const appendOutput = (chunk: string): void => {
       if (!chunk) return;
-      combinedOutput += chunk;
-      if (combinedOutput.length > this.maxOutputChars) {
-        combinedOutput = combinedOutput.slice(-this.maxOutputChars);
-      }
+      capture.append(chunk);
       outputProgress.push(chunk);
     };
-    ctx.registerInspector((tailLines) => sliceTailLines(combinedOutput, tailLines));
+    ctx.registerInspector((tailLines, query) => {
+      if (query === undefined) {
+        return capture.inspect({ tailLines }).text;
+      }
+      return capture.inspect(query);
+    });
 
     if (!parsed.command) {
       return WorkerDoneReceiptSchema.parse({
@@ -312,7 +315,7 @@ export class HeadlessWorker implements WorkerRunner {
             timeoutMs,
             signal: ctx.signal,
             onChunk: appendOutput,
-            hasOutput: () => combinedOutput.length > 0,
+            hasOutput: () => capture.hasOutput(),
           })
         : await runWithShellSpawn(parsed.command, {
             cwd: workdir,
@@ -321,6 +324,7 @@ export class HeadlessWorker implements WorkerRunner {
             onChunk: appendOutput,
           });
     } finally {
+      capture.close();
       outputProgress.flush();
       outputProgress.clearTimer();
     }
@@ -337,10 +341,10 @@ export class HeadlessWorker implements WorkerRunner {
           ? `Headless command aborted: ${spec.goal}`
           : `Headless command failed (exit ${runResult.exitCode}): ${spec.goal}`;
 
-    const tailEvidence = sliceTailLines(combinedOutput, EVIDENCE_TAIL_LINES);
-    const clampedEvidence = clampEvidence(tailEvidence, EVIDENCE_MAX_CHARS);
+    const captureMeta = capture.getMeta();
+    const previewEvidence = capture.getPreview(EVIDENCE_MAX_CHARS).trimEnd();
     const evidence =
-      clampedEvidence ||
+      previewEvidence ||
       (passed ? "Command exited with code 0" : `Command exited with code ${runResult.exitCode}`);
 
     const artifacts = fileTrails.map((trail) => ({
@@ -348,6 +352,13 @@ export class HeadlessWorker implements WorkerRunner {
       location: trail.path,
       description: `${trail.changeType}: ${trail.diffSummary}`,
     }));
+    if (captureMeta.spilled && captureMeta.artifactPath) {
+      artifacts.push({
+        kind: "file" as const,
+        location: captureMeta.artifactPath,
+        description: capture.formatArtifactDescription(),
+      });
+    }
 
     return WorkerDoneReceiptSchema.parse({
       taskId: spec.taskId,

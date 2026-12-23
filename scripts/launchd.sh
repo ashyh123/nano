@@ -6,15 +6,17 @@ UID_NUM="$(id -u)"
 LAUNCH_AGENTS_DIR="$HOME/Library/LaunchAgents"
 LOG_DIR="$HOME/Library/Logs/nano"
 
-HERDR_LABEL="com.nano.herdr-server"
 DAEMON_LABEL="com.nano.pa-daemon"
-HERDR_PLIST="$LAUNCH_AGENTS_DIR/${HERDR_LABEL}.plist"
 DAEMON_PLIST="$LAUNCH_AGENTS_DIR/${DAEMON_LABEL}.plist"
+LEGACY_TERN_LABEL="com.nano.tern-daemon"
+LEGACY_TERN_PLIST="$LAUNCH_AGENTS_DIR/${LEGACY_TERN_LABEL}.plist"
+LEGACY_HERDR_LABEL="com.nano.herdr-server"
+LEGACY_HERDR_PLIST="$LAUNCH_AGENTS_DIR/${LEGACY_HERDR_LABEL}.plist"
+TERN_APP_DAEMON_LOG="$HOME/Library/Logs/Tern/tern-daemon.log"
 DAEMON_ENTRY="$REPO_DIR/packages/channels/dist/daemon.js"
-HERDR_SOCK="$HOME/.config/herdr/herdr.sock"
 
 NODE_BIN=""
-HERDR_BIN=""
+TERN_BIN=""
 SERVICE_PATH=""
 
 die() {
@@ -41,6 +43,23 @@ add_path_entry() {
   fi
 }
 
+find_tern_bin() {
+  local candidate=""
+  candidate="$(command -v tern 2>/dev/null || true)"
+  if [[ -n "$candidate" && -x "$candidate" ]]; then
+    TERN_BIN="$candidate"
+    return 0
+  fi
+  for candidate in /opt/homebrew/bin/tern /Applications/Tern.app/Contents/MacOS/tern; do
+    if [[ -x "$candidate" ]]; then
+      TERN_BIN="$candidate"
+      return 0
+    fi
+  done
+  TERN_BIN=""
+  return 1
+}
+
 resolve_runtime() {
   NODE_BIN="$(command -v node 2>/dev/null || true)"
   if [[ -z "$NODE_BIN" ]]; then
@@ -50,18 +69,12 @@ resolve_runtime() {
     die "node binary not found or not executable (checked PATH and $HOME/.local/bin/node)"
   fi
 
-  HERDR_BIN="$(command -v herdr 2>/dev/null || true)"
-  if [[ -z "$HERDR_BIN" ]]; then
-    HERDR_BIN="$HOME/.local/bin/herdr"
-  fi
-  if [[ ! -x "$HERDR_BIN" ]]; then
-    die "herdr binary not found or not executable (checked PATH and $HOME/.local/bin/herdr)"
-  fi
-
   SERVICE_PATH=""
   add_path_entry "$HOME/.local/bin"
   add_path_entry "$(dirname "$NODE_BIN")"
-  add_path_entry "$(dirname "$HERDR_BIN")"
+  if find_tern_bin; then
+    add_path_entry "$(dirname "$TERN_BIN")"
+  fi
   add_path_entry "/opt/homebrew/bin"
   add_path_entry "/usr/local/bin"
   add_path_entry "/usr/bin"
@@ -135,13 +148,10 @@ cmd_install() {
 
   mkdir -p "$LAUNCH_AGENTS_DIR" "$LOG_DIR"
 
-  write_plist \
-    "$HERDR_LABEL" \
-    "$HERDR_BIN" \
-    "server" \
-    "$LOG_DIR/herdr-server.log" \
-    "$LOG_DIR/herdr-server.err.log" \
-    "$HERDR_PLIST"
+  launchctl bootout "gui/$UID_NUM/$LEGACY_HERDR_LABEL" 2>/dev/null || true
+  rm -f "$LEGACY_HERDR_PLIST"
+  launchctl bootout "gui/$UID_NUM/$LEGACY_TERN_LABEL" 2>/dev/null || true
+  rm -f "$LEGACY_TERN_PLIST"
 
   write_plist \
     "$DAEMON_LABEL" \
@@ -151,31 +161,25 @@ cmd_install() {
     "$LOG_DIR/pa-daemon.err.log" \
     "$DAEMON_PLIST"
 
-  plutil -lint "$HERDR_PLIST"
   plutil -lint "$DAEMON_PLIST"
 
-  launchctl bootout "gui/$UID_NUM/$HERDR_LABEL" 2>/dev/null || true
   launchctl bootout "gui/$UID_NUM/$DAEMON_LABEL" 2>/dev/null || true
-
-  launchctl bootstrap "gui/$UID_NUM" "$HERDR_PLIST"
-  sleep 1
   launchctl bootstrap "gui/$UID_NUM" "$DAEMON_PLIST"
 
-  printf 'Installed and started %s and %s\n' "$HERDR_LABEL" "$DAEMON_LABEL"
+  printf 'Installed and started %s (Tern daemon is left to Tern.app)\n' "$DAEMON_LABEL"
 }
 
 cmd_uninstall() {
   launchctl bootout "gui/$UID_NUM/$DAEMON_LABEL" 2>/dev/null || true
-  launchctl bootout "gui/$UID_NUM/$HERDR_LABEL" 2>/dev/null || true
-  rm -f "$HERDR_PLIST" "$DAEMON_PLIST"
-  printf 'Uninstalled %s and %s\n' "$HERDR_LABEL" "$DAEMON_LABEL"
+  launchctl bootout "gui/$UID_NUM/$LEGACY_TERN_LABEL" 2>/dev/null || true
+  launchctl bootout "gui/$UID_NUM/$LEGACY_HERDR_LABEL" 2>/dev/null || true
+  rm -f "$DAEMON_PLIST" "$LEGACY_TERN_PLIST" "$LEGACY_HERDR_PLIST"
+  printf 'Uninstalled %s, %s, and %s\n' "$DAEMON_LABEL" "$LEGACY_TERN_LABEL" "$LEGACY_HERDR_LABEL"
 }
 
 cmd_restart() {
-  launchctl kickstart -k "gui/$UID_NUM/$HERDR_LABEL"
-  sleep 1
   launchctl kickstart -k "gui/$UID_NUM/$DAEMON_LABEL"
-  printf 'Restarted %s and %s\n' "$HERDR_LABEL" "$DAEMON_LABEL"
+  printf 'Restarted %s\n' "$DAEMON_LABEL"
 }
 
 print_service_status() {
@@ -192,20 +196,17 @@ print_service_status() {
 }
 
 cmd_status() {
-  print_service_status "$HERDR_LABEL"
   print_service_status "$DAEMON_LABEL"
-  if [[ -S "$HERDR_SOCK" ]]; then
-    printf 'herdr socket: exists (%s)\n' "$HERDR_SOCK"
-  elif [[ -e "$HERDR_SOCK" ]]; then
-    printf 'herdr socket: exists but is not a socket (%s)\n' "$HERDR_SOCK"
+  if find_tern_bin && "$TERN_BIN" inspect --json >/dev/null 2>&1; then
+    printf 'tern daemon: reachable (managed by Tern.app)\n'
   else
-    printf 'herdr socket: missing (%s)\n' "$HERDR_SOCK"
+    printf 'tern daemon: not running (open Tern.app or enable Start at login in Tern Settings)\n'
   fi
 }
 
 cmd_logs() {
   local name path
-  for name in herdr-server.log herdr-server.err.log pa-daemon.log pa-daemon.err.log; do
+  for name in pa-daemon.log pa-daemon.err.log; do
     path="$LOG_DIR/$name"
     if [[ -f "$path" ]]; then
       printf '==> %s <==\n' "$path"
@@ -214,6 +215,10 @@ cmd_logs() {
       printf '==> %s (missing) <==\n' "$path"
     fi
   done
+  if [[ -f "$TERN_APP_DAEMON_LOG" ]]; then
+    printf '==> %s <==\n' "$TERN_APP_DAEMON_LOG"
+    tail -n 30 "$TERN_APP_DAEMON_LOG"
+  fi
 }
 
 usage() {

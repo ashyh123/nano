@@ -24,6 +24,7 @@ import {
   type WorkerContext,
   type WorkerRunner,
 } from "@pa/supervisor";
+import { DEFAULT_GOOGLE_HELIUM_MODEL_ID, registerGoogleGeminiModels } from "./google-models.js";
 import { createAskRouterTool, sliceTailLines } from "./pi-worker.js";
 import { subscribeSessionProgress } from "./progress.js";
 import { createSednaTools } from "./sedna-pi-extension.js";
@@ -292,8 +293,15 @@ export function resolveSednaAgentModelConfig(
   env: Record<string, string | undefined> = process.env,
 ): { model?: Model<Api>; thinkingLevel: ThinkingLevel } {
   const provider =
-    env.PA_PROVIDER?.trim() || (env.DEEPSEEK_API_KEY?.trim() ? "deepseek" : undefined);
-  const modelId = env.PA_MODEL?.trim() || (provider === "deepseek" ? "deepseek-flash" : undefined);
+    env.PA_PROVIDER?.trim() ||
+    (env.GEMINI_API_KEY?.trim() ? "google" : env.DEEPSEEK_API_KEY?.trim() ? "deepseek" : undefined);
+  const modelId =
+    env.PA_MODEL?.trim() ||
+    (provider === "google"
+      ? DEFAULT_GOOGLE_HELIUM_MODEL_ID
+      : provider === "deepseek"
+        ? "deepseek-flash"
+        : undefined);
 
   const rawThinking = env.PA_THINKING_LEVEL?.trim();
   const thinkingLevel: ThinkingLevel =
@@ -334,6 +342,7 @@ export async function defaultSednaAgentRunner(
   const authStorage = AuthStorage.create();
   const modelRegistry = ModelRegistry.create(authStorage);
   registerSednaDeepSeekModels(modelRegistry);
+  registerGoogleGeminiModels(modelRegistry);
   const { model, thinkingLevel } = resolveSednaAgentModelConfig(modelRegistry);
 
   const startedAt = Date.now();

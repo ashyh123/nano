@@ -210,8 +210,17 @@ export class HerdrAdapter {
   }
 
   async splitPane(
-    options: { cwd?: string; direction?: "right" | "down"; label?: string } = {},
+    options: {
+      cwd?: string;
+      direction?: "right" | "down";
+      label?: string;
+      paneEnv?: Record<string, string>;
+    } = {},
   ): Promise<string> {
+    const envArgs = Object.entries(options.paneEnv ?? {}).flatMap(([key, value]) => [
+      "--env",
+      `${key}=${value}`,
+    ]);
     if (this.isInsideHerdr()) {
       const args = ["pane", "split", "--current", "--no-focus"];
       if (options.direction) {
@@ -220,6 +229,7 @@ export class HerdrAdapter {
       if (options.cwd) {
         args.push("--cwd", options.cwd);
       }
+      args.push(...envArgs);
       const { stdout } = await this.exec(this.herdrBin, args, { env: this.env });
       try {
         const parsed = JSON.parse(stdout) as {
@@ -240,6 +250,7 @@ export class HerdrAdapter {
     if (options.label) {
       args.push("--label", options.label);
     }
+    args.push(...envArgs);
     const { stdout } = await this.exec(this.herdrBin, args, { env: this.env });
     try {
       const parsed = JSON.parse(stdout) as {
@@ -307,11 +318,68 @@ export class HerdrAdapter {
     return stdout;
   }
 
+  /**
+   * Submit a prompt without `--wait` and return immediately. The caller is
+   * responsible for polling `getAgent` until the agent finishes. This avoids
+   * the single-shot `--wait --timeout` cap that reports `timeout` as an error
+   * while a long task is still working.
+   */
+  async submitPrompt(target: string, text: string): Promise<string> {
+    const { stdout } = await this.exec(this.herdrBin, ["agent", "prompt", target, text], {
+      env: this.env,
+      timeout: 10_000,
+    });
+    return stdout;
+  }
+
   async readAgent(target: string): Promise<string> {
     const { stdout } = await this.exec(this.herdrBin, ["agent", "read", target], {
       env: this.env,
     });
     return stdout;
+  }
+
+  async sendKeys(target: string, keys: string[]): Promise<string> {
+    const { stdout } = await this.exec(this.herdrBin, ["agent", "send-keys", target, ...keys], {
+      env: this.env,
+    });
+    return stdout;
+  }
+
+  async waitAgent(
+    target: string,
+    states: Array<"idle" | "working" | "blocked" | "done" | "unknown">,
+    timeoutMs: number,
+  ): Promise<string> {
+    const args = ["agent", "wait", target];
+    for (const state of states) {
+      args.push("--until", state);
+    }
+    args.push("--timeout", String(timeoutMs));
+    const { stdout } = await this.exec(this.herdrBin, args, {
+      env: this.env,
+      timeout: timeoutMs + 5000,
+    });
+    return stdout;
+  }
+
+  async getAgent(target: string): Promise<{ agentStatus?: string } | null> {
+    try {
+      const { stdout } = await this.exec(this.herdrBin, ["agent", "get", target], {
+        env: this.env,
+        timeout: 10_000,
+      });
+      const parsed = JSON.parse(stdout) as {
+        result?: { agent?: { agent_status?: string }; agent_status?: string };
+        agent?: { agent_status?: string };
+        agent_status?: string;
+      };
+      const agent = parsed.result?.agent ?? parsed.agent;
+      const agentStatus = agent?.agent_status ?? parsed.result?.agent_status ?? parsed.agent_status;
+      return agent || agentStatus !== undefined ? { agentStatus } : null;
+    } catch {
+      return null;
+    }
   }
 
   async checkInstalledAgents(

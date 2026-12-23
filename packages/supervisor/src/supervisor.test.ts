@@ -23,12 +23,14 @@ import {
 import { assertValidSocketPath, SocketBusClient, SocketBusServer } from "./socket-bus.js";
 import { TaskSupervisor } from "./supervisor.js";
 
+const testSocketDir = process.env.PA_TEST_SOCKET_DIR ?? "/tmp";
+
 const execFileAsync = promisify(execFile);
 
 let sockCounter = 0;
 function nextTempSocketPath(): string {
   sockCounter += 1;
-  return `/tmp/pa-sup-${process.pid}-${sockCounter}.sock`;
+  return `${testSocketDir}/pa-sup-${process.pid}-${sockCounter}.sock`;
 }
 
 const cleanupPaths: string[] = [];
@@ -705,7 +707,15 @@ describe("sedna-space", () => {
       { kind: "devin", installed: true, path: "/usr/local/bin/devin" },
     ]);
 
-    const paneId = await adapter.splitPane({ cwd: "/tmp/repo", direction: "right" });
+    const paneId = await adapter.splitPane({
+      cwd: "/tmp/repo",
+      direction: "right",
+      paneEnv: { TMPDIR: "/tmp/repo/a b" },
+    });
+    expect(calls.find((c) => c.includes("split"))?.slice(-2)).toEqual([
+      "--env",
+      "TMPDIR=/tmp/repo/a b",
+    ]);
     expect(paneId).toBe("w1:p2");
     await adapter.startAgent("pa-codex-1", "codex", paneId);
     await adapter.promptAgent("pa-codex-1", "Fix bug");
@@ -865,7 +875,10 @@ describe("approval guardrails", () => {
   });
 
   it("emits approval_required over UDS and handles approve/deny resume", async () => {
-    const sockPath = path.join("/tmp", `pa-app-${process.pid}-${Date.now().toString(36)}.sock`);
+    const sockPath = path.join(
+      testSocketDir,
+      `pa-app-${process.pid}-${Date.now().toString(36)}.sock`,
+    );
     const { SocketBusClient } = await import("./socket-bus.js");
     const { TaskSupervisor } = await import("./supervisor.js");
     const supervisor = new TaskSupervisor({ socketPath: sockPath });
