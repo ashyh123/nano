@@ -19,6 +19,7 @@ import {
   assembleSystemPrompt,
   boundRuntimeSkeleton,
   type CompactionRecapInput,
+  type DreamDiffSummary,
   type L0CoreResult,
   type MemoryStore,
   MemoryWriteBoundError,
@@ -38,12 +39,15 @@ import {
   formatAgentRef,
   type HerdrAgentKind,
   type HerdrAgentSelection,
+  type L0Proposal,
   type LayeredCard,
   LayeredCardSchema,
   type MemoryProvenance,
   MemoryProvenanceSchema,
+  type PopupReminderDelivery,
   parseAgentRef,
   type ReceiptWorktreeSummary,
+  type ReminderRecord,
   type RouteOutcome,
   type RouteType,
   type SocketEvent,
@@ -54,6 +58,7 @@ import {
   type WorkerArtifact,
   type WorkerDoneReceipt,
   WorkerDoneReceiptSchema,
+  type WorkerInspectQuery,
   type WorkerKind,
   type WorkerTaskSpec,
 } from "@pa/protocol";
@@ -63,8 +68,17 @@ import {
   type TaskRecord,
   type TaskSupervisor,
 } from "@pa/supervisor";
-import { createSessionTelemetryCollector } from "@pa/workers";
+import {
+  createSessionTelemetryCollector,
+  DEFAULT_GOOGLE_HELIUM_MODEL_ID,
+  GOOGLE_GEMINI_HELIUM_MODEL,
+  registerGoogleGeminiModels,
+  truncateMiddle,
+} from "@pa/workers";
 import { CalmGuard } from "./calm-guard.js";
+import { type PtcSandboxOptions, type PtcToolBindings, runPtcCode } from "./ptc-sandbox.js";
+
+export { DEFAULT_GOOGLE_HELIUM_MODEL_ID, GOOGLE_GEMINI_HELIUM_MODEL, registerGoogleGeminiModels };
 
 export const ENV_LLM_API_KEYS = [
   "DEEPSEEK_API_KEY",
@@ -74,33 +88,35 @@ export const ENV_LLM_API_KEYS = [
   "OPENROUTER_API_KEY",
 ] as const;
 
-export const DEFAULT_ROUTER_RUNTIME_SKELETON = `## Router Runtime Guide (Zone C)
+export const DEFAULT_ROUTER_RUNTIME_SKELETON = `## Router Runtime (Zone C)
 Nano Thin Router. Fast Triage: answer Q&A/status directly.
 
 ### Worker Routing (dispatch_worker)
-Priority: direct -> headless (shell/build) -> sedna (browser) -> cua (macOS GUI) -> herdr (auto: agy->codex->devin) / pi (worktree).
-- headless: literal shell command only (e.g. git status).
-- sedna: browser; handOff on login/2FA/CAPTCHA.
+Priority: direct -> headless (shell) -> ego (browser) -> cua (GUI) -> herdr (auto: agy->codex->devin) / pi (worktree).
+- headless: literal shell cmd only (e.g. git status).
+- ego: EgoLite browser; task.handOff() on login/2FA/CAPTCHA.
 - cua: macOS GUI (WeChat, Calendar, Finder, Settings).
-- herdr: default auto (agy->codex->devin; agy=gemini); pin only if asked.
-- pi: coding/research isolated worktree (natural language).
+- herdr: default auto (agy->codex->devin; agy=gemini); pin if asked.
+- pi: isolated worktree coding/research (NL).
 - dreaming: nightly Zone B consolidation (dream_status).
 
 ### Tool Routing
-- Memory L1: memory_recall; memory_set_slot (write-bound) & memory_log_narrative ONLY when user says "记住..."/"remember...". Routine extraction: offline Dreaming.
-- Archive L3: obelisk_search, ledger_search, ledger_drilldown.
+- Memory L1: memory_recall; memory_write (write-bound) ONLY on "记住..."/"remember...". Routine: offline Dreaming.
+- Archive L3: obelisk_search, ledger.
+- PTC: run_code (sandbox JS for multi-tool read/filter).
 - Dreaming: dream_status (diff, L0 proposals).
+- Reminders: reminder (schedule|list|cancel).
 - Workers: dispatch_worker, message_worker, inspect_worker (<=2KB), resume_blocked_task.
-- Batch: dispatch_batch (parallel waves, default wakeMode=all).
-- Worktrees: list_worker_worktrees, merge_worker_worktree, discard_worker_worktree.
+- Batch: dispatch_batch (parallel, default wakeMode=all).
+- Worktrees: worktree (list|merge|discard).
 
-### Routing Records & Staying Calm
-- Routing records track route, worker, latency, reworks, outcomes.
-- Stay calm: coalesce updates, avoid spam, respect circuit breaker.
+### Routing Records & Calm
+- Routing records: route, worker, latency, reworks, outcomes.
+- Stay calm: coalesce updates, no spam, respect circuit breaker.
 
 ### Style
-- Plain reply; hide internal terms (L1, Zone B, tool names, raw IDs) unless asked.
-- pa-daemon pushes finished/blocked tasks automatically.`;
+- Plain reply; hide internal terms (L1, Zone B, tools, IDs) unless asked.
+- pa-daemon pushes finished/blocked tasks.`;
 
 function composeBoundedRuntimeSkeleton(
   l0: L0CoreResult,
@@ -203,8 +219,15 @@ export function resolveRouterModelConfig(
   env: Record<string, string | undefined> = process.env,
 ): { model?: Model<Api>; thinkingLevel: ThinkingLevel } {
   const provider =
-    env.PA_PROVIDER?.trim() || (env.DEEPSEEK_API_KEY?.trim() ? "deepseek" : undefined);
-  const modelId = env.PA_MODEL?.trim() || (provider === "deepseek" ? "deepseek-flash" : undefined);
+    env.PA_PROVIDER?.trim() ||
+    (env.GEMINI_API_KEY?.trim() ? "google" : env.DEEPSEEK_API_KEY?.trim() ? "deepseek" : undefined);
+  const modelId =
+    env.PA_MODEL?.trim() ||
+    (provider === "google"
+      ? DEFAULT_GOOGLE_HELIUM_MODEL_ID
+      : provider === "deepseek"
+        ? "deepseek-flash"
+        : undefined);
 
   const rawThinking = env.PA_THINKING_LEVEL?.trim();
   const thinkingLevel: ThinkingLevel =
@@ -218,6 +241,169 @@ export function resolveRouterModelConfig(
     model = modelRegistry.getAll().find((m) => m.id === modelId);
   }
   return { model, thinkingLevel };
+}
+
+const RETRYABLE_HTTP_STATUSES: ReadonlySet<number> = new Set([429, 502, 503, 504]);
+const RETRYABLE_UPSTREAM_ERROR_CODES: ReadonlySet<string> = new Set(["ETIMEDOUT", "ECONNRESET"]);
+const RETRYABLE_UPSTREAM_ERROR_PATTERN =
+  /\b(?:429|502|503|504|UNAVAILABLE|RESOURCE_EXHAUSTED|ETIMEDOUT|ECONNRESET|overloaded|high\s+demand|rate[\s_-]?limit|timeout|timed\s*out)\b/i;
+
+function extractErrorStatus(err: unknown): number | undefined {
+  if (typeof err !== "object" || err === null) {
+    return undefined;
+  }
+  const obj = err as {
+    status?: unknown;
+    statusCode?: unknown;
+    response?: { status?: unknown };
+    cause?: unknown;
+  };
+  for (const candidate of [obj.status, obj.statusCode, obj.response?.status]) {
+    if (typeof candidate === "number" && Number.isFinite(candidate)) {
+      return candidate;
+    }
+  }
+  if (obj.cause && obj.cause !== err) {
+    return extractErrorStatus(obj.cause);
+  }
+  return undefined;
+}
+
+function extractErrorCode(err: unknown): string | undefined {
+  if (typeof err !== "object" || err === null) {
+    return undefined;
+  }
+  const obj = err as { code?: unknown; cause?: unknown };
+  if (typeof obj.code === "string" && obj.code.trim().length > 0) {
+    return obj.code.trim().toUpperCase();
+  }
+  if (obj.cause && obj.cause !== err) {
+    return extractErrorCode(obj.cause);
+  }
+  return undefined;
+}
+
+function extractErrorMessage(err: unknown): string {
+  if (err instanceof Error) {
+    const causeMsg = err.cause && err.cause !== err ? extractErrorMessage(err.cause) : "";
+    return causeMsg ? `${err.message} (${causeMsg})` : err.message;
+  }
+  if (typeof err === "string") {
+    return err;
+  }
+  if (
+    typeof err === "object" &&
+    err !== null &&
+    "message" in err &&
+    typeof err.message === "string"
+  ) {
+    return err.message;
+  }
+  return "";
+}
+
+function formatSafeErrorReason(err: unknown): string {
+  const raw = extractErrorMessage(err) || (err instanceof Error ? err.name : "upstream error");
+  return raw
+    .replace(/\b(?:sk|AIza)[A-Za-z0-9_-]{8,}\b/g, "[REDACTED]")
+    .replace(/\b(Bearer\s+)\S+/gi, "$1[REDACTED]")
+    .replace(/([?&](?:api[_-]?key|key|token)=)[^&\s]+/gi, "$1[REDACTED]")
+    .slice(0, 140);
+}
+
+/**
+ * Returns true when an upstream LLM error is transient/retryable and eligible for
+ * model fallback (HTTP 429/502/503/504, UNAVAILABLE, overloaded, high demand,
+ * rate limit, RESOURCE_EXHAUSTED, timeout, ETIMEDOUT, ECONNRESET).
+ */
+export function isRetryableUpstreamError(err: unknown): boolean {
+  if (err instanceof Error && err.name === "AbortError") {
+    return false;
+  }
+  const status = extractErrorStatus(err);
+  if (status !== undefined && RETRYABLE_HTTP_STATUSES.has(status)) {
+    return true;
+  }
+  const code = extractErrorCode(err);
+  if (code !== undefined && RETRYABLE_UPSTREAM_ERROR_CODES.has(code)) {
+    return true;
+  }
+  const message = extractErrorMessage(err);
+  return message.length > 0 && RETRYABLE_UPSTREAM_ERROR_PATTERN.test(message);
+}
+
+/**
+ * Resolves ordered fallback models for `PiRouterModelBackend`.
+ * Respects explicit `PA_FALLBACK_MODELS` (comma-separated `provider/modelId`),
+ * or auto-derives cross-model/cross-provider fallbacks based on available API keys.
+ */
+export function resolveRouterFallbackModels(
+  modelRegistry: ModelRegistry,
+  primaryModel: Model<Api> | undefined,
+  env: Record<string, string | undefined> = process.env,
+): Model<Api>[] {
+  const result: Model<Api>[] = [];
+  const seen = new Set<string>();
+  if (primaryModel) {
+    seen.add(`${primaryModel.provider}/${primaryModel.id}`);
+  }
+
+  const pushCandidate = (provider: string, id: string): void => {
+    const key = `${provider}/${id}`;
+    if (seen.has(key)) {
+      return;
+    }
+    const found = modelRegistry.find(provider, id);
+    if (!found) {
+      return;
+    }
+    seen.add(key);
+    result.push(found);
+  };
+
+  const explicit = env.PA_FALLBACK_MODELS?.trim();
+  if (explicit) {
+    for (const rawEntry of explicit.split(",")) {
+      const entry = rawEntry.trim();
+      const slashIdx = entry.indexOf("/");
+      if (slashIdx <= 0 || slashIdx >= entry.length - 1) {
+        continue;
+      }
+      const provider = entry.slice(0, slashIdx).trim();
+      const id = entry.slice(slashIdx + 1).trim();
+      if (!provider || !id) {
+        continue;
+      }
+      pushCandidate(provider, id);
+    }
+    return result;
+  }
+
+  if (!primaryModel) {
+    return result;
+  }
+
+  const hasGemini = Boolean(env.GEMINI_API_KEY?.trim());
+  const hasDeepSeek = Boolean(env.DEEPSEEK_API_KEY?.trim());
+
+  if (primaryModel.provider === "google" && primaryModel.id === DEFAULT_GOOGLE_HELIUM_MODEL_ID) {
+    if (hasGemini) {
+      pushCandidate("google", "gemini-4-hydrogen");
+    }
+    if (hasDeepSeek) {
+      pushCandidate("deepseek", "deepseek-flash");
+    }
+  } else if (primaryModel.provider === "google") {
+    if (hasDeepSeek) {
+      pushCandidate("deepseek", "deepseek-flash");
+    }
+  } else if (primaryModel.provider === "deepseek") {
+    if (hasGemini) {
+      pushCandidate("google", DEFAULT_GOOGLE_HELIUM_MODEL_ID);
+    }
+  }
+
+  return result;
 }
 
 export function hasConfiguredLlmKey(
@@ -298,9 +484,28 @@ export interface RouterTurnResult {
   dispatchedTaskIds: string[];
 }
 
+export interface CreateReminderInput {
+  when: string;
+  message: string;
+  title?: string;
+  name?: string;
+  delivery?: PopupReminderDelivery;
+  snoozeMinutes?: number;
+  timeoutSeconds?: number;
+  syncFeishu?: boolean;
+  sound?: string;
+}
+
+export interface ReminderController {
+  createReminder(input: CreateReminderInput): ReminderRecord;
+  listReminders(options?: { includeDisabled?: boolean }): ReminderRecord[];
+  cancelReminder(idOrName: string): ReminderRecord | null;
+}
+
 export interface ThinRouterOptions {
   memory: MemoryStore;
   supervisor?: TaskSupervisor;
+  reminders?: ReminderController;
   backend?: RouterModelBackend;
   cwd?: string;
   sessionDir?: string;
@@ -324,6 +529,12 @@ export interface ThinRouterOptions {
   dispatchConfirmation?: DispatchConfirmationConfig;
   /** Fixed completion-report template config (default enabled). */
   completionReport?: CompletionReportConfig;
+  /** Enable QuickJS WASM PTC `run_code` sandbox tool (default `true`). */
+  enablePtc?: boolean;
+  /** Optional limits/options passed to `runPtcCode`. */
+  ptcOptions?: PtcSandboxOptions;
+  /** Always surface a Dreaming diff & approval card on completion (default `false`). */
+  alwaysSurfaceDreamCard?: boolean;
 }
 
 export interface DreamCompletionResult {
@@ -569,6 +780,8 @@ export class PiRouterModelBackend implements RouterModelBackend {
   private readonly memory?: MemoryStore;
   private readonly onCompactionComplete?: (result: RecordCompactionResult) => void;
   private activeSession?: AgentSession;
+  private primaryModel?: Model<Api>;
+  private fallbackModels: Model<Api>[] = [];
   private pinnedL0?: L0CoreResult;
   private pinnedZoneB?: RenderDreamedZoneBResult;
   private forceNewSession = false;
@@ -649,7 +862,10 @@ export class PiRouterModelBackend implements RouterModelBackend {
 
     const modelRegistry = ModelRegistry.create(this.authStorage);
     registerDeepSeekV41Flash(modelRegistry);
+    registerGoogleGeminiModels(modelRegistry);
     const { model, thinkingLevel } = resolveRouterModelConfig(modelRegistry);
+    this.primaryModel = model;
+    this.fallbackModels = resolveRouterFallbackModels(modelRegistry, model);
 
     const memoryStore = this.memory ?? ctx.memory;
     // Capture Zone A + Zone B ONCE per session for KV-cache stability
@@ -736,17 +952,70 @@ export class PiRouterModelBackend implements RouterModelBackend {
             }))
           : undefined;
 
-      if (piImages) {
-        try {
-          await session.prompt(ctx.userMessage, { images: piImages });
-        } catch (err) {
-          if (!isVisionUnsupportedError(err)) {
-            throw err;
+      const runPrompt = async (): Promise<void> => {
+        if (piImages) {
+          try {
+            await session.prompt(ctx.userMessage, { images: piImages });
+          } catch (err) {
+            if (!isVisionUnsupportedError(err)) {
+              throw err;
+            }
+            await session.prompt(ctx.userMessage);
           }
+        } else {
           await session.prompt(ctx.userMessage);
         }
-      } else {
-        await session.prompt(ctx.userMessage);
+      };
+
+      let switchedToFallback = false;
+      try {
+        try {
+          await runPrompt();
+        } catch (primaryErr) {
+          if (
+            !isRetryableUpstreamError(primaryErr) ||
+            this.fallbackModels.length === 0 ||
+            typeof session.setModel !== "function"
+          ) {
+            throw primaryErr;
+          }
+          let lastErr: unknown = primaryErr;
+          let succeeded = false;
+          const primaryLabel = this.primaryModel
+            ? `${this.primaryModel.provider}/${this.primaryModel.id}`
+            : "primary";
+          for (const fallback of this.fallbackModels) {
+            const fallbackLabel = `${fallback.provider}/${fallback.id}`;
+            console.warn(
+              `[router] Upstream error on ${primaryLabel} (${formatSafeErrorReason(lastErr)}); falling back to ${fallbackLabel}`,
+            );
+            try {
+              await session.setModel(fallback);
+              switchedToFallback = true;
+              await runPrompt();
+              succeeded = true;
+              break;
+            } catch (fallbackErr) {
+              lastErr = fallbackErr;
+              if (!isRetryableUpstreamError(fallbackErr)) {
+                throw fallbackErr;
+              }
+            }
+          }
+          if (!succeeded) {
+            throw lastErr;
+          }
+        }
+      } finally {
+        if (switchedToFallback && this.primaryModel && typeof session.setModel === "function") {
+          try {
+            await session.setModel(this.primaryModel);
+          } catch (restoreErr) {
+            console.warn(
+              `[router] Failed to restore primary model ${this.primaryModel.provider}/${this.primaryModel.id}: ${formatSafeErrorReason(restoreErr)}`,
+            );
+          }
+        }
       }
       const text = session.getLastAssistantText() ?? "";
       const completionReport = extractCompletionReportFromText(text);
@@ -769,6 +1038,8 @@ export class PiRouterModelBackend implements RouterModelBackend {
       this.activeSession.dispose();
       this.activeSession = undefined;
     }
+    this.primaryModel = undefined;
+    this.fallbackModels = [];
     this.pinnedL0 = undefined;
     this.pinnedZoneB = undefined;
     this.forceNewSession = true;
@@ -813,6 +1084,8 @@ export class PiRouterModelBackend implements RouterModelBackend {
       this.activeSession.dispose();
       this.activeSession = undefined;
     }
+    this.primaryModel = undefined;
+    this.fallbackModels = [];
     this.pinnedL0 = undefined;
     this.pinnedZoneB = undefined;
   }
@@ -1067,7 +1340,12 @@ const INTERNAL_SUMMARY_PREFIXES: readonly RegExp[] = [
   /^Pi session aborted:\s*/i,
   /^Pi session failed:\s*/i,
   /^Pi task denied by approval policy:\s*/i,
-  // sedna
+  // ego / sedna
+  /^Agentic EgoLite task aborted:\s*/i,
+  /^Agentic EgoLite task failed:\s*/i,
+  /^EgoLite task denied by approval policy:\s*/i,
+  /^EgoLite task failed in space [^:]+:\s*/i,
+  /^EgoLite follow-up verification failed in space [^:]+:\s*/i,
   /^Agentic Sedna task aborted:\s*/i,
   /^Agentic Sedna task failed:\s*/i,
   /^Sedna task denied by approval policy:\s*/i,
@@ -1086,8 +1364,10 @@ const INTERNAL_BOILERPLATE_PATTERNS: readonly RegExp[] = [
   /^Sedna task completed(?: after handoff)? in session \S+\s*$/i,
   /^Completed in session \S+\s*$/i,
   /^Herdr server is not running for \S+\s*$/i,
+  /^Tern daemon is not running for \S+\s*$/i,
   /^Herdr (?:gemini|codex|devin|pi|agy) completed in pane \S+\s*$/i,
   /^HerdrAdapter\.isAvailable\(\) returned false\b.*$/i,
+  /^TernAdapter\.isAvailable\(\) returned false\b.*$/i,
 ];
 
 const INTERNAL_REASON_TRANSLATIONS: readonly (readonly [RegExp, string])[] = [
@@ -1375,11 +1655,10 @@ export function presentTaskProgress(receipt: {
 export const WORKER_CALLBACK_TOOL_NAMES: ReadonlySet<string> = new Set([
   "memory_recall",
   "obelisk_search",
-  "ledger_search",
-  "ledger_drilldown",
-  "inspect_worker",
+  "ledger",
   "dream_status",
-  "list_worker_worktrees",
+  "inspect_worker",
+  "worktree",
 ]);
 
 export const WORKER_CALLBACK_PROMPT_MAX_BYTES = 16_384;
@@ -1476,6 +1755,7 @@ const DISPATCH_WORKER_PARAMS_SCHEMA = Type.Object({
   taskId: Type.Optional(Type.String()),
   workerKind: Type.Union([
     Type.Literal("pi"),
+    Type.Literal("ego"),
     Type.Literal("sedna"),
     Type.Literal("cua"),
     Type.Literal("headless"),
@@ -1493,25 +1773,20 @@ const DISPATCH_WORKER_PARAMS_SCHEMA = Type.Object({
         Type.Literal("agy"),
       ],
       {
-        description:
-          "Optional herdr agent selection. Omit or pass 'auto' (default) to use the Supervisor cross-subscription overflow pool (agy -> codex -> devin). Only pass a specific agent when the user explicitly specifies that subscription.",
+        description: "Default 'auto' (pool). Pin only if asked.",
       },
     ),
   ),
-  goal: Type.String({ description: "High-level task goal" }),
-  instructions: Type.String({ description: "Detailed worker instructions" }),
+  goal: Type.String(),
+  instructions: Type.String(),
   cwd: Type.Optional(Type.String()),
   repoRoot: Type.Optional(Type.String()),
   branchBase: Type.Optional(Type.String()),
-  timeoutMs: Type.Optional(
-    Type.Integer({ minimum: 1, description: "Optional task timeout in milliseconds" }),
-  ),
+  timeoutMs: Type.Optional(Type.Integer({ minimum: 1 })),
   sednaSessionId: Type.Optional(Type.String()),
   sednaSpace: Type.Optional(Type.String()),
-  command: Type.Optional(
-    Type.String({ description: "Executable for headless direct execFile without shell" }),
-  ),
-  args: Type.Optional(Type.Array(Type.String(), { description: "Arguments paired with command" })),
+  command: Type.Optional(Type.String({ description: "headless execFile" })),
+  args: Type.Optional(Type.Array(Type.String())),
   idempotencyKey: Type.Optional(Type.String()),
 });
 
@@ -1593,18 +1868,77 @@ function capCallbackText(text: string, maxChars: number): string {
   if (trimmed.length <= maxChars) {
     return trimmed;
   }
-  return `${trimmed.slice(0, maxChars)}…`;
+  return truncateMiddle(trimmed, maxChars);
 }
 
 /**
- * Content fingerprint for `inspect_worker` change detection: the number of recent
- * events plus the output tail. When unchanged, repeated output tails are omitted.
+ * Content fingerprint for `inspect_worker` change detection: the query mode/key,
+ * the number of recent events, and the output snippet.
  */
-function inspectFingerprint(snapshot: {
-  recentEvents: readonly unknown[];
-  outputTail?: string;
-}): string {
-  return `${snapshot.recentEvents.length}:${snapshot.outputTail ?? ""}`;
+function inspectFingerprint(
+  snapshot: {
+    recentEvents: readonly unknown[];
+    outputTail?: string;
+    outputMeta?: { mode?: string };
+  },
+  queryKey = "tail",
+): string {
+  return `${queryKey}:${snapshot.recentEvents.length}:${snapshot.outputTail ?? ""}`;
+}
+
+function buildInspectDrilldownQuery(params: {
+  tailLines?: number;
+  head?: number;
+  range?: { startLine: number; endLine: number };
+  grep?: string;
+}): {
+  explicit: boolean;
+  queryKey: string;
+  arg: number | WorkerInspectQuery;
+} {
+  const grep = typeof params.grep === "string" ? params.grep.trim() : undefined;
+  const hasGrep = Boolean(grep && grep.length > 0);
+  const hasRange =
+    params.range !== undefined &&
+    Number.isFinite(params.range.startLine) &&
+    Number.isFinite(params.range.endLine);
+  const hasHead = params.head !== undefined && Number.isFinite(params.head);
+
+  if (!hasGrep && !hasRange && !hasHead) {
+    return {
+      explicit: false,
+      queryKey: "tail",
+      arg: params.tailLines ?? 30,
+    };
+  }
+
+  const query: WorkerInspectQuery = {
+    ...(params.tailLines !== undefined
+      ? { tailLines: Math.max(1, Math.floor(params.tailLines)) }
+      : {}),
+    ...(hasHead ? { head: Math.max(1, Math.floor(params.head as number)) } : {}),
+    ...(hasRange
+      ? {
+          range: {
+            startLine: Math.max(1, Math.floor((params.range as { startLine: number }).startLine)),
+            endLine: Math.max(1, Math.floor((params.range as { endLine: number }).endLine)),
+          },
+        }
+      : {}),
+    ...(hasGrep ? { grep } : {}),
+  };
+
+  const queryKey = hasGrep
+    ? `grep:${grep}`
+    : hasRange
+      ? `range:${query.range?.startLine}-${query.range?.endLine}`
+      : `head:${query.head}`;
+
+  return {
+    explicit: true,
+    queryKey,
+    arg: query,
+  };
 }
 
 interface CallbackBlockRenderState {
@@ -1992,11 +2326,169 @@ function extractCompletionReportFromText(text: string): CompletionReport | undef
   }
 }
 
+export interface FormatDreamApprovalCardInput {
+  record: DreamRunRecord;
+  latestDiff: DreamDiffSummary | null;
+  pendingProposals: readonly L0Proposal[];
+  reason?: string;
+  createdAt?: string;
+}
+
+/**
+ * Formats a Dreaming completion / approval card with additions, removals,
+ * optional error info, and interactive CardAction commands (matching CardActionSchema).
+ */
+export function formatDreamApprovalCard(input: FormatDreamApprovalCardInput): LayeredCard {
+  const { record, latestDiff, pendingProposals } = input;
+  const now = input.createdAt ?? new Date().toISOString();
+  const patch = latestDiff?.patch ?? null;
+  const zoneBBytes = latestDiff?.zoneBBytes ?? record.zoneBBytes;
+  const headerParts = [`状态: ${record.status}`, `日期: ${record.runDate}`];
+  if (typeof zoneBBytes === "number") {
+    headerParts.push(`Zone B: ${zoneBBytes} B`);
+  }
+  if (input.reason) {
+    headerParts.push(`原因: ${input.reason}`);
+  }
+  const lines: string[] = [headerParts.join(" · ")];
+
+  const slotUpdates = patch?.upsertSlots ?? [];
+  const topicUpdates = patch?.upsertTopics ?? [];
+  const patchL0Proposals = patch?.l0Proposals ?? [];
+  const deleteSlots = patch?.deleteSlots ?? [];
+  const archiveTopics = patch?.archiveTopics ?? [];
+  const pruneNarrativeIds = patch?.pruneNarrativeIds ?? [];
+
+  const hasAdditions =
+    slotUpdates.length > 0 ||
+    topicUpdates.length > 0 ||
+    pendingProposals.length > 0 ||
+    patchL0Proposals.length > 0;
+  const hasRemovals =
+    deleteSlots.length > 0 || archiveTopics.length > 0 || pruneNarrativeIds.length > 0;
+  const hasAppliedChanges =
+    slotUpdates.length +
+      deleteSlots.length +
+      topicUpdates.length +
+      archiveTopics.length +
+      pruneNarrativeIds.length >
+    0;
+
+  if (hasAdditions) {
+    lines.push("", "➕ 加入 / 更新：");
+    for (const slot of slotUpdates.slice(0, 6)) {
+      lines.push(`- ${slot.key} = ${slot.value}`);
+    }
+    if (slotUpdates.length > 6) {
+      lines.push(`- … 其余 ${slotUpdates.length - 6} 条 slot 更新`);
+    }
+    for (const topic of topicUpdates.slice(0, 6)) {
+      const summary = topic.summary.trim().slice(0, 80);
+      lines.push(`- ${topic.title || topic.slug} (${summary})`);
+    }
+    if (topicUpdates.length > 6) {
+      lines.push(`- … 其余 ${topicUpdates.length - 6} 条 topic 更新`);
+    }
+    if (pendingProposals.length > 0) {
+      lines.push(`待审批 L0 提议: ${pendingProposals.length} 条`);
+      for (const prop of pendingProposals.slice(0, 3)) {
+        const shortRationale = prop.rationale.trim().slice(0, 120);
+        lines.push(
+          `- [${prop.id}] ${prop.targetFile}: ${prop.proposedAddition} (${shortRationale})`,
+        );
+        lines.push(`  /dream approve ${prop.id} | /dream reject ${prop.id}`);
+      }
+    } else if (patchL0Proposals.length > 0) {
+      for (const prop of patchL0Proposals.slice(0, 3)) {
+        const shortRationale = prop.rationale.trim().slice(0, 120);
+        lines.push(`- ${prop.targetFile}: ${prop.proposedAddition} (${shortRationale})`);
+      }
+    }
+  }
+
+  if (hasRemovals) {
+    lines.push("", "➖ 减少 / 清理：");
+    if (deleteSlots.length > 0) {
+      const shown = deleteSlots.slice(0, 6).join(", ");
+      const more = deleteSlots.length > 6 ? `… (+${deleteSlots.length - 6})` : "";
+      lines.push(`- 删除 slot (${deleteSlots.length}): ${shown}${more}`);
+    }
+    if (archiveTopics.length > 0) {
+      const shown = archiveTopics.slice(0, 6).join(", ");
+      const more = archiveTopics.length > 6 ? `… (+${archiveTopics.length - 6})` : "";
+      lines.push(`- 归档 topic (${archiveTopics.length}): ${shown}${more}`);
+    }
+    if (pruneNarrativeIds.length > 0) {
+      const shortIds = pruneNarrativeIds.slice(0, 5).map((id) => id.slice(0, 8));
+      const more = pruneNarrativeIds.length > 5 ? `… (+${pruneNarrativeIds.length - 5})` : "";
+      lines.push(
+        `- 清理 narrative (${pruneNarrativeIds.length} 条): ${shortIds.join(", ")}${more}`,
+      );
+    }
+  }
+
+  if (!hasAdditions && !hasRemovals && !record.error) {
+    lines.push("", "本次无新增或删减项。");
+  }
+
+  if (record.error) {
+    lines.push("", `错误: ${record.error}`);
+  }
+
+  const actions: CardAction[] = [];
+  for (const prop of pendingProposals.slice(0, 2)) {
+    actions.push(
+      {
+        id: `dream-approve-${prop.id.slice(0, 8)}`,
+        label: `批准 L0 (${prop.id.slice(0, 6)})`,
+        command: `/dream approve ${prop.id}`,
+      },
+      {
+        id: `dream-reject-${prop.id.slice(0, 8)}`,
+        label: `拒绝 L0 (${prop.id.slice(0, 6)})`,
+        command: `/dream reject ${prop.id}`,
+      },
+    );
+  }
+  if (hasAppliedChanges) {
+    actions.push({
+      id: `dream-rollback-${record.id.slice(0, 8)}`,
+      label: "回滚本次 Dreaming",
+      command: "/dream rollback",
+    });
+  }
+  actions.push({
+    id: `dream-diff-${record.id.slice(0, 8)}`,
+    label: "查看完整 Diff",
+    command: "/dream diff",
+  });
+
+  const isFailure = Boolean(
+    record.error || record.status === "failed" || record.status === "rejected",
+  );
+  const title = isFailure
+    ? `Dreaming ${record.status}`
+    : pendingProposals.length > 0
+      ? `Dreaming 审批 · 待确认 ${pendingProposals.length} 条 L0 提议`
+      : "Dreaming 记忆整理报告";
+
+  return LayeredCardSchema.parse({
+    id: randomUUID(),
+    kind: "memory",
+    title,
+    body: lines.join("\n"),
+    provenance: [],
+    actions,
+    createdAt: now,
+  });
+}
+
 export class ThinRouter {
   readonly memory: MemoryStore;
   readonly supervisor?: TaskSupervisor;
   readonly calm: CalmGuard;
   private readonly backend: RouterModelBackend;
+  private readonly reminders?: ReminderController;
   private readonly l0Snapshot: L0CoreResult;
   private readonly onCard?: (card: LayeredCard) => void;
   private readonly onActivity?: () => void;
@@ -2017,6 +2509,9 @@ export class ThinRouter {
   private readonly channel: string;
   private readonly dispatchConfirmation: DispatchConfirmationConfig;
   private readonly completionReport: CompletionReportConfig;
+  private readonly enablePtc: boolean;
+  private readonly ptcOptions?: PtcSandboxOptions;
+  private readonly alwaysSurfaceDreamCard: boolean;
   private sessionId: string;
   private asyncDeliveryEpoch = 0;
   private pinnedZoneB: RenderDreamedZoneBResult;
@@ -2024,6 +2519,7 @@ export class ThinRouter {
   private activeTurnCount = 0;
   private turnQueue: Promise<unknown> = Promise.resolve();
   private turnUsedMemoryRecall = false;
+  private inWorkerCallback = false;
   private readonly turnProvenance: MemoryProvenance[] = [];
   private readonly turnDispatchedTaskIds: string[] = [];
   private readonly turnDispatchedGoals = new Map<string, string>();
@@ -2043,10 +2539,12 @@ export class ThinRouter {
     string,
     { lastTurn: number; lastAt: number; lastFingerprint: string }
   >();
+  private readonly drilldownCountByTurn = new Map<string, { turn: number; count: number }>();
 
   constructor(options: ThinRouterOptions) {
     this.memory = options.memory;
     this.supervisor = options.supervisor;
+    this.reminders = options.reminders;
     this.calm = options.calmGuard ?? new CalmGuard();
     this.l0Snapshot = options.memory.l0;
     this.onCard = options.onCard;
@@ -2057,6 +2555,9 @@ export class ThinRouter {
     this.channel = options.channel ?? "router";
     this.dispatchConfirmation = options.dispatchConfirmation ?? {};
     this.completionReport = options.completionReport ?? {};
+    this.enablePtc = options.enablePtc ?? true;
+    this.ptcOptions = options.ptcOptions;
+    this.alwaysSurfaceDreamCard = options.alwaysSurfaceDreamCard ?? false;
     this.sessionId = options.sessionId ?? `router-${randomUUID().slice(0, 8)}`;
     this.pinnedZoneB = options.memory.renderZoneB();
     this.backend =
@@ -2152,9 +2653,12 @@ export class ThinRouter {
   /**
    * Handles completion of a background Dreaming run without mutating the active
    * session's pinned Zone B snapshot (preserving KV cache). Surfaces a [Memory]
-   * card only on errors or pending L0 proposals per CalmGuard policy.
+   * diff & approval card on errors, pending L0 proposals, or when alwaysSurface is enabled.
    */
-  notifyDreamCompleted(record: DreamRunRecord): DreamCompletionResult {
+  notifyDreamCompleted(
+    record: DreamRunRecord,
+    options?: { alwaysSurface?: boolean },
+  ): DreamCompletionResult {
     if (record.status === "completed") {
       this.pendingMemoryRefresh = true;
     }
@@ -2169,7 +2673,10 @@ export class ThinRouter {
       error: record.error,
     });
 
-    if (!decision.surface) {
+    const shouldSurface = Boolean(
+      options?.alwaysSurface || this.alwaysSurfaceDreamCard || decision.surface,
+    );
+    if (!shouldSurface) {
       return {
         pendingMemoryRefresh: this.pendingMemoryRefresh,
         shouldSurface: false,
@@ -2177,35 +2684,14 @@ export class ThinRouter {
       };
     }
 
-    const now = new Date().toISOString();
-    const lines = [`Status: ${record.status}`, `Reason: ${decision.reason}`];
-    if (record.diffSummary) {
-      lines.push(`Diff: ${record.diffSummary}`);
-    }
-    if (record.error) {
-      lines.push(`Error: ${record.error}`);
-    }
-    if (pendingL0ProposalCount > 0) {
-      lines.push(`Pending L0 proposals: ${pendingL0ProposalCount}`);
-      for (const prop of pendingProposals.slice(0, 3)) {
-        const shortRationale = prop.rationale.trim().slice(0, 120);
-        lines.push(
-          `- [${prop.id}] ${prop.targetFile}: ${prop.proposedAddition} (${shortRationale})`,
-        );
-        lines.push(`  /dream approve ${prop.id} | /dream reject ${prop.id}`);
-      }
-    }
+    const rawDiff = record.status === "completed" ? this.memory.dream.getLatestDiff() : null;
+    const latestDiff = rawDiff && (rawDiff.runId === record.id || rawDiff.patch) ? rawDiff : null;
 
-    const card = LayeredCardSchema.parse({
-      id: randomUUID(),
-      kind: "memory",
-      title:
-        record.error || record.status === "failed" || record.status === "rejected"
-          ? `Dreaming ${record.status}`
-          : "Dreaming L0 Proposals Pending",
-      body: lines.join("\n"),
-      provenance: [],
-      createdAt: now,
+    const card = formatDreamApprovalCard({
+      record,
+      latestDiff,
+      pendingProposals,
+      reason: decision.reason,
     });
     this.emitCard(card);
 
@@ -2369,12 +2855,11 @@ export class ThinRouter {
     const memoryRecallTool = defineTool({
       name: "memory_recall",
       label: "Memory Recall",
-      description:
-        "Recall L1 state slots, topic index entries, and decayed narrative entries matching a query.",
+      description: "Recall L1 slots, topics, and narratives.",
       parameters: Type.Object({
-        query: Type.String({ description: "Search query or '*' for recent" }),
-        limit: Type.Optional(Type.Number({ description: "Max narrative items" })),
-        slotPrefix: Type.Optional(Type.String({ description: "Optional slot key prefix" })),
+        query: Type.String({ description: "Query or '*' for recent" }),
+        limit: Type.Optional(Type.Number()),
+        slotPrefix: Type.Optional(Type.String()),
       }),
       execute: async (_toolCallId, params) => {
         this.turnUsedMemoryRecall = true;
@@ -2392,71 +2877,46 @@ export class ThinRouter {
       },
     });
 
-    const memorySetSlotTool = defineTool({
-      name: "memory_set_slot",
-      label: "Memory Set Slot",
+    const memoryWriteTool = defineTool({
+      name: "memory_write",
+      label: "Memory Write",
       description:
-        'Set or overwrite a single-value L1 state slot. ONLY call when the user explicitly asks to remember or update a fact ("记住...", "remember..."). Routine preference/habit extraction belongs to offline Dreaming (which ingests Router + Worker + Obelisk sessions).',
+        'Write L1 memory (kind: slot|narrative). ONLY on explicit "记住..."/"remember...".',
       parameters: Type.Object({
-        key: Type.String({ description: "State slot key" }),
-        value: Type.String({ description: "State slot value" }),
-        source: Type.Optional(Type.String({ description: "Optional source label" })),
-      }),
-      execute: async (_toolCallId, params) => {
-        try {
-          if (this.writeBudgetTracker.remaining() <= 0) {
-            throw new MemoryWriteBoundError(
-              "WRITE_BUDGET_EXCEEDED",
-              `Online memory write budget exceeded (${this.writeBudgetTracker.count() + 1}/${this.writeBudgetTracker.maxOnlineWritesPerTurn} writes this turn)`,
-              {
-                bytes: this.writeBudgetTracker.count() + 1,
-                maxBytes: this.writeBudgetTracker.maxOnlineWritesPerTurn,
-              },
-            );
-          }
-          const slot = this.memory.l1.slots.setSlot(
-            params.key,
-            params.value,
-            params.source ?? "router",
-          );
-          this.writeBudgetTracker.consume(1);
-          this.turnProvenance.push(
-            MemoryProvenanceSchema.parse({
-              layer: "L1_SLOT",
-              refId: slot.key,
-              label: `${slot.key}=${slot.value}`,
-              timestamp: slot.updatedAt,
-            }),
-          );
-          return makeToolTextResult(slot);
-        } catch (err) {
-          if (err instanceof MemoryWriteBoundError) {
-            const payload = {
-              error: "MEMORY_WRITE_BOUND",
-              code: err.code,
-              message: err.message,
-              bytes: err.bytes,
-              maxBytes: err.maxBytes,
-              remainingWritesThisTurn: this.writeBudgetTracker.remaining(),
-            };
-            return makeToolTextResult(payload);
-          }
-          throw err;
-        }
-      },
-    });
-
-    const memoryLogNarrativeTool = defineTool({
-      name: "memory_log_narrative",
-      label: "Memory Log Narrative",
-      description:
-        'Append an event or note to the L1 narrative stream. ONLY call when the user explicitly asks to remember or update a fact ("记住...", "remember..."). Routine preference/habit extraction belongs to offline Dreaming (which ingests Router + Worker + Obelisk sessions).',
-      parameters: Type.Object({
-        content: Type.String({ description: "Narrative content" }),
+        kind: Type.Union([Type.Literal("slot"), Type.Literal("narrative")]),
+        key: Type.Optional(Type.String({ description: "For slot" })),
+        value: Type.Optional(Type.String({ description: "For slot" })),
+        content: Type.Optional(Type.String({ description: "For narrative" })),
         tags: Type.Optional(Type.Array(Type.String())),
         importance: Type.Optional(Type.Number()),
+        source: Type.Optional(Type.String()),
       }),
       execute: async (_toolCallId, params) => {
+        if (params.kind === "slot") {
+          if (
+            typeof params.key !== "string" ||
+            params.key.length === 0 ||
+            typeof params.value !== "string"
+          ) {
+            return makeToolTextResult({
+              error: "INVALID_PARAMS",
+              message: "kind='slot' requires key and value",
+            });
+          }
+        } else if (params.kind === "narrative") {
+          if (typeof params.content !== "string" || params.content.length === 0) {
+            return makeToolTextResult({
+              error: "INVALID_PARAMS",
+              message: "kind='narrative' requires content",
+            });
+          }
+        } else {
+          return makeToolTextResult({
+            error: "INVALID_PARAMS",
+            message: "kind must be 'slot' or 'narrative'",
+          });
+        }
+
         try {
           if (this.writeBudgetTracker.remaining() <= 0) {
             throw new MemoryWriteBoundError(
@@ -2468,8 +2928,25 @@ export class ThinRouter {
               },
             );
           }
+          if (params.kind === "slot") {
+            const slot = this.memory.l1.slots.setSlot(
+              params.key as string,
+              params.value as string,
+              params.source ?? "router",
+            );
+            this.writeBudgetTracker.consume(1);
+            this.turnProvenance.push(
+              MemoryProvenanceSchema.parse({
+                layer: "L1_SLOT",
+                refId: slot.key,
+                label: `${slot.key}=${slot.value}`,
+                timestamp: slot.updatedAt,
+              }),
+            );
+            return makeToolTextResult(slot);
+          }
           const entry = this.memory.l1.narratives.append(
-            params.content,
+            params.content as string,
             params.tags,
             params.importance,
           );
@@ -2504,7 +2981,7 @@ export class ThinRouter {
       name: "dream_status",
       label: "Dream Status",
       description:
-        "Inspect Dreaming memory consolidation status, latest diff summary, pending L0 proposals, and pending Zone B refresh flag.",
+        "Inspect Dreaming status, latest diff, pending L0 proposals, and pending refresh flag.",
       parameters: Type.Object({}),
       execute: async () => {
         const status = this.memory.dream.getStatus();
@@ -2522,11 +2999,10 @@ export class ThinRouter {
     const obeliskSearchTool = defineTool({
       name: "obelisk_search",
       label: "Obelisk Search",
-      description:
-        "Search the external Obelisk archive with transparent L3 ledger fallback and provenance.",
+      description: "Search Obelisk archive with L3 fallback.",
       parameters: Type.Object({
-        query: Type.String({ description: "Search query" }),
-        limit: Type.Optional(Type.Number({ description: "Max hits to return" })),
+        query: Type.String(),
+        limit: Type.Optional(Type.Number()),
       }),
       execute: async (_toolCallId, params) => {
         const result = await this.memory.obelisk.search(params.query, params.limit);
@@ -2535,50 +3011,55 @@ export class ThinRouter {
       },
     });
 
-    const ledgerSearchTool = defineTool({
-      name: "ledger_search",
-      label: "Ledger Search",
-      description: "Search archived L3 sessions via FTS5.",
+    const ledgerTool = defineTool({
+      name: "ledger",
+      label: "Ledger",
+      description: "Query archived L3 sessions (action: search|drilldown).",
       parameters: Type.Object({
-        query: Type.String({ description: "FTS5 search query" }),
+        action: Type.Union([Type.Literal("search"), Type.Literal("drilldown")]),
+        query: Type.Optional(Type.String({ description: "FTS5 query (''/'*' for recent)" })),
         limit: Type.Optional(Type.Number()),
+        sessionId: Type.Optional(Type.String({ description: "For drilldown" })),
       }),
       execute: async (_toolCallId, params) => {
-        const sessions = this.memory.l3.searchSessions(params.query, params.limit);
-        for (const s of sessions) {
-          this.turnProvenance.push(
-            MemoryProvenanceSchema.parse({
-              layer: "L3_LEDGER",
-              refId: s.id,
-              label: s.summary ?? s.id,
-              timestamp: s.createdAt,
-            }),
-          );
+        if (params.action === "search") {
+          const sessions = this.memory.l3.searchSessions(params.query ?? "", params.limit);
+          for (const s of sessions) {
+            this.turnProvenance.push(
+              MemoryProvenanceSchema.parse({
+                layer: "L3_LEDGER",
+                refId: s.id,
+                label: s.summary ?? s.id,
+                timestamp: s.createdAt,
+              }),
+            );
+          }
+          return makeToolTextResult(sessions);
         }
-        return makeToolTextResult(sessions);
-      },
-    });
-
-    const ledgerDrilldownTool = defineTool({
-      name: "ledger_drilldown",
-      label: "Ledger Drilldown",
-      description: "Fetch the full archived L3 session transcript by sessionId.",
-      parameters: Type.Object({
-        sessionId: Type.String({ description: "Archived session ID" }),
-      }),
-      execute: async (_toolCallId, params) => {
-        const session = this.memory.l3.drilldown(params.sessionId);
-        if (session) {
-          this.turnProvenance.push(
-            MemoryProvenanceSchema.parse({
-              layer: "L3_LEDGER",
-              refId: session.id,
-              label: session.summary ?? session.id,
-              timestamp: session.createdAt,
-            }),
-          );
+        if (params.action === "drilldown") {
+          if (typeof params.sessionId !== "string" || params.sessionId.length === 0) {
+            return makeToolTextResult({
+              error: "INVALID_PARAMS",
+              message: "action='drilldown' requires sessionId",
+            });
+          }
+          const session = this.memory.l3.drilldown(params.sessionId);
+          if (session) {
+            this.turnProvenance.push(
+              MemoryProvenanceSchema.parse({
+                layer: "L3_LEDGER",
+                refId: session.id,
+                label: session.summary ?? session.id,
+                timestamp: session.createdAt,
+              }),
+            );
+          }
+          return makeToolTextResult(session);
         }
-        return makeToolTextResult(session);
+        return makeToolTextResult({
+          error: "INVALID_PARAMS",
+          message: "action must be 'search' or 'drilldown'",
+        });
       },
     });
 
@@ -2586,7 +3067,7 @@ export class ThinRouter {
       name: "dispatch_worker",
       label: "Dispatch Worker",
       description:
-        "Dispatch an asynchronous background worker task via TaskSupervisor (pi: isolated coding/research worktree for natural-language goals; headless: stateless audits/scripts/builds as a literal shell command only, e.g. 'git status', NEVER natural language; sedna: browser automation; cua: native macOS GUI / Computer Use via cua-driver skill (WeChat, Calendar, Finder, System Settings, native desktop apps — NOT for browser-only tasks where sedna fits, and NOT for pure shell/code where headless/pi/herdr fit); herdr: interactive panes via headless herdr server — omit herdrAgent or pass 'auto' (default) to use the Supervisor cross-subscription overflow pool (agy -> codex -> devin); only pass a specific agent (agy/codex/devin/pi) when the user explicitly requests that subscription; avoid legacy gemini CLI unless GEMINI_API_KEY/GOOGLE_CLOUD_PROJECT is set; dreaming: nightly memory consolidation into Zone B). NEVER kill/pkill/restart pa-daemon from a worker; ask the user to restart it externally.",
+        "Dispatch async worker via TaskSupervisor. headless: literal shell cmd only; herdr: default auto (agy -> codex -> devin, tern). NEVER kill/restart pa-daemon.",
       parameters: DISPATCH_WORKER_PARAMS_SCHEMA,
       execute: async (_toolCallId, params) => {
         if (!this.supervisor) {
@@ -2678,18 +3159,13 @@ export class ThinRouter {
       name: "dispatch_batch",
       label: "Dispatch Batch",
       description:
-        "Dispatch 1..20 independent background worker tasks as a single parallel wave via TaskSupervisor. By default wakeMode is 'all' (synthesize one combined report after the whole wave finishes); use 'each' to wake after each task finishes.",
+        "Dispatch 1..20 parallel workers as a wave (wakeMode: all|each, default all; herdr uses tern).",
       parameters: Type.Object({
-        goal: Type.Optional(Type.String({ description: "Optional high-level wave goal" })),
-        wakeMode: Type.Optional(
-          Type.Union([Type.Literal("all"), Type.Literal("each")], {
-            description: "Wave wakeup mode: 'all' (default) or 'each'",
-          }),
-        ),
+        goal: Type.Optional(Type.String()),
+        wakeMode: Type.Optional(Type.Union([Type.Literal("all"), Type.Literal("each")])),
         tasks: Type.Array(DISPATCH_WORKER_PARAMS_SCHEMA, {
           minItems: 1,
           maxItems: 20,
-          description: "Batch of 1..20 worker tasks to dispatch together",
         }),
       }),
       execute: async (_toolCallId, params) => {
@@ -2724,9 +3200,9 @@ export class ThinRouter {
     const resumeBlockedTaskTool = defineTool({
       name: "resume_blocked_task",
       label: "Resume Blocked Task",
-      description: "Resume a blocked worker task by taskId.",
+      description: "Resume a blocked worker task.",
       parameters: Type.Object({
-        taskId: Type.String({ description: "Blocked task ID" }),
+        taskId: Type.String(),
         payload: Type.Optional(Type.Unknown()),
       }),
       execute: async (_toolCallId, params) => {
@@ -2766,16 +3242,11 @@ export class ThinRouter {
     const messageWorkerTool = defineTool({
       name: "message_worker",
       label: "Message Worker",
-      description:
-        "Send a steering or follow-up message to a worker task via TaskSupervisor (also answers need_input prompts).",
+      description: "Send steer/followup message to a worker (answers need_input).",
       parameters: Type.Object({
-        taskId: Type.String({ description: "Target worker task ID" }),
-        text: Type.String({ description: "Message text for the worker" }),
-        mode: Type.Optional(
-          Type.Union([Type.Literal("steer"), Type.Literal("followup")], {
-            description: "Delivery mode (default: steer)",
-          }),
-        ),
+        taskId: Type.String(),
+        text: Type.String(),
+        mode: Type.Optional(Type.Union([Type.Literal("steer"), Type.Literal("followup")])),
       }),
       execute: async (_toolCallId, params) => {
         if (!this.supervisor) {
@@ -2795,12 +3266,18 @@ export class ThinRouter {
       name: "inspect_worker",
       label: "Inspect Worker",
       description:
-        "Inspect bounded live worker status, recent events, messages, and output tail (<= 2KB).",
+        "Inspect worker status/output (<=2KB). Supports tailLines, head, range, or grep.",
       parameters: Type.Object({
-        taskId: Type.String({ description: "Target worker task ID" }),
-        tailLines: Type.Optional(
-          Type.Number({ description: "Max output tail lines to inspect (default: 30)" }),
+        taskId: Type.String(),
+        tailLines: Type.Optional(Type.Number({ description: "Default 30" })),
+        head: Type.Optional(Type.Number()),
+        range: Type.Optional(
+          Type.Object({
+            startLine: Type.Number(),
+            endLine: Type.Number(),
+          }),
         ),
+        grep: Type.Optional(Type.String()),
       }),
       execute: async (_toolCallId, params) => {
         if (!this.supervisor) {
@@ -2808,9 +3285,11 @@ export class ThinRouter {
         }
         const taskId = parseAgentRef(params.taskId);
         const now = Date.now();
-        const prior = this.inspectState.get(taskId);
+        const drilldown = buildInspectDrilldownQuery(params);
+        const stateKey = drilldown.explicit ? `${taskId}:${drilldown.queryKey}` : taskId;
+        const prior = this.inspectState.get(stateKey);
 
-        // Layer 1: second inspect_worker call for the same taskId within one turn.
+        // Layer 1: second identical inspect_worker call for the same taskId/query within one turn.
         if (prior && prior.lastTurn === this.turnCounter) {
           return makeToolTextResult({
             taskId,
@@ -2821,7 +3300,23 @@ export class ThinRouter {
           });
         }
 
-        // Layer 2: cooldown window (< 30s since last inspection for this taskId).
+        // Bound distinct explicit drilldowns per task within a single turn to protect Thin Router context.
+        if (drilldown.explicit) {
+          const turnTracker = this.drilldownCountByTurn.get(taskId);
+          const currentCount =
+            turnTracker && turnTracker.turn === this.turnCounter ? turnTracker.count : 0;
+          if (currentCount >= 3) {
+            return makeToolTextResult({
+              taskId,
+              throttled: true,
+              reason: "drilldown_turn_limit",
+              message:
+                "Reached max 3 drilldown queries for this task in one turn. Summarize current findings concisely.",
+            });
+          }
+        }
+
+        // Layer 2: cooldown window (< 30s since last identical inspection).
         if (prior && now - prior.lastAt < INSPECT_COOLDOWN_MS) {
           return makeToolTextResult({
             taskId,
@@ -2833,12 +3328,19 @@ export class ThinRouter {
           });
         }
 
-        const snapshot = await this.supervisor.inspectTask(taskId, params.tailLines ?? 30);
+        const snapshot = await this.supervisor.inspectTask(taskId, drilldown.arg);
+
+        if (drilldown.explicit) {
+          const turnTracker = this.drilldownCountByTurn.get(taskId);
+          const nextCount =
+            turnTracker && turnTracker.turn === this.turnCounter ? turnTracker.count + 1 : 1;
+          this.drilldownCountByTurn.set(taskId, { turn: this.turnCounter, count: nextCount });
+        }
 
         // Layer 3: content fingerprint change detection — omit duplicate outputTail.
-        const fingerprint = inspectFingerprint(snapshot);
+        const fingerprint = inspectFingerprint(snapshot, drilldown.queryKey);
         if (prior && prior.lastFingerprint === fingerprint) {
-          this.inspectState.set(taskId, {
+          this.inspectState.set(stateKey, {
             lastTurn: this.turnCounter,
             lastAt: now,
             lastFingerprint: fingerprint,
@@ -2855,7 +3357,7 @@ export class ThinRouter {
           });
         }
 
-        this.inspectState.set(taskId, {
+        this.inspectState.set(stateKey, {
           lastTurn: this.turnCounter,
           lastAt: now,
           lastFingerprint: fingerprint,
@@ -2864,106 +3366,381 @@ export class ThinRouter {
       },
     });
 
-    const listWorkerWorktreesTool = defineTool({
-      name: "list_worker_worktrees",
-      label: "List Worker Worktrees",
-      description:
-        "List active, pending-merge, or orphan worker git worktrees as a compact read-only summary.",
+    const worktreeTool = defineTool({
+      name: "worktree",
+      label: "Worktree",
+      description: "Manage worker git worktrees (action: list|merge|discard).",
       parameters: Type.Object({
-        repoRoot: Type.Optional(
-          Type.String({ description: "Optional repository root path filter" }),
-        ),
-      }),
-      execute: async (_toolCallId, params) => {
-        if (!this.supervisor) {
-          throw new Error("TaskSupervisor is not configured on ThinRouter");
-        }
-        const all = await this.supervisor.listWorktrees(params.repoRoot);
-        const worktrees = all.slice(0, LIST_WORKTREES_MAX_ITEMS).map((wt) => ({
-          ...(wt.taskId ? { taskId: wt.taskId } : {}),
-          repoRoot: wt.repoRoot,
-          worktreePath: wt.worktreePath,
-          ...(wt.branch ? { branch: wt.branch } : {}),
-          state: wt.state,
-          dirty: wt.dirty,
-          aheadCount: wt.aheadCount,
-          changedFilesCount: wt.changedFilesCount,
-        }));
-        return makeCompactToolJsonResult({
-          total: all.length,
-          truncated: all.length > worktrees.length,
-          worktrees,
-        });
-      },
-    });
-
-    const mergeWorkerWorktreeTool = defineTool({
-      name: "merge_worker_worktree",
-      label: "Merge Worker Worktree",
-      description: "Merge a worker task's git worktree branch back into the repository.",
-      parameters: Type.Object({
-        taskId: Type.String({ description: "Target worker task ID" }),
+        action: Type.Union([Type.Literal("list"), Type.Literal("merge"), Type.Literal("discard")]),
+        repoRoot: Type.Optional(Type.String({ description: "For list" })),
+        taskId: Type.Optional(Type.String({ description: "For merge/discard" })),
         strategy: Type.Optional(
-          Type.Union([Type.Literal("squash"), Type.Literal("ff-only"), Type.Literal("merge")], {
-            description: "Merge strategy (default: supervisor configured default)",
-          }),
+          Type.Union([Type.Literal("squash"), Type.Literal("ff-only"), Type.Literal("merge")]),
         ),
-        cleanup: Type.Optional(
-          Type.Boolean({ description: "Whether to clean up the worktree after merge" }),
-        ),
+        cleanup: Type.Optional(Type.Boolean()),
+        force: Type.Optional(Type.Boolean()),
       }),
       execute: async (_toolCallId, params) => {
+        if (this.inWorkerCallback && params.action !== "list") {
+          return makeToolTextResult({
+            error: "CALLBACK_READ_ONLY",
+            message: "Only action='list' is allowed during worker callbacks",
+          });
+        }
         if (!this.supervisor) {
           throw new Error("TaskSupervisor is not configured on ThinRouter");
         }
-        const taskId = parseAgentRef(params.taskId);
-        const result = await this.supervisor.mergeWorktree(taskId, {
-          ...(params.strategy !== undefined ? { strategy: params.strategy } : {}),
-          ...(params.cleanup !== undefined ? { cleanup: params.cleanup } : {}),
-        });
-        return makeToolTextResult(result);
-      },
-    });
-
-    const discardWorkerWorktreeTool = defineTool({
-      name: "discard_worker_worktree",
-      label: "Discard Worker Worktree",
-      description: "Discard a worker task's git worktree and unmerged changes.",
-      parameters: Type.Object({
-        taskId: Type.String({ description: "Target worker task ID" }),
-        force: Type.Optional(
-          Type.Boolean({ description: "Force removal even if the worktree is dirty" }),
-        ),
-      }),
-      execute: async (_toolCallId, params) => {
-        if (!this.supervisor) {
-          throw new Error("TaskSupervisor is not configured on ThinRouter");
+        if (params.action === "list") {
+          const all = await this.supervisor.listWorktrees(params.repoRoot);
+          const worktrees = all.slice(0, LIST_WORKTREES_MAX_ITEMS).map((wt) => ({
+            ...(wt.taskId ? { taskId: wt.taskId } : {}),
+            repoRoot: wt.repoRoot,
+            worktreePath: wt.worktreePath,
+            ...(wt.branch ? { branch: wt.branch } : {}),
+            state: wt.state,
+            dirty: wt.dirty,
+            aheadCount: wt.aheadCount,
+            changedFilesCount: wt.changedFilesCount,
+          }));
+          return makeCompactToolJsonResult({
+            total: all.length,
+            truncated: all.length > worktrees.length,
+            worktrees,
+          });
         }
-        const taskId = parseAgentRef(params.taskId);
-        const result = await this.supervisor.discardWorktree(taskId, {
-          ...(params.force !== undefined ? { force: params.force } : {}),
+        if (params.action === "merge" || params.action === "discard") {
+          if (typeof params.taskId !== "string" || params.taskId.trim().length === 0) {
+            return makeToolTextResult({
+              error: "INVALID_PARAMS",
+              message: `action='${params.action}' requires taskId`,
+            });
+          }
+          const taskId = parseAgentRef(params.taskId);
+          if (params.action === "merge") {
+            const result = await this.supervisor.mergeWorktree(taskId, {
+              ...(params.strategy !== undefined ? { strategy: params.strategy } : {}),
+              ...(params.cleanup !== undefined ? { cleanup: params.cleanup } : {}),
+            });
+            return makeToolTextResult(result);
+          }
+          const result = await this.supervisor.discardWorktree(taskId, {
+            ...(params.force !== undefined ? { force: params.force } : {}),
+          });
+          return makeToolTextResult(result);
+        }
+        return makeToolTextResult({
+          error: "INVALID_PARAMS",
+          message: "action must be 'list', 'merge', or 'discard'",
         });
-        return makeToolTextResult(result);
       },
     });
 
-    return [
+    const tools: ToolDefinition[] = [
       memoryRecallTool,
-      memorySetSlotTool,
-      memoryLogNarrativeTool,
+      memoryWriteTool,
       dreamStatusTool,
       obeliskSearchTool,
-      ledgerSearchTool,
-      ledgerDrilldownTool,
+      ledgerTool,
       dispatchWorkerTool,
       dispatchBatchTool,
       resumeBlockedTaskTool,
       messageWorkerTool,
       inspectWorkerTool,
-      listWorkerWorktreesTool,
-      mergeWorkerWorktreeTool,
-      discardWorkerWorktreeTool,
+      worktreeTool,
     ];
+
+    if (this.reminders) {
+      const reminders = this.reminders;
+
+      const reminderTool = defineTool({
+        name: "reminder",
+        label: "Reminder",
+        description: "Manage macOS reminders (action: schedule|list|cancel).",
+        parameters: Type.Object({
+          action: Type.Union([
+            Type.Literal("schedule"),
+            Type.Literal("list"),
+            Type.Literal("cancel"),
+          ]),
+          when: Type.Optional(
+            Type.String({
+              description: "10m|18:30|YYYY-MM-DD HH:MM|once:<ISO>|daily:HH:MM|every:15m|cron",
+            }),
+          ),
+          message: Type.Optional(Type.String()),
+          title: Type.Optional(Type.String()),
+          name: Type.Optional(Type.String()),
+          delivery: Type.Optional(
+            Type.Union([Type.Literal("popup"), Type.Literal("notification"), Type.Literal("both")]),
+          ),
+          snoozeMinutes: Type.Optional(Type.Number()),
+          syncFeishu: Type.Optional(Type.Boolean()),
+          sound: Type.Optional(Type.String()),
+          includeDisabled: Type.Optional(Type.Boolean()),
+          idOrName: Type.Optional(Type.String()),
+        }),
+        execute: async (_toolCallId, params) => {
+          if (params.action === "schedule") {
+            if (
+              typeof params.when !== "string" ||
+              params.when.trim().length === 0 ||
+              typeof params.message !== "string" ||
+              params.message.length === 0
+            ) {
+              return makeToolTextResult({
+                error: "INVALID_PARAMS",
+                message: "action='schedule' requires when and message",
+              });
+            }
+            try {
+              const reminder = reminders.createReminder({
+                when: params.when,
+                message: params.message,
+                ...(params.title !== undefined ? { title: params.title } : {}),
+                ...(params.name !== undefined ? { name: params.name } : {}),
+                ...(params.delivery !== undefined ? { delivery: params.delivery } : {}),
+                ...(params.snoozeMinutes !== undefined
+                  ? { snoozeMinutes: params.snoozeMinutes }
+                  : {}),
+                ...(params.syncFeishu !== undefined ? { syncFeishu: params.syncFeishu } : {}),
+                ...(params.sound !== undefined ? { sound: params.sound } : {}),
+              });
+              return makeToolTextResult(reminder);
+            } catch (err) {
+              return makeToolTextResult({
+                error: "REMINDER_ERROR",
+                message: err instanceof Error ? err.message : String(err),
+              });
+            }
+          }
+          if (params.action === "list") {
+            return makeToolTextResult({
+              reminders: reminders.listReminders({ includeDisabled: params.includeDisabled }),
+            });
+          }
+          if (params.action === "cancel") {
+            if (typeof params.idOrName !== "string" || params.idOrName.trim().length === 0) {
+              return makeToolTextResult({
+                error: "INVALID_PARAMS",
+                message: "action='cancel' requires idOrName",
+              });
+            }
+            const reminder = reminders.cancelReminder(params.idOrName);
+            if (!reminder) {
+              return makeToolTextResult({
+                cancelled: false,
+                error: `Reminder not found: ${params.idOrName}`,
+              });
+            }
+            return makeToolTextResult({ cancelled: true, reminder });
+          }
+          return makeToolTextResult({
+            error: "INVALID_PARAMS",
+            message: "action must be 'schedule', 'list', or 'cancel'",
+          });
+        },
+      });
+
+      tools.push(reminderTool);
+    }
+
+    if (this.enablePtc) {
+      const runCodeTool = defineTool({
+        name: "run_code",
+        label: "Run Code (PTC Sandbox)",
+        description: [
+          "Run JS in QuickJS WASM sandbox for multi-step read-only lookups/filtering (returns JSON <=4KB). APIs:",
+          '- tools.memory_recall(query, opts?) -> { slots, topics, narratives, provenance } ("*" recent; opts: { limit?, slotPrefix? })',
+          "- tools.obelisk_search(query, opts?) -> archive hits (opts: number | { limit? })",
+          '- tools.ledger_search(query, limit?) -> L3Session[] (""/"*" recent; id, summary, transcriptJsonl, createdAt)',
+          "- tools.ledger_drilldown(sessionId) -> L3Session | null",
+          "- tools.ledger_failures(q?, n?) -> L3FailureEntry[]",
+          "- tools.ledger_file_trails({path?,taskId?,sessionId?,limit?}?) -> L3FileTrail[]",
+          "- tools.tasks_list() -> supervisor tasks",
+          "- tools.tasks_inspect(taskId, opts?) -> snapshot/logs (opts: number | { tailLines?, head?, range?, grep? })",
+          "- tools.worktrees_list(repoRoot?) -> worktree summaries",
+          "- tools.reminders_list(opts?) -> ReminderRecord[] (opts: { includeDisabled? })",
+          "Parse JSONL lines by type field when counting.",
+        ].join("\n"),
+        parameters: Type.Object({
+          code: Type.String({
+            description: "Async JS body using await tools.<name>(...) returning JSON summary.",
+          }),
+        }),
+        execute: async (_toolCallId, params) => {
+          const maxProvenancePerCall = 20;
+          let addedProvenance = 0;
+          const seenProvenance = new Set<string>();
+          const pushBoundedProvenance = (items: readonly MemoryProvenance[]): void => {
+            for (const item of items) {
+              if (addedProvenance >= maxProvenancePerCall) {
+                return;
+              }
+              const key = `${item.layer}:${item.refId}`;
+              if (seenProvenance.has(key)) {
+                continue;
+              }
+              seenProvenance.add(key);
+              this.turnProvenance.push(item);
+              addedProvenance += 1;
+            }
+          };
+
+          const bindings: PtcToolBindings = {
+            memory_recall: (query: unknown, opts?: unknown) => {
+              this.turnUsedMemoryRecall = true;
+              const q = typeof query === "string" ? query : "";
+              const optObj =
+                opts && typeof opts === "object"
+                  ? (opts as { limit?: unknown; slotPrefix?: unknown })
+                  : undefined;
+              const result = this.memory.l1.recall(q, {
+                limit: typeof optObj?.limit === "number" ? optObj.limit : undefined,
+                slotPrefix: typeof optObj?.slotPrefix === "string" ? optObj.slotPrefix : undefined,
+              });
+              pushBoundedProvenance(result.provenance);
+              return {
+                slots: result.slots,
+                topics: result.topics,
+                narratives: result.narratives,
+                provenance: result.provenance,
+              };
+            },
+            obelisk_search: async (query: unknown, opts?: unknown) => {
+              const q = typeof query === "string" ? query : "";
+              const limit =
+                typeof opts === "number"
+                  ? opts
+                  : opts &&
+                      typeof opts === "object" &&
+                      typeof (opts as { limit?: unknown }).limit === "number"
+                    ? (opts as { limit: number }).limit
+                    : undefined;
+              const result = await this.memory.obelisk.search(q, limit);
+              pushBoundedProvenance(result.provenance);
+              return result;
+            },
+            ledger_search: (query: unknown, limit?: unknown) => {
+              const q = typeof query === "string" ? query : "";
+              const safeLimit = typeof limit === "number" ? limit : undefined;
+              const sessions = this.memory.l3.searchSessions(q, safeLimit);
+              pushBoundedProvenance(
+                sessions.map((s) =>
+                  MemoryProvenanceSchema.parse({
+                    layer: "L3_LEDGER",
+                    refId: s.id,
+                    label: s.summary ?? s.id,
+                    timestamp: s.createdAt,
+                  }),
+                ),
+              );
+              return sessions;
+            },
+            ledger_drilldown: (sessionId: unknown) => {
+              if (typeof sessionId !== "string" || sessionId.length === 0) {
+                return null;
+              }
+              const session = this.memory.l3.drilldown(sessionId);
+              if (session) {
+                pushBoundedProvenance([
+                  MemoryProvenanceSchema.parse({
+                    layer: "L3_LEDGER",
+                    refId: session.id,
+                    label: session.summary ?? session.id,
+                    timestamp: session.createdAt,
+                  }),
+                ]);
+              }
+              return session;
+            },
+            ledger_failures: (query?: unknown, limit?: unknown) =>
+              this.memory.l3.searchFailures(
+                String(query ?? ""),
+                typeof limit === "number" ? limit : 20,
+              ),
+            ledger_file_trails: (filter?: unknown) =>
+              this.memory.l3.listFileTrails(
+                typeof filter === "object" && filter !== null && !Array.isArray(filter)
+                  ? (filter as {
+                      path?: string;
+                      taskId?: string;
+                      sessionId?: string;
+                      limit?: number;
+                    })
+                  : undefined,
+              ),
+            tasks_list: () => {
+              if (!this.supervisor) {
+                return [];
+              }
+              return this.supervisor.listTasks();
+            },
+            tasks_inspect: async (taskId: unknown, opts?: unknown) => {
+              if (!this.supervisor) {
+                return { error: "TaskSupervisor is not configured on ThinRouter" };
+              }
+              if (typeof taskId !== "string" || taskId.trim().length === 0) {
+                return { error: "taskId must be a non-empty string" };
+              }
+              try {
+                const parsedId = parseAgentRef(taskId);
+                let arg: number | WorkerInspectQuery = 30;
+                if (typeof opts === "number" && Number.isFinite(opts)) {
+                  arg = opts;
+                } else if (opts && typeof opts === "object") {
+                  arg = buildInspectDrilldownQuery(
+                    opts as {
+                      tailLines?: number;
+                      head?: number;
+                      range?: { startLine: number; endLine: number };
+                      grep?: string;
+                    },
+                  ).arg;
+                }
+                return await this.supervisor.inspectTask(parsedId, arg);
+              } catch (err) {
+                return { error: err instanceof Error ? err.message : String(err) };
+              }
+            },
+            worktrees_list: async (repoRoot?: unknown) => {
+              if (!this.supervisor) {
+                return [];
+              }
+              const safeRepoRoot = typeof repoRoot === "string" ? repoRoot : undefined;
+              const all = await this.supervisor.listWorktrees(safeRepoRoot);
+              return all.map((wt) => ({
+                ...(wt.taskId ? { taskId: wt.taskId } : {}),
+                repoRoot: wt.repoRoot,
+                worktreePath: wt.worktreePath,
+                ...(wt.branch ? { branch: wt.branch } : {}),
+                state: wt.state,
+                dirty: wt.dirty,
+                aheadCount: wt.aheadCount,
+                changedFilesCount: wt.changedFilesCount,
+              }));
+            },
+            reminders_list: (opts?: unknown) => {
+              if (!this.reminders) {
+                return [];
+              }
+              const includeDisabled =
+                opts &&
+                typeof opts === "object" &&
+                typeof (opts as { includeDisabled?: unknown }).includeDisabled === "boolean"
+                  ? (opts as { includeDisabled: boolean }).includeDisabled
+                  : undefined;
+              return this.reminders.listReminders({ includeDisabled });
+            },
+          };
+
+          const result = await runPtcCode(params.code, bindings, this.ptcOptions);
+          return makeToolTextResult(result);
+        },
+      });
+      tools.push(runCodeTool);
+    }
+
+    return tools;
   }
 
   private consumePendingWorkerUpdates(taskIds: readonly string[]): void {
@@ -3140,6 +3917,7 @@ export class ThinRouter {
 
     let response: RouterModelResponse;
     try {
+      this.inWorkerCallback = isWorkerCallback;
       response = await this.backend.runTurn({
         userMessage: modelUserMessage,
         systemPrompt,
@@ -3182,6 +3960,7 @@ export class ThinRouter {
       }
       throw err;
     } finally {
+      this.inWorkerCallback = false;
       if (isWorkerCallback && options?.consumedTaskIds && options.consumedTaskIds.length > 0) {
         this.consumePendingWorkerUpdates(options.consumedTaskIds);
       }

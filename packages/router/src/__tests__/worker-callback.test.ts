@@ -197,22 +197,112 @@ describe("ThinRouter.handleWorkerCompletion", () => {
     expect(callbackToolNames.sort()).toEqual([
       "dream_status",
       "inspect_worker",
-      "ledger_drilldown",
-      "ledger_search",
-      "list_worker_worktrees",
+      "ledger",
       "memory_recall",
       "obelisk_search",
+      "worktree",
     ]);
     expect(callbackToolNames).not.toContain("dispatch_worker");
     expect(callbackToolNames).not.toContain("message_worker");
     expect(callbackToolNames).not.toContain("resume_blocked_task");
-    expect(callbackToolNames).not.toContain("memory_set_slot");
-    expect(callbackToolNames).not.toContain("memory_log_narrative");
+    expect(callbackToolNames).not.toContain("memory_write");
+    expect(callbackToolNames).not.toContain("reminder");
 
     expect(registeredToolNames).toContain("dispatch_worker");
     expect(registeredToolNames).toContain("message_worker");
     expect(userToolNames).toContain("dispatch_worker");
     expect(userToolNames).toContain("message_worker");
+  });
+
+  it("blocks worktree merge and discard with CALLBACK_READ_ONLY during worker callbacks while allowing list", async () => {
+    const listWorktrees = vi.fn(async () => []);
+    const mergeWorktree = vi.fn(async () => ({
+      taskId: "t-wt-cb",
+      ok: true,
+      status: "merged",
+      conflictedFiles: [],
+      cleaned: true,
+      message: "merged",
+    }));
+    const discardWorktree = vi.fn(async () => ({
+      taskId: "t-wt-cb",
+      ok: true,
+      status: "discarded",
+      message: "discarded",
+    }));
+    const fakeSupervisor = {
+      listWorktrees,
+      mergeWorktree,
+      discardWorktree,
+    } as unknown as NonNullable<RouterTurnContext["supervisor"]>;
+
+    const parseJson = (res: unknown): Record<string, unknown> => {
+      const content = (res as { content: Array<{ type: string; text: string }> }).content;
+      return JSON.parse(content[0]?.text ?? "{}") as Record<string, unknown>;
+    };
+
+    const callbackResults: Record<string, Record<string, unknown>> = {};
+    const backend: RouterModelBackend = {
+      async runTurn(ctx) {
+        const wt = ctx.tools.find((t) => t.name === "worktree");
+        if (!wt) {
+          throw new Error("Expected worktree tool");
+        }
+        if (ctx.userMessage.includes("Worker Completion Callback")) {
+          callbackResults.list = parseJson(
+            await wt.execute("cb-list", { action: "list" }, undefined, undefined, {} as never),
+          );
+          callbackResults.merge = parseJson(
+            await wt.execute(
+              "cb-merge",
+              { action: "merge", taskId: "t-wt-cb" },
+              undefined,
+              undefined,
+              {} as never,
+            ),
+          );
+          callbackResults.discard = parseJson(
+            await wt.execute(
+              "cb-discard",
+              { action: "discard", taskId: "t-wt-cb" },
+              undefined,
+              undefined,
+              {} as never,
+            ),
+          );
+          return { text: "checked worktrees" };
+        }
+        await wt.execute(
+          "user-merge",
+          { action: "merge", taskId: "t-wt-cb" },
+          undefined,
+          undefined,
+          {} as never,
+        );
+        return { text: "merged" };
+      },
+    };
+
+    const router = new ThinRouter({ memory, supervisor: fakeSupervisor, backend });
+    await router.handleWorkerCompletion([
+      {
+        taskId: "t-wt-cb",
+        workerKind: "pi",
+        outcome: "completed",
+        summary: "Done",
+      },
+    ]);
+
+    expect(callbackResults.list).toMatchObject({ total: 0, worktrees: [] });
+    expect(callbackResults.merge).toMatchObject({ error: "CALLBACK_READ_ONLY" });
+    expect(callbackResults.discard).toMatchObject({ error: "CALLBACK_READ_ONLY" });
+    expect(listWorktrees).toHaveBeenCalledTimes(1);
+    expect(mergeWorktree).not.toHaveBeenCalled();
+    expect(discardWorktree).not.toHaveBeenCalled();
+
+    // After callback finishes, normal user turn can mutate worktrees again
+    await router.handleMessage("merge it");
+    expect(mergeWorktree).toHaveBeenCalledTimes(1);
   });
 
   it("emits Memory Provenance card during callback only when provenance is collected", async () => {
@@ -258,8 +348,8 @@ describe("ThinRouter.handleWorkerCompletion", () => {
     };
 
     const router = new ThinRouter({ memory, backend });
-    const longEvidence = "E".repeat(2000);
-    const longStderr = "S".repeat(900);
+    const longEvidence = `HEAD_EVIDENCE_START\n${"E".repeat(2000)}\nTAIL_EVIDENCE_END`;
+    const longStderr = `HEAD_STDERR_START\n${"S".repeat(900)}\nTAIL_STDERR_END`;
     const updates: WorkerCompletionUpdate[] = [
       {
         taskId: "task-batch-1",
@@ -298,9 +388,12 @@ describe("ThinRouter.handleWorkerCompletion", () => {
     expect(capturedPrompt).toContain("Retry failed suite");
     expect(capturedPrompt).not.toContain("should-not-appear-for-completed");
     expect(capturedPrompt).not.toContain("E".repeat(1601));
-    expect(capturedPrompt).toContain("E".repeat(1600));
+    expect(capturedPrompt).toContain("HEAD_EVIDENCE_START");
+    expect(capturedPrompt).toContain("TAIL_EVIDENCE_END");
+    expect(capturedPrompt).toContain("omitted");
     expect(capturedPrompt).not.toContain("S".repeat(601));
-    expect(capturedPrompt).toContain("S".repeat(600));
+    expect(capturedPrompt).toContain("HEAD_STDERR_START");
+    expect(capturedPrompt).toContain("TAIL_STDERR_END");
   });
 
   it("records a failed routing entry when callback backend throws", async () => {

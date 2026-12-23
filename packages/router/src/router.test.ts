@@ -7,6 +7,7 @@ import type {
   BlockEvent,
   DreamRunRecord,
   LayeredCard,
+  ReminderRecord,
   RoutingRecord,
   SocketEvent,
   WorkerDoneReceipt,
@@ -17,24 +18,32 @@ import { CalmGuard, DEFAULT_CALM_POLICY } from "./calm-guard.js";
 import { buildDreamConsolidationPrompt, extractJsonFromLlmOutput } from "./dream-llm.js";
 import {
   buildAutoCompactionRecap,
+  DEFAULT_GOOGLE_HELIUM_MODEL_ID,
   DEFAULT_ROUTER_RUNTIME_SKELETON,
   extractCompletionCardImages,
   formatBeijingTime,
   formatCompletionReport,
   formatDispatchConfirmation,
+  formatDreamApprovalCard,
   formatReportBasisLine,
   formatWorkerCompletionPrompt,
   hasConfiguredLlmKey,
+  isRetryableUpstreamError,
   PiRouterModelBackend,
   presentTaskProgress,
+  type ReminderController,
   type RouterImageAttachment,
   type RouterModelBackend,
   registerDeepSeekV41Flash,
+  registerGoogleGeminiModels,
+  resolveRouterFallbackModels,
   resolveRouterModelConfig,
   serializeSessionEntries,
   ThinRouter,
   WORKER_CALLBACK_TOOL_NAMES,
 } from "./router.js";
+
+const testSocketDir = process.env.PA_TEST_SOCKET_DIR ?? "/tmp";
 
 function createTempDir(prefix: string): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -59,7 +68,7 @@ describe("ThinRouter", () => {
       l0Dir,
     });
 
-    socketPath = path.join("/tmp", `pa-rtr-${process.pid}-${Date.now().toString(36)}.sock`);
+    socketPath = path.join(testSocketDir, `pa-rtr-${process.pid}-${Date.now().toString(36)}.sock`);
     supervisor = new TaskSupervisor({ socketPath });
     await supervisor.start();
   });
@@ -77,13 +86,13 @@ describe("ThinRouter", () => {
     const backend: RouterModelBackend = {
       async runTurn(ctx) {
         expect(ctx.systemPrompt.startsWith(ctx.systemPromptPrefix)).toBe(true);
-        const setSlotTool = ctx.tools.find((t) => t.name === "memory_set_slot");
-        if (!setSlotTool) {
-          throw new Error("Expected memory_set_slot tool to be registered");
+        const writeTool = ctx.tools.find((t) => t.name === "memory_write");
+        if (!writeTool) {
+          throw new Error("Expected memory_write tool to be registered");
         }
-        await setSlotTool.execute(
+        await writeTool.execute(
           "call-1",
-          { key: "active_topic", value: ctx.userMessage },
+          { kind: "slot", key: "active_topic", value: ctx.userMessage },
           undefined,
           undefined,
           {} as never,
@@ -380,6 +389,18 @@ describe("ThinRouter", () => {
     expect(
       presentTaskProgress({
         status: "failed",
+        verification: {
+          passed: false,
+          evidence:
+            "TernAdapter.isAvailable() returned false. Start the Tern daemon via `tern daemon --login` (or launch Tern.app).",
+        },
+        fileTrails: [],
+        summary: "Tern daemon is not running for codex",
+      }),
+    ).toEqual({ title: "任务失败", body: "遇到点问题，可以再试一次" });
+    expect(
+      presentTaskProgress({
+        status: "failed",
         verification: { passed: false },
         fileTrails: [],
         summary: "agy execution failed: 连接中断",
@@ -550,6 +571,40 @@ describe("ThinRouter", () => {
     expect(resolved.model?.input).toEqual(["text", "image"]);
   });
 
+  it("recognizes GEMINI_API_KEY and defaults to google/gemini-4-helium with multimodal input and overrides", () => {
+    expect(hasConfiguredLlmKey({ GEMINI_API_KEY: "AIza-test-placeholder" })).toBe(true);
+
+    const authStorage = AuthStorage.inMemory();
+    const modelRegistry = ModelRegistry.inMemory(authStorage);
+    registerDeepSeekV41Flash(modelRegistry);
+    registerGoogleGeminiModels(modelRegistry);
+
+    const resolved = resolveRouterModelConfig(modelRegistry, {
+      GEMINI_API_KEY: "AIza-test-placeholder",
+      DEEPSEEK_API_KEY: "sk-test-placeholder",
+    });
+    expect(resolved.thinkingLevel).toBe("off");
+    expect(resolved.model?.provider).toBe("google");
+    expect(resolved.model?.id).toBe(DEFAULT_GOOGLE_HELIUM_MODEL_ID);
+    expect(resolved.model?.input).toEqual(["text", "image"]);
+
+    const hydrogen = resolveRouterModelConfig(modelRegistry, {
+      GEMINI_API_KEY: "AIza-test-placeholder",
+      PA_PROVIDER: "google",
+      PA_MODEL: "gemini-4-hydrogen",
+    });
+    expect(hydrogen.model?.provider).toBe("google");
+    expect(hydrogen.model?.id).toBe("gemini-4-hydrogen");
+
+    const deepseekExplicit = resolveRouterModelConfig(modelRegistry, {
+      GEMINI_API_KEY: "AIza-test-placeholder",
+      DEEPSEEK_API_KEY: "sk-test-placeholder",
+      PA_PROVIDER: "deepseek",
+    });
+    expect(deepseekExplicit.model?.provider).toBe("deepseek");
+    expect(deepseekExplicit.model?.id).toBe("deepseek-flash");
+  });
+
   it("synthesizes L2RollingRecap from session entries and renders approval_required actions", () => {
     const entries = [
       {
@@ -616,18 +671,18 @@ describe("ThinRouter", () => {
       "Fast Triage",
       "pi",
       "headless",
-      "sedna",
+      "ego",
       "handOff",
       "herdr",
       "codex",
       "gemini",
       "devin",
       "memory_recall",
-      "memory_set_slot",
-      "memory_log_narrative",
+      "memory_write",
       "obelisk_search",
-      "ledger_search",
-      "ledger_drilldown",
+      "ledger",
+      "worktree",
+      "reminder",
       "dispatch_worker",
       "dispatch_batch",
       "message_worker",
@@ -643,14 +698,16 @@ describe("ThinRouter", () => {
       expect(prompt).toContain(token);
     }
 
-    // dispatch_worker tool description lists headless (stateless audits/scripts/builds)
+    // dispatch_worker & dispatch_batch keep essential rules without duplicating Zone C guide
     const dispatchTool = router.createRouterTools().find((t) => t.name === "dispatch_worker");
     expect(dispatchTool).toBeDefined();
     expect(dispatchTool?.description).toContain("headless");
-    expect(dispatchTool?.description).toContain("stateless audits/scripts/builds");
-    expect(dispatchTool?.description).toContain("pi");
-    expect(dispatchTool?.description).toContain("sedna");
+    expect(dispatchTool?.description).toContain("literal shell cmd");
     expect(dispatchTool?.description).toContain("herdr");
+    expect(dispatchTool?.description).toContain("tern");
+    expect(dispatchTool?.description).toContain("pa-daemon");
+    const batchTool = router.createRouterTools().find((t) => t.name === "dispatch_batch");
+    expect(batchTool?.description).toContain("tern");
 
     // PiRouterModelBackend preserves skeleton even when runtime prompt overflows 4KB
     const backend = new PiRouterModelBackend({
@@ -1047,6 +1104,159 @@ describe("ThinRouter", () => {
     }
   });
 
+  it("supports head, range, and grep drilldown via inspect_worker while enforcing per-turn drilldown bounds", async () => {
+    let releaseTask!: () => void;
+    const hold = new Promise<void>((resolve) => {
+      releaseTask = resolve;
+    });
+
+    const lines = Array.from({ length: 100 }, (_, i) => {
+      const n = i + 1;
+      if (n === 1) return "START_HEADER_LINE";
+      if (n === 42) return "ERROR: root cause at line 42";
+      if (n === 100) return "END_FOOTER_LINE";
+      return `body-line-${n}`;
+    });
+    const fullOutput = lines.join("\n");
+
+    supervisor.registerRunner("headless", {
+      async execute(spec, ctx) {
+        ctx.registerInspector((_tailLines, query) => {
+          if (!query) return fullOutput;
+          if (query.head) {
+            return {
+              text: lines.slice(0, query.head).join("\n"),
+              meta: { totalLines: lines.length, totalBytes: fullOutput.length, mode: "head" },
+            };
+          }
+          if (query.range) {
+            const slice = lines.slice(query.range.startLine - 1, query.range.endLine);
+            return {
+              text: slice
+                .map((l, idx) => `L${(query.range?.startLine ?? 1) + idx}: ${l}`)
+                .join("\n"),
+              meta: { totalLines: lines.length, totalBytes: fullOutput.length, mode: "range" },
+            };
+          }
+          if (query.grep) {
+            const needle = query.grep.toLowerCase();
+            const hits = lines
+              .map((l, idx) => ({ l, n: idx + 1 }))
+              .filter(({ l }) => l.toLowerCase().includes(needle));
+            return {
+              text: hits.map(({ l, n }) => `L${n}: ${l}`).join("\n"),
+              meta: {
+                totalLines: lines.length,
+                totalBytes: fullOutput.length,
+                mode: "grep",
+                matchCount: hits.length,
+              },
+            };
+          }
+          return fullOutput;
+        });
+        await hold;
+        return {
+          taskId: spec.taskId,
+          workerKind: "headless",
+          status: "completed",
+          summary: "Done",
+          artifacts: [],
+          verification: { passed: true, evidence: "ok" },
+          fileTrails: [],
+          nextActions: [],
+        };
+      },
+    });
+
+    await supervisor.dispatch({
+      taskId: "task-drill-router-1",
+      workerKind: "headless",
+      goal: "Drilldown router test",
+      instructions: "Hold for inspect_worker drilldown",
+    });
+
+    const router = new ThinRouter({
+      memory,
+      supervisor,
+      backend: { runTurn: async () => ({ text: "ok" }) },
+    });
+    const inspectTool = router.createRouterTools().find((t) => t.name === "inspect_worker");
+    if (!inspectTool) {
+      throw new Error("Expected inspect_worker tool to be registered");
+    }
+
+    try {
+      const headRes = await inspectTool.execute(
+        "d-head",
+        { taskId: "agent://task-drill-router-1", head: 2 },
+        undefined,
+        undefined,
+        {} as never,
+      );
+      const headDetails = headRes.details as {
+        outputTail?: string;
+        outputMeta?: { mode?: string };
+      };
+      expect(headDetails.outputTail).toContain("START_HEADER_LINE");
+      expect(headDetails.outputMeta?.mode).toBe("head");
+      expect(Buffer.byteLength(JSON.stringify(headDetails), "utf8")).toBeLessThanOrEqual(2048);
+
+      // Identical drilldown in the same turn is throttled
+      const dupHeadRes = await inspectTool.execute(
+        "d-head-dup",
+        { taskId: "agent://task-drill-router-1", head: 2 },
+        undefined,
+        undefined,
+        {} as never,
+      );
+      expect((dupHeadRes.details as { throttled?: boolean; reason?: string }).throttled).toBe(true);
+      expect((dupHeadRes.details as { reason?: string }).reason).toBe(
+        "already_inspected_this_turn",
+      );
+
+      // Distinct range and grep drilldowns succeed within the same turn (up to 3 total)
+      const rangeRes = await inspectTool.execute(
+        "d-range",
+        { taskId: "task-drill-router-1", range: { startLine: 41, endLine: 43 } },
+        undefined,
+        undefined,
+        {} as never,
+      );
+      expect((rangeRes.details as { outputTail?: string }).outputTail).toContain(
+        "L42: ERROR: root cause at line 42",
+      );
+
+      const grepRes = await inspectTool.execute(
+        "d-grep",
+        { taskId: "task-drill-router-1", grep: "root cause" },
+        undefined,
+        undefined,
+        {} as never,
+      );
+      const grepDetails = grepRes.details as {
+        outputTail?: string;
+        outputMeta?: { matchCount?: number };
+      };
+      expect(grepDetails.outputTail).toContain("L42: ERROR: root cause at line 42");
+      expect(grepDetails.outputMeta?.matchCount).toBe(1);
+
+      // 4th distinct drilldown in the same turn hits drilldown_turn_limit
+      const fourthRes = await inspectTool.execute(
+        "d-fourth",
+        { taskId: "task-drill-router-1", head: 5 },
+        undefined,
+        undefined,
+        {} as never,
+      );
+      expect((fourthRes.details as { throttled?: boolean; reason?: string }).throttled).toBe(true);
+      expect((fourthRes.details as { reason?: string }).reason).toBe("drilldown_turn_limit");
+    } finally {
+      releaseTask();
+      await supervisor.waitForTask("task-drill-router-1");
+    }
+  });
+
   it("auto-answers need_input from L1 slots (key or choice match) and escalates on miss with numbered choices", async () => {
     memory.l1.slots.setSlot("timezone", "Asia/Tokyo", "profile");
     memory.l1.slots.setSlot("pkg_tooling", "pnpm", "repo");
@@ -1381,40 +1591,39 @@ describe("ThinRouter", () => {
     guard.resetAll();
   });
 
-  it("enforces per-turn WriteBudgetTracker without throwing on memory_set_slot and memory_log_narrative", async () => {
+  it("enforces per-turn WriteBudgetTracker without throwing on memory_write (slot and narrative)", async () => {
     const toolOutputs: string[] = [];
     const backend: RouterModelBackend = {
       async runTurn(ctx) {
-        const setSlot = ctx.tools.find((t) => t.name === "memory_set_slot");
-        const logNarrative = ctx.tools.find((t) => t.name === "memory_log_narrative");
-        if (!setSlot || !logNarrative) {
-          throw new Error("Expected memory write tools to be registered");
+        const memoryWrite = ctx.tools.find((t) => t.name === "memory_write");
+        if (!memoryWrite) {
+          throw new Error("Expected memory_write tool to be registered");
         }
 
-        const r1 = await setSlot.execute(
+        const r1 = await memoryWrite.execute(
           "s1",
-          { key: "k1", value: "v1" },
+          { kind: "slot", key: "k1", value: "v1" },
           undefined,
           undefined,
           {} as never,
         );
-        const r2 = await logNarrative.execute(
+        const r2 = await memoryWrite.execute(
           "n1",
-          { content: "note 1" },
+          { kind: "narrative", content: "note 1" },
           undefined,
           undefined,
           {} as never,
         );
-        const r3 = await setSlot.execute(
+        const r3 = await memoryWrite.execute(
           "s2",
-          { key: "k2", value: "v2" },
+          { kind: "slot", key: "k2", value: "v2" },
           undefined,
           undefined,
           {} as never,
         );
-        const r4 = await logNarrative.execute(
+        const r4 = await memoryWrite.execute(
           "n2",
-          { content: "note 2" },
+          { kind: "narrative", content: "note 2" },
           undefined,
           undefined,
           {} as never,
@@ -1794,31 +2003,30 @@ describe("ThinRouter", () => {
     let outputs: Array<{ error?: string; code?: string; key?: string; content?: string }> = [];
     const backend: RouterModelBackend = {
       async runTurn(ctx) {
-        const setSlot = ctx.tools.find((t) => t.name === "memory_set_slot");
-        const logNarrative = ctx.tools.find((t) => t.name === "memory_log_narrative");
-        if (!setSlot || !logNarrative) {
-          throw new Error("Expected memory_set_slot and memory_log_narrative tools");
+        const memoryWrite = ctx.tools.find((t) => t.name === "memory_write");
+        if (!memoryWrite) {
+          throw new Error("Expected memory_write tool");
         }
         // Rejected write (oversized value > 1024B) must NOT consume turn write budget
-        const badSlot = await setSlot.execute(
+        const badSlot = await memoryWrite.execute(
           "bad-slot",
-          { key: "too_big", value: "x".repeat(2000) },
+          { kind: "slot", key: "too_big", value: "x".repeat(2000) },
           undefined,
           undefined,
           {} as never,
         );
         // Valid write should still succeed with budget=1
-        const goodSlot = await setSlot.execute(
+        const goodSlot = await memoryWrite.execute(
           "good-slot",
-          { key: "valid_key", value: "valid_val" },
+          { kind: "slot", key: "valid_key", value: "valid_val" },
           undefined,
           undefined,
           {} as never,
         );
         // Budget is now exhausted
-        const overBudget = await logNarrative.execute(
+        const overBudget = await memoryWrite.execute(
           "over-budget",
-          { content: "should be rejected" },
+          { kind: "narrative", content: "should be rejected" },
           undefined,
           undefined,
           {} as never,
@@ -2541,22 +2749,21 @@ describe("ThinRouter", () => {
     const tools = router.createRouterTools();
 
     const dispatchTool = tools.find((t) => t.name === "dispatch_worker");
-    expect(dispatchTool?.description).toContain("cua:");
-    expect(dispatchTool?.description).toContain("cua-driver");
+    expect(dispatchTool?.description).toContain("herdr");
+    expect(dispatchTool?.description).toContain("headless");
 
-    // Verify offline Dreaming guidance in Zone C skeleton and memory write tools
+    // Verify offline Dreaming guidance in Zone C skeleton and memory_write tool
     expect(DEFAULT_ROUTER_RUNTIME_SKELETON).toContain("cua:");
     expect(DEFAULT_ROUTER_RUNTIME_SKELETON).toContain("offline Dreaming");
     expect(DEFAULT_ROUTER_RUNTIME_SKELETON).toContain("remember...");
     expect(DEFAULT_ROUTER_RUNTIME_SKELETON).toContain("记住...");
 
-    for (const toolName of ["memory_set_slot", "memory_log_narrative"] as const) {
-      const tool = tools.find((t) => t.name === toolName);
-      expect(tool).toBeDefined();
-      expect(tool?.description).toContain("offline Dreaming");
-      expect(tool?.description).toContain("Router + Worker + Obelisk");
-      expect(tool?.description).toContain("ONLY call");
-    }
+    const memoryWrite = tools.find((t) => t.name === "memory_write");
+    expect(memoryWrite).toBeDefined();
+    expect(memoryWrite?.description).toContain("slot|narrative");
+    expect(memoryWrite?.description).toContain("ONLY on explicit");
+    expect(memoryWrite?.description).toContain("记住...");
+    expect(memoryWrite?.description).toContain("remember...");
 
     const turn = await router.handleMessage("Check my Calendar");
     expect(turn.dispatchedTaskIds).toContain("task-cua-1");
@@ -2879,23 +3086,21 @@ describe("worktree tools & pending_merge actions", () => {
       discardWorktree,
     } as unknown as TaskSupervisor;
 
-    expect(WORKER_CALLBACK_TOOL_NAMES.has("list_worker_worktrees")).toBe(true);
+    expect(WORKER_CALLBACK_TOOL_NAMES.has("worktree")).toBe(true);
+    expect(WORKER_CALLBACK_TOOL_NAMES.has("ledger")).toBe(true);
+    expect(WORKER_CALLBACK_TOOL_NAMES.has("list_worker_worktrees")).toBe(false);
     expect(WORKER_CALLBACK_TOOL_NAMES.has("merge_worker_worktree")).toBe(false);
     expect(WORKER_CALLBACK_TOOL_NAMES.has("discard_worker_worktree")).toBe(false);
 
     const router = new ThinRouter({ memory, supervisor: fakeSupervisor });
     const tools = router.createRouterTools();
 
-    const listTool = tools.find((t) => t.name === "list_worker_worktrees");
-    const mergeTool = tools.find((t) => t.name === "merge_worker_worktree");
-    const discardTool = tools.find((t) => t.name === "discard_worker_worktree");
-    expect(listTool).toBeDefined();
-    expect(mergeTool).toBeDefined();
-    expect(discardTool).toBeDefined();
+    const worktreeTool = tools.find((t) => t.name === "worktree");
+    expect(worktreeTool).toBeDefined();
 
-    const listRes = await listTool?.execute(
+    const listRes = await worktreeTool?.execute(
       "call-list",
-      { repoRoot: "/repo" },
+      { action: "list", repoRoot: "/repo" },
       undefined,
       undefined,
       {} as never,
@@ -2914,31 +3119,44 @@ describe("worktree tools & pending_merge actions", () => {
     expect(parsedList.worktrees).toHaveLength(20);
     expect(parsedList.worktrees[0]?.updatedAt).toBeUndefined();
 
-    await mergeTool?.execute(
+    await worktreeTool?.execute(
       "call-merge",
-      { taskId: "t-wt-1", strategy: "squash", cleanup: true },
+      { action: "merge", taskId: "t-wt-1", strategy: "squash", cleanup: true },
       undefined,
       undefined,
       {} as never,
     );
     expect(mergeWorktree).toHaveBeenCalledWith("t-wt-1", { strategy: "squash", cleanup: true });
 
-    await discardTool?.execute(
+    await worktreeTool?.execute(
       "call-discard",
-      { taskId: "t-wt-2", force: true },
+      { action: "discard", taskId: "t-wt-2", force: true },
       undefined,
       undefined,
       {} as never,
     );
     expect(discardWorktree).toHaveBeenCalledWith("t-wt-2", { force: true });
+
+    const missingTaskIdRes = await worktreeTool?.execute(
+      "call-missing-id",
+      { action: "merge" },
+      undefined,
+      undefined,
+      {} as never,
+    );
+    const missingText =
+      missingTaskIdRes?.content[0] && "text" in missingTaskIdRes.content[0]
+        ? missingTaskIdRes.content[0].text
+        : "";
+    expect(JSON.parse(missingText)).toMatchObject({ error: "INVALID_PARAMS" });
   });
 
   it("attaches merge/discard actions on completed pending_merge receipts and callbacks", async () => {
     const backend: RouterModelBackend = {
       async runTurn(ctx) {
-        expect(ctx.tools.map((t) => t.name)).toContain("list_worker_worktrees");
-        expect(ctx.tools.map((t) => t.name)).not.toContain("merge_worker_worktree");
-        expect(ctx.tools.map((t) => t.name)).not.toContain("discard_worker_worktree");
+        expect(ctx.tools.map((t) => t.name)).toContain("worktree");
+        expect(ctx.tools.map((t) => t.name)).not.toContain("dispatch_worker");
+        expect(ctx.tools.map((t) => t.name)).not.toContain("memory_write");
         return { text: "任务已完成，改动保留在独立分支中。" };
       },
     };
@@ -3045,9 +3263,7 @@ describe("worktree tools & pending_merge actions", () => {
     const bytes = Buffer.byteLength(DEFAULT_ROUTER_RUNTIME_SKELETON, "utf8");
     expect(bytes).toBeLessThanOrEqual(ZONE_C_RUNTIME_MAX_BYTES);
     expect(bytes).toBeLessThanOrEqual(1_500);
-    expect(DEFAULT_ROUTER_RUNTIME_SKELETON).toContain("list_worker_worktrees");
-    expect(DEFAULT_ROUTER_RUNTIME_SKELETON).toContain("merge_worker_worktree");
-    expect(DEFAULT_ROUTER_RUNTIME_SKELETON).toContain("discard_worker_worktree");
+    expect(DEFAULT_ROUTER_RUNTIME_SKELETON).toContain("worktree (list|merge|discard)");
     expect(DEFAULT_ROUTER_RUNTIME_SKELETON).toContain("auto");
     expect(DEFAULT_ROUTER_RUNTIME_SKELETON).toContain("agy->codex->devin");
   });
@@ -3068,7 +3284,10 @@ describe("herdr auto routing & per-subscription circuit isolation", () => {
       dbPath: path.join(tmpDir, "memory.db"),
       l0Dir,
     });
-    socketPath = path.join("/tmp", `pa-rtr-h-${process.pid}-${Date.now().toString(36)}.sock`);
+    socketPath = path.join(
+      testSocketDir,
+      `pa-rtr-h-${process.pid}-${Date.now().toString(36)}.sock`,
+    );
     supervisor = new TaskSupervisor({ socketPath });
     await supervisor.start();
   });
@@ -3440,9 +3659,8 @@ describe("herdr auto routing & per-subscription circuit isolation", () => {
     const tools = router.createRouterTools();
     const inspectTool = tools.find((t) => t.name === "inspect_worker");
     const messageTool = tools.find((t) => t.name === "message_worker");
-    const mergeTool = tools.find((t) => t.name === "merge_worker_worktree");
-    const discardTool = tools.find((t) => t.name === "discard_worker_worktree");
-    expect(inspectTool && messageTool && mergeTool && discardTool).toBeTruthy();
+    const worktreeTool = tools.find((t) => t.name === "worktree");
+    expect(inspectTool && messageTool && worktreeTool).toBeTruthy();
 
     await inspectTool?.execute(
       "i1",
@@ -3458,16 +3676,16 @@ describe("herdr auto routing & per-subscription circuit isolation", () => {
       undefined,
       {} as never,
     );
-    await mergeTool?.execute(
+    await worktreeTool?.execute(
       "mg1",
-      { taskId: "agent://task-ref-1", strategy: "squash", cleanup: true },
+      { action: "merge", taskId: "agent://task-ref-1", strategy: "squash", cleanup: true },
       undefined,
       undefined,
       {} as never,
     );
-    await discardTool?.execute(
+    await worktreeTool?.execute(
       "d1",
-      { taskId: "agent://task-ref-1", force: true },
+      { action: "discard", taskId: "agent://task-ref-1", force: true },
       undefined,
       undefined,
       {} as never,
@@ -3526,5 +3744,760 @@ describe("herdr auto routing & per-subscription circuit isolation", () => {
         },
       ]),
     ).toEqual([{ localPath: "/tmp/local.png", alt: "local shot" }]);
+  });
+});
+
+describe("ThinRouter reminder tools", () => {
+  let tmpDir: string;
+  let memory: MemoryStore;
+  let supervisor: TaskSupervisor;
+  let socketPath: string;
+
+  beforeEach(async () => {
+    tmpDir = createTempDir("pa-router-rem-");
+    const l0Dir = path.join(tmpDir, "l0");
+    fs.mkdirSync(l0Dir, { recursive: true });
+    fs.writeFileSync(path.join(l0Dir, "identity.md"), "# Identity\nReminder Test", "utf8");
+    fs.writeFileSync(path.join(l0Dir, "profile.md"), "# Profile\nOwner: Test User", "utf8");
+    fs.writeFileSync(path.join(l0Dir, "rules.md"), "# Rules\nKeep L0 immutable.", "utf8");
+
+    memory = new MemoryStore({
+      dbPath: path.join(tmpDir, "memory.db"),
+      l0Dir,
+    });
+    socketPath = path.join(
+      testSocketDir,
+      `pa-rtr-rem-${process.pid}-${Date.now().toString(36)}.sock`,
+    );
+    supervisor = new TaskSupervisor({ socketPath });
+    await supervisor.start();
+  });
+
+  afterEach(async () => {
+    await supervisor.stop();
+    memory.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+    if (fs.existsSync(socketPath)) {
+      fs.rmSync(socketPath, { force: true });
+    }
+  });
+
+  it("omits reminder tool when reminders option is absent and registers it when provided", () => {
+    const withoutReminders = new ThinRouter({ memory, supervisor });
+    const withoutNames = withoutReminders.createRouterTools().map((t) => t.name);
+    expect(withoutNames).not.toContain("reminder");
+
+    const controller: ReminderController = {
+      createReminder: vi.fn(),
+      listReminders: vi.fn(() => []),
+      cancelReminder: vi.fn(() => null),
+    };
+    const withReminders = new ThinRouter({ memory, supervisor, reminders: controller });
+    const withNames = withReminders.createRouterTools().map((t) => t.name);
+    expect(withNames).toContain("reminder");
+  });
+
+  it("executes reminder actions (schedule, list, cancel) including error paths", async () => {
+    const nowIso = "2026-12-21T09:00:00.000Z";
+    const sample: ReminderRecord = {
+      id: "rem-1",
+      name: "drink-water",
+      title: "Nano 提醒",
+      message: "喝水",
+      scheduleExpr: "once:2026-12-21T09:10:00.000Z",
+      oneShot: true,
+      enabled: true,
+      nextRunAt: "2026-12-21T09:10:00.000Z",
+      delivery: "both",
+      snoozeMinutes: 10,
+      syncFeishu: false,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    };
+
+    const disabledSample: ReminderRecord = {
+      ...sample,
+      id: "rem-2",
+      name: "done-once",
+      enabled: false,
+      nextRunAt: undefined,
+    };
+
+    const createReminder = vi.fn((input) => {
+      if (input.when === "invalid-expr") {
+        throw new Error("Invalid reminder schedule: invalid-expr");
+      }
+      return {
+        ...sample,
+        message: input.message,
+        title: input.title ?? sample.title,
+        name: input.name ?? sample.name,
+        delivery: input.delivery ?? sample.delivery,
+        snoozeMinutes: input.snoozeMinutes ?? sample.snoozeMinutes,
+        syncFeishu: input.syncFeishu ?? sample.syncFeishu,
+      };
+    });
+    const listReminders = vi.fn((options?: { includeDisabled?: boolean }) =>
+      options?.includeDisabled ? [sample, disabledSample] : [sample],
+    );
+    const cancelReminder = vi.fn((idOrName: string) =>
+      idOrName === "rem-1" || idOrName === "drink-water" ? sample : null,
+    );
+
+    const router = new ThinRouter({
+      memory,
+      supervisor,
+      reminders: { createReminder, listReminders, cancelReminder },
+    });
+    const tools = router.createRouterTools();
+    const reminderTool = tools.find((t) => t.name === "reminder");
+    expect(reminderTool).toBeDefined();
+
+    const parseJson = (res: unknown): Record<string, unknown> => {
+      const content = (res as { content: Array<{ type: string; text: string }> }).content;
+      return JSON.parse(content[0]?.text ?? "{}") as Record<string, unknown>;
+    };
+
+    const createdRes = await reminderTool?.execute(
+      "r1",
+      {
+        action: "schedule",
+        when: "10m",
+        message: "喝水",
+        title: "自定义提醒",
+        name: "drink-water",
+        delivery: "both",
+        snoozeMinutes: 10,
+        syncFeishu: false,
+        sound: "Glass",
+      },
+      undefined,
+      undefined,
+      {} as never,
+    );
+    expect(createReminder).toHaveBeenCalledWith({
+      when: "10m",
+      message: "喝水",
+      title: "自定义提醒",
+      name: "drink-water",
+      delivery: "both",
+      snoozeMinutes: 10,
+      syncFeishu: false,
+      sound: "Glass",
+    });
+    expect(parseJson(createdRes)).toMatchObject({
+      id: "rem-1",
+      name: "drink-water",
+      nextRunAt: "2026-12-21T09:10:00.000Z",
+      oneShot: true,
+    });
+
+    const invalidRes = await reminderTool?.execute(
+      "r2",
+      { action: "schedule", when: "invalid-expr", message: "oops" },
+      undefined,
+      undefined,
+      {} as never,
+    );
+    expect(parseJson(invalidRes)).toEqual({
+      error: "REMINDER_ERROR",
+      message: "Invalid reminder schedule: invalid-expr",
+    });
+
+    const listEnabledRes = await reminderTool?.execute(
+      "r3",
+      { action: "list" },
+      undefined,
+      undefined,
+      {} as never,
+    );
+    expect(listReminders).toHaveBeenCalledWith({ includeDisabled: undefined });
+    expect(parseJson(listEnabledRes).reminders as unknown[]).toHaveLength(1);
+
+    const listAllRes = await reminderTool?.execute(
+      "r4",
+      { action: "list", includeDisabled: true },
+      undefined,
+      undefined,
+      {} as never,
+    );
+    expect(listReminders).toHaveBeenCalledWith({ includeDisabled: true });
+    expect(parseJson(listAllRes).reminders as unknown[]).toHaveLength(2);
+
+    const cancelOkRes = await reminderTool?.execute(
+      "r5",
+      { action: "cancel", idOrName: "rem-1" },
+      undefined,
+      undefined,
+      {} as never,
+    );
+    expect(cancelReminder).toHaveBeenCalledWith("rem-1");
+    expect(parseJson(cancelOkRes)).toEqual({ cancelled: true, reminder: sample });
+
+    const cancelMissRes = await reminderTool?.execute(
+      "r6",
+      { action: "cancel", idOrName: "missing-rem" },
+      undefined,
+      undefined,
+      {} as never,
+    );
+    expect(parseJson(cancelMissRes)).toEqual({
+      cancelled: false,
+      error: "Reminder not found: missing-rem",
+    });
+  });
+
+  it("keeps DEFAULT_ROUTER_RUNTIME_SKELETON <= 1500 UTF-8 bytes with reminder tool documented", () => {
+    const bytes = Buffer.byteLength(DEFAULT_ROUTER_RUNTIME_SKELETON, "utf8");
+    expect(bytes).toBeLessThanOrEqual(1_500);
+    expect(DEFAULT_ROUTER_RUNTIME_SKELETON).toContain(
+      "- Reminders: reminder (schedule|list|cancel).",
+    );
+  });
+
+  it("exposes 13 consolidated tools with serialized schema <= 9500 bytes", () => {
+    const reminders: ReminderController = {
+      createReminder: vi.fn(),
+      listReminders: vi.fn(() => []),
+      cancelReminder: vi.fn(() => null),
+    };
+    const router = new ThinRouter({ memory, supervisor, reminders, enablePtc: true });
+    const tools = router.createRouterTools();
+    expect(tools).toHaveLength(13);
+    expect(tools.map((t) => t.name)).toEqual([
+      "memory_recall",
+      "memory_write",
+      "dream_status",
+      "obelisk_search",
+      "ledger",
+      "dispatch_worker",
+      "dispatch_batch",
+      "resume_blocked_task",
+      "message_worker",
+      "inspect_worker",
+      "worktree",
+      "reminder",
+      "run_code",
+    ]);
+    const totalBytes = tools.reduce(
+      (sum, t) =>
+        sum +
+        Buffer.byteLength(
+          JSON.stringify({ name: t.name, description: t.description, parameters: t.parameters }),
+          "utf8",
+        ),
+      0,
+    );
+    expect(totalBytes).toBeLessThanOrEqual(9_500);
+  });
+
+  it("validates memory_write and ledger consolidated tool params and provenance", async () => {
+    memory.l2.recordCompaction({
+      sessionId: "sess-ledger-1",
+      channel: "cli",
+      transcriptJsonl: '{"role":"user","text":"hello ledger"}\n',
+      recap: {
+        goal: "Test ledger",
+        decisions: [],
+        state: "ok",
+        artifacts: [],
+        risks: [],
+        next: [],
+      },
+    });
+    const router = new ThinRouter({ memory, supervisor });
+    const tools = router.createRouterTools();
+    const memoryWrite = tools.find((t) => t.name === "memory_write");
+    const ledgerTool = tools.find((t) => t.name === "ledger");
+    const parse = (res: unknown): Record<string, unknown> => {
+      const text = (res as { content: Array<{ text: string }> }).content[0]?.text ?? "{}";
+      return JSON.parse(text) as Record<string, unknown>;
+    };
+
+    expect(
+      parse(
+        await memoryWrite?.execute(
+          "mw-bad-slot",
+          { kind: "slot", key: "only" },
+          undefined,
+          undefined,
+          {} as never,
+        ),
+      ),
+    ).toMatchObject({ error: "INVALID_PARAMS" });
+    expect(
+      parse(
+        await memoryWrite?.execute(
+          "mw-bad-nar",
+          { kind: "narrative" },
+          undefined,
+          undefined,
+          {} as never,
+        ),
+      ),
+    ).toMatchObject({ error: "INVALID_PARAMS" });
+
+    const searchRes = await ledgerTool?.execute(
+      "l-s",
+      { action: "search", query: "*", limit: 5 },
+      undefined,
+      undefined,
+      {} as never,
+    );
+    const searchText =
+      searchRes?.content[0] && "text" in searchRes.content[0] ? searchRes.content[0].text : "[]";
+    expect(JSON.parse(searchText) as Array<{ id: string }>).toEqual(
+      expect.arrayContaining([expect.objectContaining({ id: "sess-ledger-1" })]),
+    );
+
+    const drillRes = await ledgerTool?.execute(
+      "l-d",
+      { action: "drilldown", sessionId: "sess-ledger-1" },
+      undefined,
+      undefined,
+      {} as never,
+    );
+    expect(parse(drillRes)).toMatchObject({ id: "sess-ledger-1" });
+    expect(
+      parse(
+        await ledgerTool?.execute(
+          "l-miss",
+          { action: "drilldown" },
+          undefined,
+          undefined,
+          {} as never,
+        ),
+      ),
+    ).toMatchObject({ error: "INVALID_PARAMS" });
+  });
+
+  it("registers run_code by default, respects enablePtc: false, and keeps Zone C skeleton <= 1500 bytes", () => {
+    const defaultRouter = new ThinRouter({ memory, supervisor });
+    expect(defaultRouter.createRouterTools().some((t) => t.name === "run_code")).toBe(true);
+
+    const enabledRouter = new ThinRouter({ memory, supervisor, enablePtc: true });
+    expect(enabledRouter.createRouterTools().some((t) => t.name === "run_code")).toBe(true);
+
+    const disabledRouter = new ThinRouter({ memory, supervisor, enablePtc: false });
+    expect(disabledRouter.createRouterTools().some((t) => t.name === "run_code")).toBe(false);
+
+    const bytes = Buffer.byteLength(DEFAULT_ROUTER_RUNTIME_SKELETON, "utf8");
+    expect(bytes).toBeLessThanOrEqual(1_500);
+    expect(DEFAULT_ROUTER_RUNTIME_SKELETON).toContain("run_code");
+  });
+
+  it("executes multi-tool read-only aggregation in run_code with no mutating bindings exposed", async () => {
+    memory.l1.slots.setSlot("project", "personal-agent", "test");
+    memory.l1.narratives.append("User prefers concise summaries", ["prefs"], 1.2);
+    memory.l2.recordCompaction({
+      sessionId: "sess-ptc-1",
+      channel: "cli",
+      transcriptJsonl: '{"role":"user","text":"check roadmap"}\n',
+      recap: {
+        goal: "Ship QuickJS PTC",
+        decisions: ["Read-only sandbox"],
+        state: "In progress",
+        artifacts: [],
+        risks: [],
+        next: ["Run tests"],
+      },
+    });
+
+    const sampleReminder: ReminderRecord = {
+      id: "rem-ptc-1",
+      name: "standup",
+      title: "Standup",
+      message: "Daily sync",
+      scheduleExpr: "daily:09:30",
+      delivery: "popup",
+      snoozeMinutes: 5,
+      syncFeishu: false,
+      enabled: true,
+      oneShot: false,
+      nextRunAt: "2026-12-22T01:30:00.000Z",
+      createdAt: "2026-12-21T01:00:00.000Z",
+      updatedAt: "2026-12-21T01:00:00.000Z",
+    };
+    const reminders: ReminderController = {
+      createReminder: vi.fn(),
+      listReminders: vi.fn(() => [sampleReminder]),
+      cancelReminder: vi.fn(),
+    };
+
+    const router = new ThinRouter({ memory, supervisor, reminders });
+    const runCodeTool = router.createRouterTools().find((t) => t.name === "run_code");
+    expect(runCodeTool).toBeDefined();
+
+    const parseJson = (res: unknown): Record<string, unknown> => {
+      const text = (res as { content: Array<{ text: string }> }).content[0]?.text ?? "{}";
+      return JSON.parse(text) as Record<string, unknown>;
+    };
+
+    const keysRes = await runCodeTool?.execute(
+      "ptc-keys",
+      { code: "return Object.keys(tools).sort();" },
+      undefined,
+      undefined,
+      {} as never,
+    );
+    const keysPayload = parseJson(keysRes);
+    expect(keysPayload.ok).toBe(true);
+    const toolKeys = keysPayload.value as string[];
+    expect(toolKeys).toEqual([
+      "ledger_drilldown",
+      "ledger_failures",
+      "ledger_file_trails",
+      "ledger_search",
+      "memory_recall",
+      "obelisk_search",
+      "reminders_list",
+      "tasks_inspect",
+      "tasks_list",
+      "worktrees_list",
+    ]);
+    const forbidden = /(write|dispatch|cancel|merge|discard|set|log|create|delete|resume|message)/i;
+    expect(toolKeys.filter((k) => forbidden.test(k))).toEqual([]);
+
+    memory.l3.appendFailure({
+      taskId: "task-ptc-fail-1",
+      workerKind: "headless",
+      commandOrAction: "pnpm test",
+      exitCode: 1,
+      stderr: "Timeout connecting to upstream database",
+      resolution: "Retried after restart",
+    });
+    memory.l3.appendFileTrail({
+      taskId: "task-ptc-trail-1",
+      sessionId: "sess-ptc-1",
+      filePath: "packages/router/src/router.ts",
+      changeType: "modify",
+      diffSummary: "+42 -3",
+    });
+
+    const aggRes = await runCodeTool?.execute(
+      "ptc-agg",
+      {
+        code: `
+          const mem = await tools.memory_recall("*");
+          const sessions = await tools.ledger_search("", 5);
+          const rems = await tools.reminders_list();
+          const failures = await tools.ledger_failures("upstream", 5);
+          const trails = await tools.ledger_file_trails({ path: "router.ts", limit: 5 });
+          return {
+            project: mem.slots.find((s) => s.key === "project")?.value ?? null,
+            narrativeCount: mem.narratives.length,
+            sessionIds: sessions.map((s) => s.id),
+            reminderNames: rems.map((r) => r.name),
+            failureTaskIds: failures.map((f) => f.taskId),
+            trailPaths: trails.map((t) => t.filePath),
+          };
+        `,
+      },
+      undefined,
+      undefined,
+      {} as never,
+    );
+    const aggPayload = parseJson(aggRes);
+    expect(aggPayload.ok).toBe(true);
+    expect(aggPayload.toolCalls).toBe(5);
+    expect(aggPayload.value).toEqual({
+      project: "personal-agent",
+      narrativeCount: 1,
+      sessionIds: ["sess-ptc-1"],
+      reminderNames: ["standup"],
+      failureTaskIds: ["task-ptc-fail-1"],
+      trailPaths: ["packages/router/src/router.ts"],
+    });
+  });
+
+  it("detects retryable upstream errors accurately and excludes non-retryable errors", () => {
+    expect(isRetryableUpstreamError(Object.assign(new Error("boom"), { status: 503 }))).toBe(true);
+    expect(isRetryableUpstreamError(Object.assign(new Error("boom"), { status: 429 }))).toBe(true);
+    expect(isRetryableUpstreamError(Object.assign(new Error("boom"), { statusCode: 502 }))).toBe(
+      true,
+    );
+    expect(
+      isRetryableUpstreamError(Object.assign(new Error("boom"), { response: { status: 504 } })),
+    ).toBe(true);
+    expect(isRetryableUpstreamError(new Error("UNAVAILABLE: model overloaded"))).toBe(true);
+    expect(isRetryableUpstreamError(new Error("high demand right now"))).toBe(true);
+    expect(isRetryableUpstreamError(new Error("Rate limit exceeded"))).toBe(true);
+    expect(isRetryableUpstreamError(new Error("RESOURCE_EXHAUSTED"))).toBe(true);
+    expect(isRetryableUpstreamError(new Error("Request timeout after 30s"))).toBe(true);
+    expect(isRetryableUpstreamError(Object.assign(new Error("net"), { code: "ETIMEDOUT" }))).toBe(
+      true,
+    );
+    expect(isRetryableUpstreamError(Object.assign(new Error("net"), { code: "ECONNRESET" }))).toBe(
+      true,
+    );
+
+    expect(isRetryableUpstreamError(Object.assign(new Error("bad req"), { status: 400 }))).toBe(
+      false,
+    );
+    expect(isRetryableUpstreamError(new Error("Invalid parameter: temperature"))).toBe(false);
+    const abortErr = new Error("Request aborted");
+    abortErr.name = "AbortError";
+    expect(isRetryableUpstreamError(abortErr)).toBe(false);
+  });
+
+  it("resolves fallback models via auto-derivation and explicit PA_FALLBACK_MODELS override", () => {
+    const authStorage = AuthStorage.inMemory();
+    const modelRegistry = ModelRegistry.inMemory(authStorage);
+    registerDeepSeekV41Flash(modelRegistry);
+    registerGoogleGeminiModels(modelRegistry);
+
+    const helium = modelRegistry.find("google", DEFAULT_GOOGLE_HELIUM_MODEL_ID);
+    const hydrogen = modelRegistry.find("google", "gemini-4-hydrogen");
+    const deepseekFlash = modelRegistry.find("deepseek", "deepseek-flash");
+
+    // Auto-derive from google/gemini-4-helium with both keys
+    expect(
+      resolveRouterFallbackModels(modelRegistry, helium, {
+        GEMINI_API_KEY: "AIza-test",
+        DEEPSEEK_API_KEY: "sk-test",
+      }).map((m) => `${m.provider}/${m.id}`),
+    ).toEqual(["google/gemini-4-hydrogen", "deepseek/deepseek-flash"]);
+
+    // Auto-derive from google/gemini-4-helium with only GEMINI_API_KEY
+    expect(
+      resolveRouterFallbackModels(modelRegistry, helium, {
+        GEMINI_API_KEY: "AIza-test",
+      }).map((m) => `${m.provider}/${m.id}`),
+    ).toEqual(["google/gemini-4-hydrogen"]);
+
+    // Auto-derive from another google/* model -> deepseek/deepseek-flash
+    expect(
+      resolveRouterFallbackModels(modelRegistry, hydrogen, {
+        GEMINI_API_KEY: "AIza-test",
+        DEEPSEEK_API_KEY: "sk-test",
+      }).map((m) => `${m.provider}/${m.id}`),
+    ).toEqual(["deepseek/deepseek-flash"]);
+
+    // Auto-derive from deepseek/* -> google/gemini-4-helium
+    expect(
+      resolveRouterFallbackModels(modelRegistry, deepseekFlash, {
+        GEMINI_API_KEY: "AIza-test",
+        DEEPSEEK_API_KEY: "sk-test",
+      }).map((m) => `${m.provider}/${m.id}`),
+    ).toEqual([`google/${DEFAULT_GOOGLE_HELIUM_MODEL_ID}`]);
+
+    // Explicit override with duplicates, primary, invalid, and missing entries
+    expect(
+      resolveRouterFallbackModels(modelRegistry, helium, {
+        PA_FALLBACK_MODELS:
+          "google/gemini-4-helium, deepseek/deepseek-flash, bad-entry, google/nonexistent, deepseek/deepseek-flash, google/gemini-4-hydrogen",
+      }).map((m) => `${m.provider}/${m.id}`),
+    ).toEqual(["deepseek/deepseek-flash", "google/gemini-4-hydrogen"]);
+  });
+
+  it("falls back on retryable upstream errors in PiRouterModelBackend.runTurn and restores primary model", async () => {
+    const authStorage = AuthStorage.inMemory();
+    const modelRegistry = ModelRegistry.inMemory(authStorage);
+    registerDeepSeekV41Flash(modelRegistry);
+    registerGoogleGeminiModels(modelRegistry);
+
+    const primary = modelRegistry.find("google", DEFAULT_GOOGLE_HELIUM_MODEL_ID);
+    const fb1 = modelRegistry.find("google", "gemini-4-hydrogen");
+    const fb2 = modelRegistry.find("deepseek", "deepseek-flash");
+    if (!primary || !fb1 || !fb2) {
+      throw new Error("Expected registered fallback models");
+    }
+
+    let currentModel = primary;
+    const setModelCalls: string[] = [];
+    const promptModels: string[] = [];
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+
+    try {
+      const fakeSession = {
+        getActiveToolNames: () => [],
+        setActiveToolsByName: () => {},
+        setModel: async (m: typeof primary) => {
+          currentModel = m;
+          setModelCalls.push(`${m.provider}/${m.id}`);
+        },
+        prompt: async () => {
+          promptModels.push(`${currentModel.provider}/${currentModel.id}`);
+          if (currentModel === primary) {
+            throw Object.assign(new Error("503 UNAVAILABLE key=sk-secret1234567890"), {
+              status: 503,
+            });
+          }
+          if (currentModel === fb1) {
+            throw Object.assign(new Error("429 RESOURCE_EXHAUSTED"), { status: 429 });
+          }
+        },
+        getLastAssistantText: () => "ok-from-fb2",
+        dispose: () => {},
+      };
+
+      const backend = new PiRouterModelBackend({ memory, authStorage });
+      Object.assign(backend, {
+        activeSession: fakeSession,
+        primaryModel: primary,
+        fallbackModels: [fb1, fb2],
+      });
+
+      const res = await backend.runTurn({
+        userMessage: "hello",
+        systemPrompt: "sys",
+        systemPromptPrefix: "pre",
+        tools: [],
+        memory,
+      });
+
+      expect(res.text).toBe("ok-from-fb2");
+      expect(promptModels).toEqual([
+        `google/${DEFAULT_GOOGLE_HELIUM_MODEL_ID}`,
+        "google/gemini-4-hydrogen",
+        "deepseek/deepseek-flash",
+      ]);
+      expect(setModelCalls).toEqual([
+        "google/gemini-4-hydrogen",
+        "deepseek/deepseek-flash",
+        `google/${DEFAULT_GOOGLE_HELIUM_MODEL_ID}`,
+      ]);
+      expect(warnSpy).toHaveBeenCalledTimes(2);
+      const allWarnings = warnSpy.mock.calls.map((c) => String(c[0])).join("\n");
+      expect(allWarnings).not.toContain("sk-secret1234567890");
+      expect(allWarnings).toContain("[REDACTED]");
+
+      // Non-retryable error throws immediately without fallback
+      setModelCalls.length = 0;
+      promptModels.length = 0;
+      fakeSession.prompt = async () => {
+        promptModels.push(`${currentModel.provider}/${currentModel.id}`);
+        throw Object.assign(new Error("400 Invalid request"), { status: 400 });
+      };
+      await expect(
+        backend.runTurn({
+          userMessage: "bad",
+          systemPrompt: "sys",
+          systemPromptPrefix: "pre",
+          tools: [],
+          memory,
+        }),
+      ).rejects.toThrow("400 Invalid request");
+      expect(setModelCalls).toEqual([]);
+      expect(promptModels).toEqual([`google/${DEFAULT_GOOGLE_HELIUM_MODEL_ID}`]);
+
+      // Missing setModel rethrows cleanly
+      const noSetModelSession = {
+        getActiveToolNames: () => [],
+        setActiveToolsByName: () => {},
+        prompt: async () => {
+          throw Object.assign(new Error("503 overloaded"), { status: 503 });
+        },
+        getLastAssistantText: () => "",
+        dispose: () => {},
+      };
+      Object.assign(backend, { activeSession: noSetModelSession });
+      await expect(
+        backend.runTurn({
+          userMessage: "no-set-model",
+          systemPrompt: "sys",
+          systemPromptPrefix: "pre",
+          tools: [],
+          memory,
+        }),
+      ).rejects.toThrow("503 overloaded");
+    } finally {
+      warnSpy.mockRestore();
+    }
+  });
+
+  it("surfaces rich Dreaming diff & approval card when alwaysSurfaceDreamCard is true", async () => {
+    const n1 = memory.l1.narratives.append("Old note 1", ["old"], 0.1);
+    const n2 = memory.l1.narratives.append("Old note 2", ["old"], 0.1);
+
+    const emittedCards: LayeredCard[] = [];
+    const router = new ThinRouter({
+      memory,
+      supervisor,
+      alwaysSurfaceDreamCard: true,
+      onCard: (card) => emittedCards.push(card),
+    });
+
+    const dreamRun = await memory.dream.run({
+      triggerMode: "manual",
+      force: true,
+      generator: async () => ({
+        upsertSlots: [{ key: "editor", value: "neovim", reason: "user preference" }],
+        deleteSlots: ["obsolete.slot"],
+        upsertTopics: [
+          {
+            slug: "router-hardening",
+            title: "Router Hardening",
+            summary: "Fallback chain and PTC L3 bindings",
+            synonyms: ["hardening"],
+            ledgerRefs: [],
+            weight: 1,
+          },
+        ],
+        archiveTopics: ["old-topic"],
+        pruneNarrativeIds: [n1.id, n2.id],
+        l0Proposals: [
+          {
+            targetFile: "profile.md",
+            rationale: "Confirmed preference",
+            proposedAddition: "Editor: neovim",
+          },
+          {
+            targetFile: "rules.md",
+            rationale: "Safety rule",
+            proposedAddition: "Always run biome check",
+          },
+        ],
+      }),
+    });
+
+    const pending = memory.dream.listPendingL0Proposals();
+    expect(pending).toHaveLength(2);
+    const [p1, p2] = pending;
+    if (!p1 || !p2) {
+      throw new Error("Expected two pending L0 proposals");
+    }
+
+    const notify = router.notifyDreamCompleted(dreamRun);
+    expect(notify.shouldSurface).toBe(true);
+    expect(emittedCards).toHaveLength(1);
+    const card = notify.card;
+    if (!card) {
+      throw new Error("Expected emitted dream card");
+    }
+    expect(card.title).toBe("Dreaming 审批 · 待确认 2 条 L0 提议");
+    expect(card.body).toContain("➕ 加入 / 更新：");
+    expect(card.body).toContain("editor = neovim");
+    expect(card.body).toContain("Router Hardening");
+    expect(card.body).toContain("Editor: neovim");
+    expect(card.body).toContain("➖ 减少 / 清理：");
+    expect(card.body).toContain("obsolete.slot");
+    expect(card.body).toContain("old-topic");
+    expect(card.body).toContain("清理 narrative (2 条)");
+    expect(card.body).toContain(n1.id.slice(0, 8));
+    expect(card.actions?.map((a) => a.command)).toEqual([
+      `/dream approve ${p1.id}`,
+      `/dream reject ${p1.id}`,
+      `/dream approve ${p2.id}`,
+      `/dream reject ${p2.id}`,
+      "/dream rollback",
+      "/dream diff",
+    ]);
+
+    // Empty completed run still surfaces when alwaysSurfaceDreamCard: true
+    const emptyCard = formatDreamApprovalCard({
+      record: {
+        id: "dream-empty-1",
+        runDate: "2026-12-23",
+        triggerMode: "manual",
+        status: "completed",
+        startedAt: new Date().toISOString(),
+      },
+      latestDiff: null,
+      pendingProposals: [],
+    });
+    expect(emptyCard.title).toBe("Dreaming 记忆整理报告");
+    expect(emptyCard.body).toContain("本次无新增或删减项。");
+    expect(emptyCard.actions?.map((a) => a.command)).toEqual(["/dream diff"]);
   });
 });

@@ -6,7 +6,11 @@ import {
 } from "@mariozechner/pi-coding-agent";
 import { assertSafeDreamPatch, type DreamInputBundle, type DreamPatchGenerator } from "@pa/memory";
 import { type DreamPatch, DreamPatchSchema } from "@pa/protocol";
-import { registerDeepSeekV41Flash, resolveRouterModelConfig } from "./router.js";
+import {
+  registerDeepSeekV41Flash,
+  registerGoogleGeminiModels,
+  resolveRouterModelConfig,
+} from "./router.js";
 
 export interface DeepSeekDreamPatchGeneratorOptions {
   cwd?: string;
@@ -170,6 +174,7 @@ export function createDeepSeekDreamPatchGenerator(
     const authStorage = options.authStorage ?? AuthStorage.create();
     const modelRegistry = ModelRegistry.create(authStorage);
     registerDeepSeekV41Flash(modelRegistry);
+    registerGoogleGeminiModels(modelRegistry);
     const { model } = resolveRouterModelConfig(modelRegistry, options.env);
 
     const { session } = await createAgentSession({

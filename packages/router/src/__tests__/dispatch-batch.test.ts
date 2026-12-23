@@ -46,7 +46,10 @@ describe("dispatch_batch, wave callbacks, and Bug 4", () => {
       dbPath: path.join(tmpDir, "memory.db"),
       l0Dir,
     });
-    socketPath = path.join("/tmp", `pa-rtr-b-${process.pid}-${Date.now().toString(36)}.sock`);
+    socketPath = path.join(
+      process.env.PA_TEST_SOCKET_DIR ?? "/tmp",
+      `pa-rtr-b-${process.pid}-${Date.now().toString(36)}.sock`,
+    );
     supervisor = new TaskSupervisor({ socketPath });
     await supervisor.start();
   });
