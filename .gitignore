@@ -9,3 +9,5 @@ data/
 *.db-shm
 *.db-wal
 *.sock
+.pa-tmp-*/
+.test-tmp/
