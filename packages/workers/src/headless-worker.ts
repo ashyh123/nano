@@ -14,7 +14,7 @@ import { defaultExec, type ExecFn } from "./sedna-runner.js";
 
 const DEFAULT_TIMEOUT_MS = 120_000;
 const EXEC_FILE_MAX_BUFFER_BYTES = 10 * 1024 * 1024;
-const EVIDENCE_MAX_CHARS = 1200;
+const EVIDENCE_MAX_CHARS = 16_000;
 
 export interface HeadlessWorkerOptions {
   exec?: ExecFn;
@@ -342,7 +342,11 @@ export class HeadlessWorker implements WorkerRunner {
           : `Headless command failed (exit ${runResult.exitCode}): ${spec.goal}`;
 
     const captureMeta = capture.getMeta();
-    const previewEvidence = capture.getPreview(EVIDENCE_MAX_CHARS).trimEnd();
+    const evidenceBudgetChars =
+      !captureMeta.spilled && captureMeta.totalBytes <= DEFAULT_SPILL_THRESHOLD_BYTES
+        ? captureMeta.totalChars
+        : EVIDENCE_MAX_CHARS;
+    const previewEvidence = capture.getPreview(evidenceBudgetChars).trimEnd();
     const evidence =
       previewEvidence ||
       (passed ? "Command exited with code 0" : `Command exited with code ${runResult.exitCode}`);

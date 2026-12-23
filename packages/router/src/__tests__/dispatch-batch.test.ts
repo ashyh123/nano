@@ -338,7 +338,7 @@ describe("dispatch_batch, wave callbacks, and Bug 4", () => {
     });
   });
 
-  it("enforces 16KB UTF-8 hard cap safely on CJK text, sorts by waveIndex, and gives failed tasks 1.5x weight", () => {
+  it("enforces 64KB UTF-8 hard cap safely on CJK text, sorts by waveIndex, and gives failed tasks 1.5x weight", () => {
     const decoder = new TextDecoder("utf-8", { fatal: true });
 
     // 1. waveMeta header + waveIndex sorting
@@ -367,7 +367,7 @@ describe("dispatch_batch, wave callbacks, and Bug 4", () => {
     expect(idx0).toBeLessThan(idx1);
     expect(idx1).toBeLessThan(idx2);
 
-    // 2. 16KB UTF-8 hard cap with multibyte Chinese + emoji
+    // 2. 64KB UTF-8 hard cap with multibyte Chinese + emoji
     const hugeUpdates: WorkerCompletionUpdate[] = Array.from({ length: 8 }, (_, idx) => ({
       taskId: `cjk-${idx}`,
       workerKind: "pi",
@@ -408,17 +408,17 @@ describe("dispatch_batch, wave callbacks, and Bug 4", () => {
         workerKind: "pi",
         outcome: "failed",
         summary: "CRITICAL_SUMMARY_TOKEN",
-        evidence: "E".repeat(1600),
+        evidence: "E".repeat(6000),
         stderr: "STDERR_KEEP_TOKEN",
         fileTrails: [{ path: "src/keep.ts", changeType: "modify" }],
         artifacts: ["artifact-keep.txt"],
       },
-      ...Array.from({ length: 18 }, (_, idx) => ({
+      ...Array.from({ length: 24 }, (_, idx) => ({
         taskId: `ord-pad-${idx}`,
         workerKind: "pi" as const,
         outcome: "completed" as const,
-        summary: `PAD_SUM_${idx}_${"甲".repeat(300)}`,
-        evidence: `PAD_EVI_${idx}_${"乙".repeat(500)}`,
+        summary: `PAD_SUM_${idx}_${"甲".repeat(500)}`,
+        evidence: `PAD_EVI_${idx}_${"乙".repeat(800)}`,
       })),
     ];
     const degraded = formatWorkerCompletionPrompt(orderTestUpdates);
@@ -429,7 +429,7 @@ describe("dispatch_batch, wave callbacks, and Bug 4", () => {
     expect(degraded).toContain("STDERR_KEEP_TOKEN");
     expect(degraded).toContain("src/keep.ts");
     expect(degraded).toContain("artifact-keep.txt");
-    expect(degraded).not.toContain("E".repeat(1600));
+    expect(degraded).not.toContain("E".repeat(6000));
 
     // 4. Failed task gets 1.5x remaining byte budget compared to completed task
     const weightPrompt = formatWorkerCompletionPrompt([
@@ -437,14 +437,14 @@ describe("dispatch_batch, wave callbacks, and Bug 4", () => {
         taskId: "w-ok",
         workerKind: "pi",
         outcome: "completed",
-        summary: "成".repeat(6000),
+        summary: "成".repeat(16_000),
         waveIndex: 0,
       },
       {
         taskId: "w-fail",
         workerKind: "pi",
         outcome: "failed",
-        summary: "败".repeat(6000),
+        summary: "败".repeat(16_000),
         waveIndex: 1,
       },
     ]);

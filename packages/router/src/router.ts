@@ -1661,9 +1661,8 @@ export const WORKER_CALLBACK_TOOL_NAMES: ReadonlySet<string> = new Set([
   "worktree",
 ]);
 
-export const WORKER_CALLBACK_PROMPT_MAX_BYTES = 16_384;
-const WORKER_CALLBACK_EVIDENCE_MAX_CHARS = 1600;
-const WORKER_CALLBACK_STDERR_MAX_CHARS = 600;
+export const WORKER_CALLBACK_PROMPT_MAX_BYTES = 65_536;
+export const WORKER_CALLBACK_STDERR_MAX_CHARS = 4_000;
 const WORKER_CALLBACK_MAX_FILE_TRAILS = 10;
 const WORKER_CALLBACK_MAX_ARTIFACTS = 5;
 const LIST_WORKTREES_MAX_ITEMS = 20;
@@ -1863,12 +1862,12 @@ function truncateUtf8Safe(text: string, maxBytes: number, ellipsis = "…"): str
   return `${out}${ellipsis}`;
 }
 
-function capCallbackText(text: string, maxChars: number): string {
+function capCallbackText(text: string, maxChars: number): { text: string; truncated: boolean } {
   const trimmed = text.trim();
   if (trimmed.length <= maxChars) {
-    return trimmed;
+    return { text: trimmed, truncated: false };
   }
-  return truncateMiddle(trimmed, maxChars);
+  return { text: truncateMiddle(trimmed, maxChars), truncated: true };
 }
 
 /**
@@ -2027,15 +2026,15 @@ function createInitialCallbackBlockState(
   u: WorkerCompletionUpdate,
   compactHeader: boolean,
 ): CallbackBlockRenderState {
+  const trimmedEvidence = u.evidence?.trim();
+  const cappedStderr =
+    u.outcome === "failed" && u.stderr?.trim()
+      ? capCallbackText(u.stderr, WORKER_CALLBACK_STDERR_MAX_CHARS)
+      : undefined;
   return {
     summaryText: u.summary.trim() || u.outcome,
-    evidenceText: u.evidence?.trim()
-      ? capCallbackText(u.evidence, WORKER_CALLBACK_EVIDENCE_MAX_CHARS)
-      : undefined,
-    stderrText:
-      u.outcome === "failed" && u.stderr?.trim()
-        ? capCallbackText(u.stderr, WORKER_CALLBACK_STDERR_MAX_CHARS)
-        : undefined,
+    evidenceText: trimmedEvidence && trimmedEvidence.length > 0 ? trimmedEvidence : undefined,
+    stderrText: cappedStderr?.text,
     fileTrailCount: u.fileTrails
       ? Math.min(u.fileTrails.length, WORKER_CALLBACK_MAX_FILE_TRAILS)
       : 0,
@@ -2047,7 +2046,7 @@ function createInitialCallbackBlockState(
     ),
     includeNextActions: Boolean(u.nextActions && u.nextActions.length > 0),
     compactHeader,
-    droppedNotice: false,
+    droppedNotice: Boolean(cappedStderr?.truncated),
   };
 }
 
@@ -2064,11 +2063,23 @@ function shrinkFieldToFit(
   }
   const withoutField = { ...state, [field]: field === "summaryText" ? "" : undefined };
   const baseBytes = utf8Bytes(renderCallbackTaskBlock(u, idx, withoutField));
-  const available = budget - baseBytes;
+  const fieldLabelBytes =
+    field === "evidenceText"
+      ? utf8Bytes("\n- Evidence:\n")
+      : field === "stderrText"
+        ? utf8Bytes("\n- Stderr:\n")
+        : 0;
+  const available = budget - baseBytes - fieldLabelBytes;
   if (available <= 0) {
     return false;
   }
-  const candidate = truncateUtf8Safe(original, available);
+  if ((field === "evidenceText" || field === "stderrText") && available < 16) {
+    return false;
+  }
+  const candidate =
+    field === "evidenceText" || field === "stderrText"
+      ? truncateMiddle(original, { maxChars: available, maxBytes: available })
+      : truncateUtf8Safe(original, available);
   if (candidate.length === 0) {
     return false;
   }
@@ -2221,10 +2232,11 @@ export function formatWorkerCompletionPrompt(
   const primaryRef = orderedUpdates[0]?.taskId
     ? formatAgentRef(orderedUpdates[0].taskId)
     : "agent://<taskId>";
+  const budgetKb = Math.round(WORKER_CALLBACK_PROMPT_MAX_BYTES / 1024);
   const truncationNotice =
     orderedUpdates.length === 1
-      ? `[提示：回调总内容超过 16KB 预算，部分详情已按优先级裁剪；如需查看完整内容请调用 inspect_worker("${primaryRef}") 下钻。]`
-      : `[提示：回调总内容超过 16KB 预算，部分详情已按优先级裁剪；如需查看完整内容请调用 inspect_worker("${primaryRef}") 等按 taskId 下钻。]`;
+      ? `[提示：回调总内容超过 ${budgetKb}KB 预算，部分详情已按优先级裁剪；如需查看完整内容请调用 inspect_worker("${primaryRef}") 下钻。]`
+      : `[提示：回调总内容超过 ${budgetKb}KB 预算，部分详情已按优先级裁剪；如需查看完整内容请调用 inspect_worker("${primaryRef}") 等按 taskId 下钻。]`;
   const skeletons = orderedUpdates.map((u, idx) => formatCallbackSkeletonLine(u, idx));
   const skeletonBytes = skeletons.map((s) => utf8Bytes(s));
   const totalSkeletonBytes = skeletonBytes.reduce((sum, n) => sum + n, 0);

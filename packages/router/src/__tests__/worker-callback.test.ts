@@ -11,6 +11,8 @@ import {
   type RouterModelBackend,
   type RouterTurnContext,
   ThinRouter,
+  WORKER_CALLBACK_PROMPT_MAX_BYTES,
+  WORKER_CALLBACK_STDERR_MAX_CHARS,
   type WorkerCompletionUpdate,
 } from "../index.js";
 
@@ -338,7 +340,7 @@ describe("ThinRouter.handleWorkerCompletion", () => {
     expect(result?.cards[1]?.provenance.length).toBeGreaterThan(0);
   });
 
-  it("batches multiple worker completions into one synthesized reply and caps oversized fields", async () => {
+  it("batches multiple worker completions into one synthesized reply, preserves long evidence, and caps oversized stderr with drilldown hint", async () => {
     let capturedPrompt = "";
     const backend: RouterModelBackend = {
       async runTurn(ctx) {
@@ -348,8 +350,8 @@ describe("ThinRouter.handleWorkerCompletion", () => {
     };
 
     const router = new ThinRouter({ memory, backend });
-    const longEvidence = `HEAD_EVIDENCE_START\n${"E".repeat(2000)}\nTAIL_EVIDENCE_END`;
-    const longStderr = `HEAD_STDERR_START\n${"S".repeat(900)}\nTAIL_STDERR_END`;
+    const longEvidence = `HEAD_EVIDENCE_START\n${"E".repeat(2500)}\nMIDDLE_EVIDENCE_BODY\n${"E".repeat(2500)}\nTAIL_EVIDENCE_END`;
+    const longStderr = `HEAD_STDERR_START\n${"S".repeat(WORKER_CALLBACK_STDERR_MAX_CHARS + 1200)}\nTAIL_STDERR_END`;
     const updates: WorkerCompletionUpdate[] = [
       {
         taskId: "task-batch-1",
@@ -387,13 +389,74 @@ describe("ThinRouter.handleWorkerCompletion", () => {
     expect(capturedPrompt).toContain("(+2 more)");
     expect(capturedPrompt).toContain("Retry failed suite");
     expect(capturedPrompt).not.toContain("should-not-appear-for-completed");
-    expect(capturedPrompt).not.toContain("E".repeat(1601));
+    // Full 5,000+ char evidence fits comfortably within the 64KB callback budget without middle truncation
+    expect(capturedPrompt).toContain(longEvidence);
     expect(capturedPrompt).toContain("HEAD_EVIDENCE_START");
+    expect(capturedPrompt).toContain("MIDDLE_EVIDENCE_BODY");
     expect(capturedPrompt).toContain("TAIL_EVIDENCE_END");
-    expect(capturedPrompt).toContain("omitted");
-    expect(capturedPrompt).not.toContain("S".repeat(601));
+    // Oversized failed-task stderr is middle-truncated with explicit inspect_worker drilldown notice
+    expect(capturedPrompt).not.toContain("S".repeat(WORKER_CALLBACK_STDERR_MAX_CHARS + 1));
     expect(capturedPrompt).toContain("HEAD_STDERR_START");
     expect(capturedPrompt).toContain("TAIL_STDERR_END");
+    expect(capturedPrompt).toContain("omitted");
+    expect(capturedPrompt).toContain('inspect_worker("agent://task-batch-2")');
+  });
+
+  it("preserves full long Chinese article summary and evidence without silent middle truncation within budget", () => {
+    const sections = Array.from(
+      { length: 20 },
+      (_, idx) =>
+        `## 第 ${idx + 1} 节\n这是文章深度摘要的第 ${idx + 1} 段核心观点与事实论据，包含关键数据、背景脉络与结论推导。${"要点详情说明。".repeat(25)}`,
+    );
+    const fullReport = sections.join("\n\n");
+    expect(fullReport.length).toBeGreaterThan(4000);
+    expect(Buffer.byteLength(fullReport, "utf8")).toBeLessThan(WORKER_CALLBACK_PROMPT_MAX_BYTES);
+
+    const prompt = formatWorkerCompletionPrompt([
+      {
+        taskId: "task-article-1",
+        workerKind: "ego",
+        goal: "阅读并总结长文",
+        outcome: "completed",
+        summary: fullReport.slice(0, 240),
+        evidence: fullReport,
+      },
+    ]);
+
+    expect(prompt).toContain(fullReport);
+    expect(prompt).toContain("## 第 1 节");
+    expect(prompt).toContain("## 第 10 节");
+    expect(prompt).toContain("## 第 20 节");
+    expect(prompt).not.toContain("omitted");
+    expect(prompt).not.toContain("已裁剪部分详情");
+  });
+
+  it("middle-truncates oversized evidence to fill remaining budget and emits inspect_worker notices when exceeding 64KB", () => {
+    const hugeEvidence = `HEAD_EVIDENCE_START\n${"line-payload-0123456789\n".repeat(3500)}TAIL_EVIDENCE_END`;
+    expect(Buffer.byteLength(hugeEvidence, "utf8")).toBeGreaterThan(
+      WORKER_CALLBACK_PROMPT_MAX_BYTES,
+    );
+
+    const prompt = formatWorkerCompletionPrompt([
+      {
+        taskId: "task-huge-evidence",
+        workerKind: "pi",
+        goal: "Generate very large report",
+        outcome: "completed",
+        summary: "Large report completed",
+        evidence: hugeEvidence,
+      },
+    ]);
+
+    const byteLen = Buffer.byteLength(prompt, "utf8");
+    expect(byteLen).toBeLessThanOrEqual(WORKER_CALLBACK_PROMPT_MAX_BYTES);
+    // Uses remaining budget rather than dropping evidence completely
+    expect(byteLen).toBeGreaterThan(WORKER_CALLBACK_PROMPT_MAX_BYTES - 4096);
+    expect(prompt).toContain("HEAD_EVIDENCE_START");
+    expect(prompt).toContain("TAIL_EVIDENCE_END");
+    expect(prompt).toContain("omitted");
+    expect(prompt).toContain('inspect_worker("agent://task-huge-evidence")');
+    expect(prompt).toContain("64KB 预算");
   });
 
   it("records a failed routing entry when callback backend throws", async () => {
@@ -632,7 +695,7 @@ describe("ThinRouter.handleWorkerCompletion", () => {
         taskId: "task-big-1",
         workerKind: "pi",
         outcome: "completed",
-        summary: "x".repeat(20_000),
+        summary: "x".repeat(WORKER_CALLBACK_PROMPT_MAX_BYTES + 4_000),
       },
     ]);
     expect(prompt).toContain('inspect_worker("agent://task-big-1")');

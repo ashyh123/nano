@@ -236,4 +236,62 @@ describe("HeadlessWorker with OutputCapture", () => {
       expect(grepRes.meta?.matchCount).toBe(1);
     }
   });
+
+  it("preserves full output in evidence without middle omission when output stays below 32KB spill threshold", async () => {
+    const artifactDir = makeTempDir("pa-headless-full-");
+    const controller = new AbortController();
+
+    const ctx: WorkerContext = {
+      taskId: "hl-medium-report",
+      emitState: () => {},
+      emitBlock: () => {},
+      emitProgress: () => {},
+      waitForResume: async () => undefined,
+      askRouter: async () => "",
+      onSteeringMessage: () => {},
+      registerInspector: () => {},
+      signal: controller.signal,
+      artifactDir,
+    };
+
+    const worker = new HeadlessWorker({
+      exec: async () => ({ exitCode: 0, stdout: "false\n", stderr: "" }),
+      artifactDir,
+    });
+
+    const script = [
+      "console.log('SECTION_1_START');",
+      "for (let i = 2; i <= 80; i++) {",
+      "  if (i === 40) console.log('SECTION_MIDDLE_KEY_FINDING');",
+      "  else console.log('summary-line-' + i + '-' + 'x'.repeat(60));",
+      "}",
+      "console.log('SECTION_FINAL_CONCLUSION');",
+    ].join(" ");
+
+    const receipt = await worker.execute(
+      {
+        taskId: "hl-medium-report",
+        workerKind: "headless",
+        goal: "Generate ~6KB report stdout",
+        instructions: "ignored",
+        cwd: os.tmpdir(),
+        metadata: {
+          command: process.execPath,
+          args: ["-e", script],
+        },
+      },
+      ctx,
+    );
+
+    expect(receipt.status).toBe("completed");
+    expect(receipt.verification.passed).toBe(true);
+    expect(receipt.verification.evidence.length).toBeGreaterThan(4000);
+    expect(receipt.verification.evidence).toContain("SECTION_1_START");
+    expect(receipt.verification.evidence).toContain("SECTION_MIDDLE_KEY_FINDING");
+    expect(receipt.verification.evidence).toContain("SECTION_FINAL_CONCLUSION");
+    expect(receipt.verification.evidence).not.toContain("omitted");
+    expect(
+      receipt.artifacts.find((a) => a.description.startsWith("worker_output:")),
+    ).toBeUndefined();
+  });
 });
