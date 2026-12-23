@@ -9,8 +9,11 @@ import {
   DEFAULT_ROUTER_RUNTIME_SKELETON,
   formatWorkerCompletionPrompt,
   type RouterModelBackend,
+  TASK_BODY_MAX_CHARS,
   ThinRouter,
   WORKER_CALLBACK_PROMPT_MAX_BYTES,
+  WORKER_COMPLETION_BATCH_MAX_CHARS,
+  WORKER_COMPLETION_BATCH_PER_TASK_MAX_CHARS,
   type WorkerCompletionUpdate,
 } from "../router.js";
 
@@ -534,11 +537,12 @@ describe("dispatch_batch, wave callbacks, and Bug 4", () => {
     expect(seenMessages[1]).not.toContain("late old exit");
   });
 
-  it("relaxes renderWorkerCompletionReport truncation cap for multi-task batches while keeping 240 chars for single task (Bug 4)", async () => {
-    const singleReply = "单".repeat(400);
-    const threeReply = "多".repeat(1200);
-    const tenReply = "十".repeat(2500);
-    let nextReply = singleReply;
+  it("preserves long single-task reports and scales renderWorkerCompletionReport cap for multi-task batches", async () => {
+    const normalSingleReply = "长摘要正文内容。".repeat(550); // 4,400 chars
+    const oversizedSingleReply = "单".repeat(TASK_BODY_MAX_CHARS + 500);
+    const threeReply = "多".repeat(WORKER_COMPLETION_BATCH_PER_TASK_MAX_CHARS * 3 + 500);
+    const tenReply = "十".repeat(WORKER_COMPLETION_BATCH_MAX_CHARS + 500);
+    let nextReply = normalSingleReply;
 
     const router = new ThinRouter({
       memory,
@@ -550,16 +554,25 @@ describe("dispatch_batch, wave callbacks, and Bug 4", () => {
       },
     });
 
-    // 1. Single task strictly capped at 240 chars
-    nextReply = singleReply;
+    // 1. Normal long single-task summary (4,000+ chars) is preserved intact without truncation
+    nextReply = normalSingleReply;
+    const normalSingleRes = await router.handleWorkerCompletion([
+      { taskId: "s-0", workerKind: "pi", outcome: "completed", summary: "ok" },
+    ]);
+    const normalSingleBodyLine = normalSingleRes?.reply.split("\n")[2] ?? "";
+    expect(normalSingleBodyLine).toBe(normalSingleReply);
+    expect(normalSingleBodyLine.endsWith("…")).toBe(false);
+
+    // 2. Oversized single-task report is capped at TASK_BODY_MAX_CHARS (8,000 chars)
+    nextReply = oversizedSingleReply;
     const singleRes = await router.handleWorkerCompletion([
       { taskId: "s-1", workerKind: "pi", outcome: "completed", summary: "ok" },
     ]);
     const singleBodyLine = singleRes?.reply.split("\n")[2] ?? "";
-    expect(singleBodyLine.length).toBe(240);
+    expect(singleBodyLine.length).toBe(TASK_BODY_MAX_CHARS);
     expect(singleBodyLine.endsWith("…")).toBe(true);
 
-    // 2. Three tasks relaxed to min(2000, 300 * 3) = 900 chars
+    // 3. Three tasks capped at min(16,000, 4,000 * 3) = 12,000 chars
     nextReply = threeReply;
     const threeRes = await router.handleWorkerCompletion([
       { taskId: "m-1", workerKind: "pi", outcome: "completed", summary: "ok 1" },
@@ -567,10 +580,12 @@ describe("dispatch_batch, wave callbacks, and Bug 4", () => {
       { taskId: "m-3", workerKind: "pi", outcome: "completed", summary: "ok 3" },
     ]);
     const threeBodyLine = threeRes?.reply.split("\n")[2] ?? "";
-    expect(threeBodyLine.length).toBe(900);
+    expect(threeBodyLine.length).toBe(
+      Math.min(WORKER_COMPLETION_BATCH_MAX_CHARS, WORKER_COMPLETION_BATCH_PER_TASK_MAX_CHARS * 3),
+    );
     expect(threeBodyLine.endsWith("…")).toBe(true);
 
-    // 3. Ten tasks capped at min(2000, 300 * 10) = 2000 chars
+    // 4. Ten tasks capped at WORKER_COMPLETION_BATCH_MAX_CHARS (16,000 chars)
     nextReply = tenReply;
     const tenRes = await router.handleWorkerCompletion(
       Array.from({ length: 10 }, (_, idx) => ({
@@ -581,7 +596,7 @@ describe("dispatch_batch, wave callbacks, and Bug 4", () => {
       })),
     );
     const tenBodyLine = tenRes?.reply.split("\n")[2] ?? "";
-    expect(tenBodyLine.length).toBe(2000);
+    expect(tenBodyLine.length).toBe(WORKER_COMPLETION_BATCH_MAX_CHARS);
     expect(tenBodyLine.endsWith("…")).toBe(true);
   });
 

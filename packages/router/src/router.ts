@@ -1319,7 +1319,10 @@ function formatNeedInputBody(event: BlockEvent): string {
   return `${event.reason}${choicesText}\nReply: ${replyHint}`;
 }
 
-const TASK_BODY_MAX_CHARS = 240;
+export const TASK_BODY_MAX_CHARS = 8_000;
+export const WORKER_COMPLETION_BATCH_PER_TASK_MAX_CHARS = 4_000;
+export const WORKER_COMPLETION_BATCH_MAX_CHARS = 16_000;
+const PENDING_WORKER_UPDATE_MAX_CHARS = 2_000;
 
 /**
  * Minimum interval between two `inspect_worker` calls for the same taskId before
@@ -2785,7 +2788,9 @@ export class ThinRouter {
     this.calm.resetTask(taskId);
 
     const existingUpdateIdx = this.pendingWorkerUpdates.findIndex((u) => u.taskId === taskId);
-    const updateSummary = (finalReason ?? nextReason ?? outcome).trim().slice(0, 240);
+    const updateSummary = (finalReason ?? nextReason ?? outcome)
+      .trim()
+      .slice(0, PENDING_WORKER_UPDATE_MAX_CHARS);
     const updateEntry = {
       taskId,
       workerKind: workerKind ?? "unknown",
@@ -3865,7 +3870,10 @@ export class ThinRouter {
     const title = (
       this.completionReport.titleTemplate ?? DEFAULT_COMPLETION_REPORT_TITLE
     ).replaceAll("{taskId}", ids);
-    const maxChars = Math.min(2000, 300 * updates.length);
+    const maxChars = Math.min(
+      WORKER_COMPLETION_BATCH_MAX_CHARS,
+      WORKER_COMPLETION_BATCH_PER_TASK_MAX_CHARS * updates.length,
+    );
     const sections = [
       `完成时间：${formatBeijingTime(now, this.completionReport.timeZone)}`,
       truncateTaskBody(conclusion, maxChars),

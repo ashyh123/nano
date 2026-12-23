@@ -39,6 +39,7 @@ import {
   resolveRouterFallbackModels,
   resolveRouterModelConfig,
   serializeSessionEntries,
+  TASK_BODY_MAX_CHARS,
   ThinRouter,
   WORKER_CALLBACK_TOOL_NAMES,
 } from "./router.js";
@@ -314,14 +315,26 @@ describe("ThinRouter", () => {
     expect(withFiles.title).toBe("任务完成");
     expect(withFiles.body).toBe("实现功能，改动 2 个文件");
 
-    // long bodies are capped at 240 chars
+    // normal long reports (e.g. 4,000+ chars) are preserved without truncation
+    const normalLongSummary = "摘要正文要点。".repeat(600);
+    expect(normalLongSummary.length).toBeGreaterThan(4000);
+    const normalLongBody = presentTaskProgress({
+      status: "completed",
+      verification: { passed: true },
+      fileTrails: [],
+      summary: normalLongSummary,
+    });
+    expect(normalLongBody.body).toBe(normalLongSummary);
+
+    // oversized bodies are capped at TASK_BODY_MAX_CHARS
     const longBody = presentTaskProgress({
       status: "completed",
       verification: { passed: true },
       fileTrails: [],
-      summary: "x".repeat(500),
+      summary: "x".repeat(TASK_BODY_MAX_CHARS + 500),
     });
-    expect(longBody.body.length).toBeLessThanOrEqual(240);
+    expect(longBody.body.length).toBe(TASK_BODY_MAX_CHARS);
+    expect(longBody.body.endsWith("…")).toBe(true);
 
     // pi / sedna / herdr internal prefixes and boilerplate are stripped
     expect(
@@ -2930,6 +2943,15 @@ describe("P0 fixed templates (dispatch confirmation + completion report)", () =>
       summary: "Sedna task completed after handoff in session s-9",
     });
     expect(stripped.body).toContain("已完成");
+
+    const longArticleSummary = "这是一段完整文章深度总结的核心论点与结论。".repeat(220);
+    expect(longArticleSummary.length).toBeGreaterThan(4000);
+    const longReport = formatCompletionReport({
+      taskId: "task-long-1",
+      summary: longArticleSummary,
+    });
+    expect(longReport.body).toContain(longArticleSummary);
+    expect(longReport.body.endsWith("…")).toBe(false);
   });
 
   it("formats the dispatch confirmation with a fixed template and goal fallback", () => {
