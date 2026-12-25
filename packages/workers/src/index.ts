@@ -13,3 +13,4 @@ export * from "./sedna-runner.js";
 export * from "./sedna-worker.js";
 export * from "./telemetry.js";
 export * from "./tern-agent-worker.js";
+export * from "./worker-sandbox.js";

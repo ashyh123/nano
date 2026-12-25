@@ -20,6 +20,7 @@ import {
   sliceTailLines,
 } from "./pi-worker.js";
 import { defaultExec, type ExecFn } from "./sedna-runner.js";
+import { buildSanitizedWorkerEnv } from "./worker-sandbox.js";
 
 /** Default total wall-clock wait budget for a Tern agent session (30 minutes). */
 export const DEFAULT_TERN_WAIT_TIMEOUT_MS = 30 * 60 * 1000;
@@ -465,7 +466,7 @@ export class TernAgentWorker implements WorkerRunner {
       try {
         const spawned = this.spawnFn(executable, args, {
           cwd: workdir,
-          env: process.env,
+          env: buildSanitizedWorkerEnv(process.env, { stripLlmKeys: false }),
           stdio: ["pipe", "pipe", "pipe"],
         });
         child = spawned;

@@ -32,6 +32,7 @@ import {
 import { subscribeSessionProgress } from "./progress.js";
 import { defaultExec, type ExecFn } from "./sedna-runner.js";
 import { createSessionTelemetryCollector } from "./telemetry.js";
+import { checkSensitiveWritePath } from "./worker-sandbox.js";
 
 const MAX_OUTPUT_BUFFER_CHARS = 32_768;
 const DEFAULT_MAX_SUBMIT_RESULT_REMINDERS = 1;
@@ -264,6 +265,52 @@ function getAbortReasonMessage(signal: AbortSignal, fallback: string): string {
   return fallback;
 }
 
+function extractToolTargetPath(input: unknown): string | undefined {
+  if (typeof input !== "object" || input === null) {
+    return undefined;
+  }
+  if ("file_path" in input && typeof input.file_path === "string" && input.file_path.trim()) {
+    return input.file_path;
+  }
+  if ("path" in input && typeof input.path === "string" && input.path.trim()) {
+    return input.path;
+  }
+  return undefined;
+}
+
+export function createPiToolCallExtension(input: {
+  cwd: string;
+  bashToolEvaluator?: PiBashToolEvaluator;
+  onApprovalRequired?: PiSessionRunInput["onApprovalRequired"];
+  l0Dir?: string;
+}): ExtensionFactory {
+  const evaluateBash = input.bashToolEvaluator ?? evaluatePiBashToolCall;
+  return (pi) => {
+    pi.on("tool_call", async (event) => {
+      if (isToolCallEventType("bash", event)) {
+        return await evaluateBash(event.input.command, input.onApprovalRequired);
+      }
+      if (isToolCallEventType("write", event) || isToolCallEventType("edit", event)) {
+        const targetPath = extractToolTargetPath(event.input);
+        if (targetPath) {
+          const check = checkSensitiveWritePath(targetPath, {
+            workdir: input.cwd,
+            ...(input.l0Dir ? { l0Dir: input.l0Dir } : {}),
+          });
+          if (check.blocked) {
+            return {
+              block: true,
+              reason: check.reason ?? `Blocked sensitive write path: ${targetPath}`,
+            };
+          }
+        }
+        return undefined;
+      }
+      return undefined;
+    });
+  };
+}
+
 export async function defaultPiSessionRunner(
   input: PiSessionRunInput,
 ): Promise<PiSessionRunOutput> {
@@ -278,15 +325,11 @@ export async function defaultPiSessionRunner(
     };
   }
 
-  const evaluateBash = input.bashToolEvaluator ?? evaluatePiBashToolCall;
-  const approvalExtension: ExtensionFactory = (pi) => {
-    pi.on("tool_call", async (event) => {
-      if (isToolCallEventType("bash", event)) {
-        return await evaluateBash(event.input.command, input.onApprovalRequired);
-      }
-      return undefined;
-    });
-  };
+  const approvalExtension = createPiToolCallExtension({
+    cwd: input.cwd,
+    bashToolEvaluator: input.bashToolEvaluator,
+    onApprovalRequired: input.onApprovalRequired,
+  });
 
   const resourceLoader = new DefaultResourceLoader({
     cwd: input.cwd,

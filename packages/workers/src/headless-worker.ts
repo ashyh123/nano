@@ -11,6 +11,11 @@ import { DEFAULT_SPILL_THRESHOLD_BYTES, OutputCapture } from "./output-capture.j
 import { collectGitFileTrails } from "./pi-worker.js";
 import { createProgressBuffer, OUTPUT_FLUSH_CHARS } from "./progress.js";
 import { defaultExec, type ExecFn } from "./sedna-runner.js";
+import {
+  buildSanitizedWorkerEnv,
+  resolveWorkerSandboxMode,
+  wrapCommandWithSeatbelt,
+} from "./worker-sandbox.js";
 
 const DEFAULT_TIMEOUT_MS = 120_000;
 const SIGKILL_GRACE_MS = 3_000;
@@ -75,11 +80,16 @@ function runWithExecFile(
   }
 
   return new Promise((resolve) => {
+    const wrapped = wrapCommandWithSeatbelt(command, args, {
+      workdir: options.cwd,
+      mode: resolveWorkerSandboxMode(),
+    });
     const child = execFile(
-      command,
-      args,
+      wrapped.command,
+      wrapped.args,
       {
         cwd: options.cwd,
+        env: buildSanitizedWorkerEnv(process.env, { stripLlmKeys: true }),
         timeout: options.timeoutMs,
         signal: options.signal,
         maxBuffer: EXEC_FILE_MAX_BUFFER_BYTES,
@@ -148,11 +158,27 @@ function runWithShellSpawn(
     let aborted = false;
     let killTimer: ReturnType<typeof setTimeout> | undefined;
 
-    const child = spawn(command, {
-      cwd: options.cwd,
-      shell: true,
-      stdio: ["ignore", "pipe", "pipe"],
-    });
+    const mode = resolveWorkerSandboxMode();
+    const env = buildSanitizedWorkerEnv(process.env, { stripLlmKeys: true });
+    const wrapped =
+      mode === "seatbelt"
+        ? wrapCommandWithSeatbelt("/bin/sh", ["-c", command], {
+            workdir: options.cwd,
+            mode,
+          })
+        : undefined;
+    const child = wrapped?.sandboxed
+      ? spawn(wrapped.command, wrapped.args, {
+          cwd: options.cwd,
+          env,
+          stdio: ["ignore", "pipe", "pipe"],
+        })
+      : spawn(command, {
+          cwd: options.cwd,
+          env,
+          shell: true,
+          stdio: ["ignore", "pipe", "pipe"],
+        });
 
     const clearKillTimer = (): void => {
       if (killTimer) {
