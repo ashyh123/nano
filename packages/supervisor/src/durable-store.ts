@@ -6,6 +6,9 @@ import {
   type DurableWaveRecord,
   DurableWaveRecordSchema,
   type HerdrAgentKind,
+  type TaskJoinPolicy,
+  type UndoTransactionRecord,
+  UndoTransactionRecordSchema,
   type WaveStatus,
   type WaveWakeMode,
   type WorkerDoneReceipt,
@@ -38,6 +41,7 @@ CREATE TABLE IF NOT EXISTS supervisor_tasks (
   wake_mode TEXT,
   wave_index INTEGER,
   wave_total INTEGER,
+  attempt INTEGER NOT NULL DEFAULT 1,
   spec_json TEXT,
   receipt_json TEXT,
   error TEXT,
@@ -79,6 +83,30 @@ CREATE TABLE IF NOT EXISTS supervisor_messages (
 );
 
 CREATE INDEX IF NOT EXISTS idx_supervisor_messages_task ON supervisor_messages(task_id);
+
+CREATE TABLE IF NOT EXISTS supervisor_task_edges (
+  parent_task_id TEXT NOT NULL,
+  child_task_id TEXT NOT NULL,
+  wave_id TEXT,
+  join_policy TEXT NOT NULL DEFAULT 'all_ok',
+  PRIMARY KEY (parent_task_id, child_task_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_supervisor_task_edges_child ON supervisor_task_edges(child_task_id);
+
+CREATE TABLE IF NOT EXISTS supervisor_undo_ledger (
+  tx_id TEXT PRIMARY KEY,
+  task_id TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  target_path TEXT NOT NULL,
+  snapshot_path TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  expires_at TEXT NOT NULL,
+  reverted_at TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_supervisor_undo_ledger_task_created
+  ON supervisor_undo_ledger(task_id, created_at DESC);
 `;
 
 export interface DurableTaskInput {
@@ -209,6 +237,17 @@ interface MessageRow {
   created_at: string;
 }
 
+interface UndoRow {
+  tx_id: string;
+  task_id: string;
+  kind: string;
+  target_path: string;
+  snapshot_path: string;
+  created_at: string;
+  expires_at: string;
+  reverted_at: string | null;
+}
+
 const TASK_MIGRATION_COLUMNS: ReadonlyArray<{ name: string; definition: string }> = [
   { name: "repo_root", definition: "TEXT" },
   { name: "worktree_backend", definition: "TEXT" },
@@ -220,6 +259,7 @@ const TASK_MIGRATION_COLUMNS: ReadonlyArray<{ name: string; definition: string }
   { name: "wake_mode", definition: "TEXT" },
   { name: "wave_index", definition: "INTEGER" },
   { name: "wave_total", definition: "INTEGER" },
+  { name: "attempt", definition: "INTEGER NOT NULL DEFAULT 1" },
 ];
 
 function normalizeWorktreeBackendForDb(
@@ -312,6 +352,19 @@ function rowToMessage(row: MessageRow): WorkerMessage {
     mode: row.mode,
     text: row.text,
     createdAt: row.created_at,
+  });
+}
+
+function rowToUndo(row: UndoRow): UndoTransactionRecord {
+  return UndoTransactionRecordSchema.parse({
+    txId: row.tx_id,
+    taskId: row.task_id,
+    kind: row.kind,
+    targetPath: row.target_path,
+    snapshotPath: row.snapshot_path,
+    createdAt: row.created_at,
+    expiresAt: row.expires_at,
+    revertedAt: row.reverted_at ?? undefined,
   });
 }
 
@@ -787,6 +840,161 @@ export class DurableTaskStore {
       )
       .all(taskId, safeLimit) as MessageRow[];
     return rows.map(rowToMessage);
+  }
+
+  upsertTaskEdges(
+    childTaskId: string,
+    parentTaskIds: string[],
+    opts?: { waveId?: string; joinPolicy?: TaskJoinPolicy },
+  ): void {
+    const uniqueParents = Array.from(
+      new Set(parentTaskIds.map((id) => id.trim()).filter((id) => id.length > 0)),
+    );
+    const waveId = opts?.waveId ?? null;
+    const joinPolicy = opts?.joinPolicy ?? "all_ok";
+    const tx = this.db.transaction(() => {
+      this.db.prepare(`DELETE FROM supervisor_task_edges WHERE child_task_id = ?`).run(childTaskId);
+      const insert = this.db.prepare(
+        `INSERT INTO supervisor_task_edges (parent_task_id, child_task_id, wave_id, join_policy)
+         VALUES (?, ?, ?, ?)
+         ON CONFLICT(parent_task_id, child_task_id) DO UPDATE SET
+           wave_id = COALESCE(excluded.wave_id, supervisor_task_edges.wave_id),
+           join_policy = excluded.join_policy`,
+      );
+      for (const parentTaskId of uniqueParents) {
+        insert.run(parentTaskId, childTaskId, waveId, joinPolicy);
+      }
+    });
+    tx();
+  }
+
+  getParentTaskIds(childTaskId: string): string[] {
+    const rows = this.db
+      .prepare(
+        `SELECT parent_task_id
+         FROM supervisor_task_edges
+         WHERE child_task_id = ?
+         ORDER BY rowid ASC`,
+      )
+      .all(childTaskId) as Array<{ parent_task_id: string }>;
+    return rows.map((row) => row.parent_task_id);
+  }
+
+  updateTaskAttempt(taskId: string, attempt: number): void {
+    const safeAttempt = Math.max(1, Math.floor(attempt));
+    this.db
+      .prepare(`UPDATE supervisor_tasks SET attempt = ?, updated_at = ? WHERE task_id = ?`)
+      .run(safeAttempt, new Date().toISOString(), taskId);
+  }
+
+  getTaskAttempt(taskId: string): number | undefined {
+    const row = this.db
+      .prepare(`SELECT attempt FROM supervisor_tasks WHERE task_id = ?`)
+      .get(taskId) as { attempt: number } | undefined;
+    return row ? row.attempt : undefined;
+  }
+
+  insertUndoTransaction(record: UndoTransactionRecord): UndoTransactionRecord {
+    const parsed = UndoTransactionRecordSchema.parse(record);
+    this.db
+      .prepare(
+        `INSERT INTO supervisor_undo_ledger (
+          tx_id,
+          task_id,
+          kind,
+          target_path,
+          snapshot_path,
+          created_at,
+          expires_at,
+          reverted_at
+        ) VALUES (
+          @txId,
+          @taskId,
+          @kind,
+          @targetPath,
+          @snapshotPath,
+          @createdAt,
+          @expiresAt,
+          @revertedAt
+        )
+        ON CONFLICT(tx_id) DO UPDATE SET
+          task_id = excluded.task_id,
+          kind = excluded.kind,
+          target_path = excluded.target_path,
+          snapshot_path = excluded.snapshot_path,
+          created_at = excluded.created_at,
+          expires_at = excluded.expires_at,
+          reverted_at = COALESCE(excluded.reverted_at, supervisor_undo_ledger.reverted_at)`,
+      )
+      .run({
+        txId: parsed.txId,
+        taskId: parsed.taskId,
+        kind: parsed.kind,
+        targetPath: parsed.targetPath,
+        snapshotPath: parsed.snapshotPath,
+        createdAt: parsed.createdAt,
+        expiresAt: parsed.expiresAt,
+        revertedAt: parsed.revertedAt ?? null,
+      });
+    return parsed;
+  }
+
+  listUndoByTask(taskId: string): UndoTransactionRecord[] {
+    const rows = this.db
+      .prepare(
+        `SELECT tx_id, task_id, kind, target_path, snapshot_path, created_at, expires_at, reverted_at
+         FROM supervisor_undo_ledger
+         WHERE task_id = ?
+         ORDER BY created_at DESC, rowid DESC`,
+      )
+      .all(taskId) as UndoRow[];
+    return rows.map(rowToUndo);
+  }
+
+  listRecentUndo(limit = 20): UndoTransactionRecord[] {
+    const safeLimit = Math.max(1, Math.floor(limit));
+    const rows = this.db
+      .prepare(
+        `SELECT tx_id, task_id, kind, target_path, snapshot_path, created_at, expires_at, reverted_at
+         FROM supervisor_undo_ledger
+         ORDER BY created_at DESC, rowid DESC
+         LIMIT ?`,
+      )
+      .all(safeLimit) as UndoRow[];
+    return rows.map(rowToUndo);
+  }
+
+  markUndoReverted(txId: string, revertedAt?: string): UndoTransactionRecord | undefined {
+    const timestamp = revertedAt ?? new Date().toISOString();
+    this.db
+      .prepare(`UPDATE supervisor_undo_ledger SET reverted_at = ? WHERE tx_id = ?`)
+      .run(timestamp, txId);
+    const row = this.db
+      .prepare(
+        `SELECT tx_id, task_id, kind, target_path, snapshot_path, created_at, expires_at, reverted_at
+         FROM supervisor_undo_ledger
+         WHERE tx_id = ?`,
+      )
+      .get(txId) as UndoRow | undefined;
+    return row ? rowToUndo(row) : undefined;
+  }
+
+  pruneExpiredUndo(nowIso?: string): UndoTransactionRecord[] {
+    const cutoff = nowIso ?? new Date().toISOString();
+    const pruneTx = this.db.transaction(() => {
+      const rows = this.db
+        .prepare(
+          `SELECT tx_id, task_id, kind, target_path, snapshot_path, created_at, expires_at, reverted_at
+           FROM supervisor_undo_ledger
+           WHERE expires_at <= ?`,
+        )
+        .all(cutoff) as UndoRow[];
+      if (rows.length > 0) {
+        this.db.prepare(`DELETE FROM supervisor_undo_ledger WHERE expires_at <= ?`).run(cutoff);
+      }
+      return rows.map(rowToUndo);
+    });
+    return pruneTx();
   }
 
   close(): void {

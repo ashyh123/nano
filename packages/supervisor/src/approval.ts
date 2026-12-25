@@ -1,3 +1,4 @@
+import type { CapabilityTier } from "@pa/protocol";
 import type { WorkerContext } from "./supervisor.js";
 
 export type ActionRiskLevel = "read_only" | "mutating" | "high_risk";
@@ -11,12 +12,15 @@ export interface ApprovalAction {
 
 export interface ApprovalDecision {
   risk: ActionRiskLevel;
+  capabilityTier: CapabilityTier;
   requiresApproval: boolean;
+  requiresUndoCheckpoint?: boolean;
   reason?: string;
 }
 
 export interface ApprovalPolicyConfig {
   mode: "strict" | "balanced" | "permissive";
+  autoAllowReversibleLocal?: boolean;
 }
 
 export interface SelfTerminationCheckResult {
@@ -195,18 +199,36 @@ function classifyRisk(action: ApprovalAction): { risk: ActionRiskLevel; reason?:
   return { risk: "mutating" };
 }
 
+function riskToCapabilityTier(risk: ActionRiskLevel): CapabilityTier {
+  if (risk === "read_only") return "read_only";
+  if (risk === "mutating") return "reversible_local";
+  return "irreversible_external";
+}
+
 export function evaluateActionRisk(
   action: ApprovalAction,
   config: ApprovalPolicyConfig = DEFAULT_POLICY,
 ): ApprovalDecision {
   const { risk, reason } = classifyRisk(action);
+  const capabilityTier = riskToCapabilityTier(risk);
+
+  if (config.autoAllowReversibleLocal === true && capabilityTier === "reversible_local") {
+    return {
+      risk,
+      capabilityTier,
+      requiresApproval: false,
+      requiresUndoCheckpoint: true,
+      reason: reason ?? "Auto-allowed reversible local action; undo checkpoint required",
+    };
+  }
 
   if (config.mode === "permissive") {
-    return { risk, requiresApproval: false };
+    return { risk, capabilityTier, requiresApproval: false };
   }
   if (config.mode === "strict") {
     return {
       risk,
+      capabilityTier,
       requiresApproval: risk !== "read_only",
       reason:
         risk !== "read_only"
@@ -217,6 +239,7 @@ export function evaluateActionRisk(
   // balanced (default)
   return {
     risk,
+    capabilityTier,
     requiresApproval: risk === "high_risk",
     reason: risk === "high_risk" ? reason : undefined,
   };

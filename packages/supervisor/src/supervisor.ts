@@ -70,6 +70,7 @@ import {
 import { buildSessionId } from "./sedna-space.js";
 import { SocketBusServer } from "./socket-bus.js";
 import { TernAdapter } from "./tern-adapter.js";
+import { UndoLedger } from "./undo-ledger.js";
 
 export interface SupervisorLedger {
   appendFailure(input: {
@@ -118,6 +119,7 @@ export interface WorkerContext {
   resolvedHerdrAgent?: HerdrAgentKind;
   herdrOverflowFrom?: HerdrAgentKind;
   herdrOverflowReason?: HerdrOverflowReason;
+  upstreamReceipts?: Record<string, WorkerDoneReceipt>;
 }
 
 export interface WorkerRunner {
@@ -149,6 +151,7 @@ export interface TaskRecord {
   wakeMode?: WaveWakeMode;
   waveIndex?: number;
   waveTotal?: number;
+  attempt?: number;
   createdAt: string;
   updatedAt: string;
   receipt?: WorkerDoneReceipt;
@@ -232,6 +235,7 @@ export interface TaskSupervisorOptions {
   tern?: TernAdapter;
   storePath?: string;
   durableStore?: DurableTaskStore;
+  undoCheckpointRoot?: string;
   artifactDir?: string;
   artifactRetentionMs?: number;
   artifactMaxFiles?: number;
@@ -584,6 +588,7 @@ export class TaskSupervisor {
   private readonly worktreeAdapter: WorktreeBackendAdapter;
   private readonly durableStore?: DurableTaskStore;
   private readonly ownsDurableStore: boolean;
+  readonly undoLedger: UndoLedger;
   private readonly artifactDir?: string;
   private readonly artifactRetentionMs: number;
   private readonly artifactMaxFiles: number;
@@ -634,6 +639,10 @@ export class TaskSupervisor {
       this.durableStore = undefined;
       this.ownsDurableStore = false;
     }
+    this.undoLedger = new UndoLedger({
+      store: this.durableStore,
+      checkpointRoot: options.undoCheckpointRoot,
+    });
     this.cleanupWorktreeOnExit = options.cleanupWorktreeOnExit ?? false;
     this.artifactDir =
       options.artifactDir ??
@@ -1932,6 +1941,7 @@ export class TaskSupervisor {
       wakeMode: spec.wakeMode,
       waveIndex: spec.waveIndex,
       waveTotal: spec.waveTotal,
+      attempt: 1,
       createdAt: now,
       updatedAt: now,
     };
@@ -1959,6 +1969,13 @@ export class TaskSupervisor {
       waveTotal: spec.waveTotal,
       specJson: JSON.stringify(spec),
     });
+    this.durableStore?.updateTaskAttempt(spec.taskId, 1);
+    if (spec.dependsOn && spec.dependsOn.length > 0) {
+      this.durableStore?.upsertTaskEdges(spec.taskId, spec.dependsOn, {
+        waveId: spec.waveId,
+        joinPolicy: spec.joinPolicy ?? "all_ok",
+      });
+    }
 
     this.emitStateEvent(spec.taskId, spec.workerKind, "queued", `Queued ${spec.workerKind} task`);
 
@@ -2191,6 +2208,138 @@ export class TaskSupervisor {
     this.activeHerdrAgentSlots.delete(taskId);
   }
 
+  private evaluateDependencies(
+    spec: WorkerTaskSpec,
+  ):
+    | { state: "ready"; upstreamReceipts: Record<string, WorkerDoneReceipt> }
+    | { state: "waiting" }
+    | { state: "failed"; failedParentIds: string[]; reason: string } {
+    if (!spec.dependsOn || spec.dependsOn.length === 0) {
+      return { state: "ready", upstreamReceipts: {} };
+    }
+    const parentIds = Array.from(new Set(spec.dependsOn));
+    const joinPolicy = spec.joinPolicy ?? "all_ok";
+    const upstreamReceipts: Record<string, WorkerDoneReceipt> = {};
+    const failedParentIds: string[] = [];
+    let completedCount = 0;
+    let waitingCount = 0;
+
+    for (const parentId of parentIds) {
+      const status = this.getTaskStatus(parentId);
+      const receipt = this.getTaskReceipt(parentId);
+      if (receipt) {
+        upstreamReceipts[parentId] = receipt;
+      }
+      if (status === "completed") {
+        completedCount += 1;
+      } else if (status === "failed" || status === "cancelled" || status === "interrupted") {
+        failedParentIds.push(parentId);
+      } else {
+        waitingCount += 1;
+      }
+    }
+
+    if (joinPolicy === "all_ok") {
+      if (failedParentIds.length > 0) {
+        return {
+          state: "failed",
+          failedParentIds,
+          reason: `upstream_dependency_failed: ${failedParentIds.join(", ")}`,
+        };
+      }
+      if (waitingCount > 0) {
+        return { state: "waiting" };
+      }
+      return { state: "ready", upstreamReceipts };
+    }
+
+    if (joinPolicy === "any_ok") {
+      if (completedCount > 0) {
+        return { state: "ready", upstreamReceipts };
+      }
+      if (failedParentIds.length === parentIds.length) {
+        return {
+          state: "failed",
+          failedParentIds,
+          reason: `upstream_dependency_failed: ${failedParentIds.join(", ")}`,
+        };
+      }
+      return { state: "waiting" };
+    }
+
+    // all_settled
+    if (waitingCount > 0) {
+      return { state: "waiting" };
+    }
+    return { state: "ready", upstreamReceipts };
+  }
+
+  private getTaskReceipt(taskId: string): WorkerDoneReceipt | undefined {
+    const inMemory = this.tasks.get(taskId)?.record.receipt;
+    if (inMemory) {
+      return inMemory;
+    }
+    const persisted = this.durableStore?.getTask(taskId);
+    if (!persisted?.receiptJson) {
+      return undefined;
+    }
+    try {
+      const parsed = WorkerDoneReceiptSchema.safeParse(JSON.parse(persisted.receiptJson));
+      return parsed.success ? parsed.data : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  private failTaskUpstreamDependency(entry: PendingQueueEntry, reason: string): void {
+    const { state, spec } = entry;
+    const now = new Date().toISOString();
+    state.record.status = "failed";
+    state.record.error = reason;
+    state.record.blockKind = undefined;
+    state.record.blockReason = undefined;
+    state.record.updatedAt = now;
+    this.persistTask(state.record);
+    this.ledger?.appendFailure({
+      taskId: spec.taskId,
+      workerKind: spec.workerKind,
+      commandOrAction: spec.goal,
+      exitCode: 1,
+      stderr: reason,
+    });
+    this.emitExitEvent({
+      type: "exit",
+      taskId: spec.taskId,
+      workerKind: spec.workerKind,
+      exitCode: 1,
+      stderr: reason,
+      durationMs: 0,
+      ...(state.record.waveId ? { waveId: state.record.waveId } : {}),
+      timestamp: now,
+    });
+    state.completionResolver?.({ ...state.record });
+    if (state.record.waveId) {
+      this.maybeSettleWave(state.record.waveId);
+    }
+  }
+
+  private sleepWithAbort(ms: number, signal: AbortSignal): Promise<void> {
+    if (ms <= 0 || signal.aborted) {
+      return Promise.resolve();
+    }
+    return new Promise((resolve) => {
+      const onAbort = () => {
+        clearTimeout(timer);
+        resolve();
+      };
+      const timer = setTimeout(() => {
+        signal.removeEventListener("abort", onAbort);
+        resolve();
+      }, ms);
+      signal.addEventListener("abort", onAbort, { once: true });
+    });
+  }
+
   private drainQueue(): void {
     if (this.stopping) {
       return;
@@ -2229,6 +2378,26 @@ export class TaskSupervisor {
       this.completeResume(entry.state, entry.payload, entry.resolve);
     }
 
+    let cascaded = false;
+    do {
+      cascaded = false;
+      for (let i = 0; i < this.pendingQueue.length; ) {
+        const entry = this.pendingQueue[i];
+        if (!entry) {
+          i += 1;
+          continue;
+        }
+        const dep = this.evaluateDependencies(entry.spec);
+        if (dep.state === "failed") {
+          this.pendingQueue.splice(i, 1);
+          this.failTaskUpstreamDependency(entry, dep.reason);
+          cascaded = true;
+          continue;
+        }
+        i += 1;
+      }
+    } while (cascaded);
+
     let idx = 0;
     while (idx < this.pendingQueue.length) {
       if (this.activeSlots.size >= this.maxGlobalConcurrency) {
@@ -2236,6 +2405,16 @@ export class TaskSupervisor {
       }
       const entry = this.pendingQueue[idx];
       if (!entry) {
+        idx += 1;
+        continue;
+      }
+      const dep = this.evaluateDependencies(entry.spec);
+      if (dep.state === "failed") {
+        this.pendingQueue.splice(idx, 1);
+        this.failTaskUpstreamDependency(entry, dep.reason);
+        continue;
+      }
+      if (dep.state === "waiting") {
         idx += 1;
         continue;
       }
@@ -2265,7 +2444,7 @@ export class TaskSupervisor {
         this.pendingQueue.splice(idx, 1);
         this.acquireSlot(entry.state.record.taskId, entry.spec.workerKind);
       }
-      void this.runTask(entry.spec, entry.runner, entry.state);
+      void this.runTask(entry.spec, entry.runner, entry.state, dep.upstreamReceipts);
     }
 
     this.scheduleHerdrCooldownTimerIfNeeded();
@@ -2781,8 +2960,11 @@ export class TaskSupervisor {
     spec: WorkerTaskSpec,
     runner: WorkerRunner,
     state: InternalTaskState,
+    upstreamReceipts?: Record<string, WorkerDoneReceipt>,
   ): Promise<TaskRecord> {
     const startedAt = Date.now();
+    let attempt = 1;
+    state.record.attempt = attempt;
     state.record.status = "running";
     state.record.updatedAt = new Date().toISOString();
     this.persistTask(state.record, {
@@ -2901,6 +3083,7 @@ export class TaskSupervisor {
       ...(state.resolvedHerdrAgent ? { resolvedHerdrAgent: state.resolvedHerdrAgent } : {}),
       ...(state.herdrOverflowFrom ? { herdrOverflowFrom: state.herdrOverflowFrom } : {}),
       ...(state.herdrOverflowReason ? { herdrOverflowReason: state.herdrOverflowReason } : {}),
+      ...(upstreamReceipts && Object.keys(upstreamReceipts).length > 0 ? { upstreamReceipts } : {}),
     };
 
     try {
@@ -2931,23 +3114,207 @@ export class TaskSupervisor {
         }
       }
 
-      const rawReceipt = await runner.execute(spec, ctx);
-      const parsedReceipt = WorkerDoneReceiptSchema.parse(rawReceipt);
-      const herdrMeta = this.getHerdrEventMeta(spec.taskId);
-      const receipt: WorkerDoneReceipt = {
-        ...parsedReceipt,
-        ...(parsedReceipt.herdrAgent === undefined && herdrMeta.herdrAgent !== undefined
-          ? { herdrAgent: herdrMeta.herdrAgent }
-          : {}),
-        ...(parsedReceipt.herdrOverflowFrom === undefined &&
-        herdrMeta.herdrOverflowFrom !== undefined
-          ? { herdrOverflowFrom: herdrMeta.herdrOverflowFrom }
-          : {}),
-        ...(parsedReceipt.herdrOverflowReason === undefined &&
-        herdrMeta.herdrOverflowReason !== undefined
-          ? { herdrOverflowReason: herdrMeta.herdrOverflowReason }
-          : {}),
+      const maxAttempts = spec.retryPolicy?.maxAttempts ?? 1;
+      const backoffMs = spec.retryPolicy?.backoffMs ?? 0;
+      const escalateAgent = spec.retryPolicy?.escalateAgent;
+      const verifierGate = spec.verifierGate;
+      const verifierRunner = verifierGate ? this.runners.get(verifierGate.kind) : undefined;
+      const maxFixCycles = verifierGate?.maxFixCycles ?? 1;
+
+      let retryAttemptsUsed = 0;
+      let fixCyclesUsed = 0;
+      let currentSpec: WorkerTaskSpec = spec;
+      let receipt: WorkerDoneReceipt | undefined;
+
+      const buildFinalReceipt = (rawReceipt: WorkerDoneReceipt): WorkerDoneReceipt => {
+        const parsedReceipt = WorkerDoneReceiptSchema.parse(rawReceipt);
+        const herdrMeta = this.getHerdrEventMeta(spec.taskId);
+        return {
+          ...parsedReceipt,
+          ...(parsedReceipt.herdrAgent === undefined && herdrMeta.herdrAgent !== undefined
+            ? { herdrAgent: herdrMeta.herdrAgent }
+            : {}),
+          ...(parsedReceipt.herdrOverflowFrom === undefined &&
+          herdrMeta.herdrOverflowFrom !== undefined
+            ? { herdrOverflowFrom: herdrMeta.herdrOverflowFrom }
+            : {}),
+          ...(parsedReceipt.herdrOverflowReason === undefined &&
+          herdrMeta.herdrOverflowReason !== undefined
+            ? { herdrOverflowReason: herdrMeta.herdrOverflowReason }
+            : {}),
+        };
       };
+
+      const applyRetryEscalation = (failureText: string) => {
+        if (escalateAgent) {
+          if (spec.workerKind === "herdr" && state.resolvedHerdrAgent) {
+            this.recordHerdrAgentFailure(state.resolvedHerdrAgent, failureText);
+          }
+          currentSpec = { ...currentSpec, herdrAgent: escalateAgent };
+          ctx.resolvedHerdrAgent = escalateAgent;
+          state.resolvedHerdrAgent = escalateAgent;
+          state.record.herdrAgent = escalateAgent;
+          this.persistTask(state.record, { herdrAgent: escalateAgent });
+        }
+      };
+
+      while (true) {
+        let candidateReceipt: WorkerDoneReceipt;
+        try {
+          const rawReceipt = await runner.execute(currentSpec, ctx);
+          candidateReceipt = buildFinalReceipt(rawReceipt);
+        } catch (err) {
+          if (state.controller.signal.aborted || retryAttemptsUsed + 1 >= maxAttempts) {
+            throw err;
+          }
+          const message = err instanceof Error ? err.message : String(err);
+          retryAttemptsUsed += 1;
+          attempt += 1;
+          state.record.attempt = attempt;
+          this.durableStore?.updateTaskAttempt(spec.taskId, attempt);
+          applyRetryEscalation(message);
+          this.emitStateEvent(
+            spec.taskId,
+            spec.workerKind,
+            "running",
+            `Retrying task ${spec.taskId} (attempt ${attempt}/${maxAttempts}): ${message}`,
+          );
+          if (backoffMs > 0) {
+            await this.sleepWithAbort(backoffMs, state.controller.signal);
+            if (state.controller.signal.aborted) {
+              throw state.controller.signal.reason instanceof Error
+                ? state.controller.signal.reason
+                : new Error("Task aborted");
+            }
+          }
+          continue;
+        }
+
+        if (candidateReceipt.status === "failed") {
+          if (!state.controller.signal.aborted && retryAttemptsUsed + 1 < maxAttempts) {
+            const failureText = candidateReceipt.verification.evidence || candidateReceipt.summary;
+            retryAttemptsUsed += 1;
+            attempt += 1;
+            state.record.attempt = attempt;
+            this.durableStore?.updateTaskAttempt(spec.taskId, attempt);
+            applyRetryEscalation(failureText);
+            this.emitStateEvent(
+              spec.taskId,
+              spec.workerKind,
+              "running",
+              `Retrying task ${spec.taskId} (attempt ${attempt}/${maxAttempts}): ${failureText}`,
+            );
+            if (backoffMs > 0) {
+              await this.sleepWithAbort(backoffMs, state.controller.signal);
+              if (state.controller.signal.aborted) {
+                throw state.controller.signal.reason instanceof Error
+                  ? state.controller.signal.reason
+                  : new Error("Task aborted");
+              }
+            }
+            continue;
+          }
+          receipt = candidateReceipt;
+          break;
+        }
+
+        if (candidateReceipt.status === "completed" && verifierGate && verifierRunner) {
+          this.emitStateEvent(
+            spec.taskId,
+            spec.workerKind,
+            "verifying",
+            `Running ${verifierGate.kind} verifier gate (attempt ${attempt})`,
+          );
+          const verifierSpec: WorkerTaskSpec = {
+            taskId: `${spec.taskId}-verify-${attempt}`,
+            workerKind: verifierGate.kind,
+            goal: `Verify task ${spec.taskId}: ${spec.goal}`,
+            instructions: verifierGate.commandOrPrompt,
+            cwd: ctx.worktreePath ?? spec.cwd,
+            ...(spec.timeoutMs ? { timeoutMs: spec.timeoutMs } : {}),
+            ...(spec.metadata ? { metadata: spec.metadata } : {}),
+          };
+          const verifierCtx: WorkerContext = {
+            taskId: verifierSpec.taskId,
+            emitState: (phase, summary) => {
+              this.emitStateEvent(spec.taskId, spec.workerKind, phase, summary);
+            },
+            emitBlock: () => {
+              // Verifier runs inline under the parent task slot.
+            },
+            emitProgress: (kind, text) => {
+              this.emitProgressEvent(spec.taskId, spec.workerKind, kind, text);
+            },
+            waitForResume: () => Promise.resolve(undefined),
+            askRouter: () => Promise.resolve(""),
+            onSteeringMessage: () => {},
+            registerInspector: () => {},
+            signal: state.controller.signal,
+            ...(this.artifactDir ? { artifactDir: this.artifactDir } : {}),
+            worktreePath: ctx.worktreePath,
+            worktreeBranch: ctx.worktreeBranch,
+            worktreeBaseRef: ctx.worktreeBaseRef,
+            sednaSessionId: ctx.sednaSessionId,
+            ...(ctx.upstreamReceipts ? { upstreamReceipts: ctx.upstreamReceipts } : {}),
+          };
+
+          let verifierPassed = false;
+          let verifierEvidence = "";
+          try {
+            const rawVerifierReceipt = await verifierRunner.execute(verifierSpec, verifierCtx);
+            const parsedVerifier = WorkerDoneReceiptSchema.parse(rawVerifierReceipt);
+            verifierPassed =
+              parsedVerifier.status === "completed" && parsedVerifier.verification.passed !== false;
+            verifierEvidence = parsedVerifier.verification.evidence || parsedVerifier.summary;
+          } catch (err) {
+            verifierPassed = false;
+            verifierEvidence = err instanceof Error ? err.message : String(err);
+          }
+
+          if (verifierPassed) {
+            receipt = candidateReceipt;
+            break;
+          }
+
+          if (state.controller.signal.aborted) {
+            throw state.controller.signal.reason instanceof Error
+              ? state.controller.signal.reason
+              : new Error("Task aborted");
+          }
+
+          if (fixCyclesUsed < maxFixCycles) {
+            fixCyclesUsed += 1;
+            attempt += 1;
+            state.record.attempt = attempt;
+            this.durableStore?.updateTaskAttempt(spec.taskId, attempt);
+            currentSpec = {
+              ...currentSpec,
+              instructions: `${currentSpec.instructions}\n\n[Verifier Failure — Fix Cycle ${fixCyclesUsed}/${maxFixCycles}]\n${verifierEvidence}\nPlease fix the issues above and re-run.`,
+            };
+            this.emitStateEvent(
+              spec.taskId,
+              spec.workerKind,
+              "running",
+              `Verifier failed; starting fix cycle ${fixCyclesUsed}/${maxFixCycles} (attempt ${attempt})`,
+            );
+            continue;
+          }
+
+          receipt = {
+            ...candidateReceipt,
+            status: "failed",
+            verification: {
+              passed: false,
+              evidence: verifierEvidence || "Verifier gate failed",
+            },
+          };
+          break;
+        }
+
+        receipt = candidateReceipt;
+        break;
+      }
+
       const exitCode = receipt.status === "failed" ? 1 : 0;
 
       if (spec.workerKind === "herdr" && state.resolvedHerdrAgent) {

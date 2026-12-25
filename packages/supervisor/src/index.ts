@@ -7,3 +7,4 @@ export * from "./sedna-space.js";
 export * from "./socket-bus.js";
 export * from "./supervisor.js";
 export * from "./tern-adapter.js";
+export * from "./undo-ledger.js";
