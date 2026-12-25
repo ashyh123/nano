@@ -8,6 +8,7 @@ import {
   loadL0StaticCore,
   MemoryStore,
   openMemoryDb,
+  openSqliteDb,
   sanitizeFtsQuery,
 } from "./index.js";
 
@@ -209,6 +210,65 @@ describe("@pa/memory", () => {
       expect(full?.channel).toBe("telegram");
 
       store.close();
+    });
+
+    it("isolates getLatestRecap(sessionId) and renderZoneB per thread while keeping getLatestRecap() global", () => {
+      const store = new MemoryStore({
+        dbPath: join(tempDir, "thread-recap.db"),
+        l0Dir: join(tempDir, "l0"),
+      });
+
+      store.l2.recordCompaction({
+        sessionId: "thread-alpha",
+        transcriptJsonl: '{"role":"user","text":"alpha"}',
+        recap: {
+          goal: "Alpha thread goal",
+          decisions: ["Alpha decision"],
+          state: "Alpha state",
+          createdAt: "2026-12-20T10:00:00.000Z",
+        },
+      });
+      store.l2.recordCompaction({
+        sessionId: "thread-beta",
+        transcriptJsonl: '{"role":"user","text":"beta"}',
+        recap: {
+          goal: "Beta thread goal",
+          decisions: ["Beta decision"],
+          state: "Beta state",
+          createdAt: "2026-12-20T11:00:00.000Z",
+        },
+      });
+
+      expect(store.l2.getLatestRecap()?.ledgerSessionId).toBe("thread-beta");
+      expect(store.l2.getLatestRecap("thread-alpha")?.goal).toBe("Alpha thread goal");
+      expect(store.l2.getLatestRecap("thread-beta")?.goal).toBe("Beta thread goal");
+      expect(store.l2.getLatestRecap("thread-missing")).toBeNull();
+      expect(store.l2.getLatestRecap("")?.ledgerSessionId).toBe("thread-beta");
+
+      const zoneBAlpha = store.renderZoneB(new Date("2026-12-20T12:00:00.000Z"), {
+        sessionId: "thread-alpha",
+      });
+      expect(zoneBAlpha.text).toContain("Alpha thread goal");
+      expect(zoneBAlpha.text).not.toContain("Beta thread goal");
+
+      const zoneBGlobal = store.renderZoneB(new Date("2026-12-20T12:00:00.000Z"));
+      expect(zoneBGlobal.text).toContain("Beta thread goal");
+
+      store.close();
+    });
+  });
+
+  describe("SQLite busy_timeout", () => {
+    it("configures busy_timeout = 5000 for both writable and readonly connections", () => {
+      const dbPath = join(tempDir, "busy.db");
+      const rw = openSqliteDb(dbPath);
+      expect(rw.pragma("busy_timeout", { simple: true })).toBe(5000);
+      rw.exec("CREATE TABLE IF NOT EXISTS probe (id INTEGER PRIMARY KEY)");
+      rw.close();
+
+      const ro = openSqliteDb(dbPath, undefined, { readonly: true });
+      expect(ro.pragma("busy_timeout", { simple: true })).toBe(5000);
+      ro.close();
     });
   });
 

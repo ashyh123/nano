@@ -26,11 +26,17 @@ import type { L3Ledger, L3Session } from "./l3-ledger.js";
 import { RoutingRecordStore } from "./routing-records.js";
 import {
   assertSafeDreamPatch,
+  containsForbiddenPromptMarker,
+  DREAM_SLOT_VALUE_MAX_BYTES,
+  DREAM_TOPIC_SUMMARY_MAX_BYTES,
   renderDreamedZoneB,
   SystemPromptBudgetError,
   SystemPromptIntegrityError,
+  truncateUtf8,
   ZONE_B_DREAM_MAX_BYTES,
 } from "./system-prompt-budget.js";
+
+export type DreamExternalSession = L3Session;
 
 export const MAX_AUTO_DREAM_RUNS_PER_DAY = 1;
 export const DEFAULT_DREAM_SCHEDULE_HOUR = 23;
@@ -164,11 +170,47 @@ export interface DreamRollbackResult {
   restoredNarratives: number;
 }
 
+function resolveYesterdayDate(now: Date): string {
+  const yesterday = new Date(now);
+  yesterday.setDate(yesterday.getDate() - 1);
+  return formatLocalDate(yesterday);
+}
+
+function sanitizeDreamPatch(
+  patch: DreamPatch,
+  slotValueMaxBytes: number,
+  topicSummaryMaxBytes: number,
+): DreamPatch {
+  return {
+    ...patch,
+    upsertSlots: patch.upsertSlots.map((slot) => {
+      if (containsForbiddenPromptMarker(slot.value)) {
+        throw new SystemPromptIntegrityError(
+          `Forbidden prompt marker detected in slot(${slot.key}).value`,
+        );
+      }
+      return {
+        ...slot,
+        value: truncateUtf8(slot.value, slotValueMaxBytes),
+      };
+    }),
+    upsertTopics: patch.upsertTopics.map((topic) => {
+      if (containsForbiddenPromptMarker(topic.summary)) {
+        throw new SystemPromptIntegrityError(
+          `Forbidden prompt marker detected in topic(${topic.slug}).summary`,
+        );
+      }
+      return {
+        ...topic,
+        summary: truncateUtf8(topic.summary, topicSummaryMaxBytes),
+      };
+    }),
+  };
+}
+
 function resolveLogicalRunDate(now: Date, triggerMode: DreamTriggerMode): string {
   if (triggerMode === "scheduled" && now.getHours() < DEFAULT_DREAM_WINDOW_END_HOUR) {
-    const yesterday = new Date(now);
-    yesterday.setDate(yesterday.getDate() - 1);
-    return formatLocalDate(yesterday);
+    return resolveYesterdayDate(now);
   }
   return formatLocalDate(now);
 }
@@ -222,9 +264,7 @@ export class DreamConsolidator {
   }
 
   private getYesterdayDate(now: Date): string {
-    const yesterday = new Date(now);
-    yesterday.setDate(yesterday.getDate() - 1);
-    return formatLocalDate(yesterday);
+    return resolveYesterdayDate(now);
   }
 
   private getCompletedScheduledCount(runDate: string): number {
@@ -236,6 +276,10 @@ export class DreamConsolidator {
       )
       .get(runDate) as { cnt: number };
     return row.cnt;
+  }
+
+  hasCompletedForDate(runDate: string): boolean {
+    return this.getCompletedScheduledCount(runDate) >= MAX_AUTO_DREAM_RUNS_PER_DAY;
   }
 
   private listDeltaSessions(afterAt: string | null, afterId: string | null): L3Session[] {
@@ -292,7 +336,10 @@ export class DreamConsolidator {
     return this.getMeta(META_WATERMARK_OBELISK_AT);
   }
 
-  hasNewData(): boolean {
+  hasNewData(externalSessions?: readonly L3Session[]): boolean {
+    if (externalSessions && externalSessions.length > 0) {
+      return true;
+    }
     const sessionAt = this.getMeta(META_WATERMARK_SESSION_AT);
     const sessionId = this.getMeta(META_WATERMARK_SESSION_ID);
     const narrativeAt = this.getMeta(META_WATERMARK_NARRATIVE_AT);
@@ -440,7 +487,16 @@ export class DreamConsolidator {
         latestRecap,
         routingRecords,
       });
-      validatedPatch = DreamPatchSchema.parse(rawPatch);
+      const parsedPatch = DreamPatchSchema.parse(rawPatch);
+      const slotValueMaxBytes = Math.min(
+        DREAM_SLOT_VALUE_MAX_BYTES,
+        this.l1.slots.guard.config.slotValueMaxBytes,
+      );
+      validatedPatch = sanitizeDreamPatch(
+        parsedPatch,
+        slotValueMaxBytes,
+        DREAM_TOPIC_SUMMARY_MAX_BYTES,
+      );
       assertSafeDreamPatch(validatedPatch);
     } catch (err) {
       const isRejection =
@@ -606,6 +662,10 @@ export class DreamConsolidator {
 
       applyTransaction();
 
+      if (validatedPatch.upsertSlots.length > 0 || validatedPatch.upsertTopics.length > 0) {
+        void this.l1.backfillEmbeddings(100).catch(() => {});
+      }
+
       return DreamRunRecordSchema.parse({
         id: runId,
         runDate,
@@ -638,8 +698,8 @@ export class DreamConsolidator {
     }
   }
 
-  detectMissedRun(now: Date = new Date()): string | null {
-    if (!this.hasNewData()) {
+  detectMissedRun(now: Date = new Date(), externalSessions?: readonly L3Session[]): string | null {
+    if (!this.hasNewData(externalSessions)) {
       this.deleteMeta(META_MISSED_RUN_DATE);
       return null;
     }
@@ -745,7 +805,7 @@ export class DreamConsolidator {
       .prepare(
         `SELECT COUNT(*) AS cnt, MAX(COALESCE(finished_at, started_at)) AS last_at
          FROM dream_runs
-         WHERE run_date = ? AND trigger_mode = 'scheduled' AND status = 'failed'`,
+         WHERE run_date = ? AND trigger_mode = 'scheduled' AND status IN ('failed', 'rejected')`,
       )
       .get(runDate) as { cnt: number; last_at: string | null };
     return {
@@ -760,6 +820,17 @@ export class DreamConsolidator {
       .prepare("SELECT * FROM dream_runs ORDER BY started_at DESC, rowid DESC LIMIT ?")
       .all(safeLimit) as DreamRunRow[];
     return rows.map(mapDreamRunRow);
+  }
+
+  getL0ProposalById(id: string): L0Proposal | null {
+    const row = this.db
+      .prepare(
+        `SELECT id, target_file, rationale, proposed_addition, status, dream_run_id, created_at
+         FROM l0_proposals
+         WHERE id = ?`,
+      )
+      .get(id) as L0ProposalRow | undefined;
+    return row ? mapL0ProposalRow(row) : null;
   }
 
   listPendingL0Proposals(): L0Proposal[] {
@@ -820,6 +891,8 @@ export class DreamConsolidator {
     });
 
     runRollback();
+
+    void this.l1.backfillEmbeddings(200).catch(() => {});
 
     return {
       rolledBackRunId: row.id,
@@ -901,6 +974,7 @@ export function evaluateDreamSchedule(
 export interface DreamSchedulerOptions {
   consolidator: DreamConsolidator;
   generator: DreamPatchGenerator;
+  prepareExternalSessions?: () => Promise<DreamExternalSession[]>;
   hasActiveTasks?: () => boolean;
   canRun?: () => boolean;
   config?: DreamScheduleConfig;
@@ -921,6 +995,35 @@ export class DreamScheduler {
     this.lastUserActivityAt = at;
   }
 
+  private shouldBackOff(runDate: string, now: Date): boolean {
+    const maxFailedAttempts =
+      this.options.maxFailedAttemptsPerDay ?? DEFAULT_DREAM_MAX_FAILED_ATTEMPTS_PER_DAY;
+    const failureCooldownMs = this.options.failureCooldownMs ?? DEFAULT_DREAM_FAILURE_COOLDOWN_MS;
+    const failures = this.options.consolidator.getFailureStatsForDate(runDate);
+    if (failures.count >= maxFailedAttempts) {
+      return true;
+    }
+    if (failures.lastFinishedAt) {
+      const lastFailedMs = Date.parse(failures.lastFinishedAt);
+      const elapsedMs = now.getTime() - lastFailedMs;
+      if (Number.isFinite(lastFailedMs) && elapsedMs >= 0 && elapsedMs < failureCooldownMs) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private async loadExternalSessions(): Promise<DreamExternalSession[]> {
+    if (!this.options.prepareExternalSessions) {
+      return [];
+    }
+    try {
+      return await this.options.prepareExternalSessions();
+    } catch {
+      return [];
+    }
+  }
+
   async tick(now: Date = new Date()): Promise<DreamRunRecord | null> {
     if (this.isRunning) {
       return null;
@@ -930,40 +1033,64 @@ export class DreamScheduler {
       return null;
     }
 
+    const hasActiveTasks = this.options.hasActiveTasks?.() ?? false;
     const status = this.options.consolidator.getStatus(now);
     const decision = evaluateDreamSchedule({
       now,
       lastUserActivityAt: this.lastUserActivityAt,
-      hasActiveTasks: this.options.hasActiveTasks?.() ?? false,
+      hasActiveTasks,
       hasCompletedToday: status.hasCompletedToday,
-      hasNewData: status.hasNewData,
+      hasNewData: true,
       config: this.options.config,
     });
 
-    if (!decision.shouldRun) {
-      return null;
-    }
-
-    const maxFailedAttempts =
-      this.options.maxFailedAttemptsPerDay ?? DEFAULT_DREAM_MAX_FAILED_ATTEMPTS_PER_DAY;
-    const failureCooldownMs = this.options.failureCooldownMs ?? DEFAULT_DREAM_FAILURE_COOLDOWN_MS;
-    const failures = this.options.consolidator.getFailureStatsForDate(decision.logicalRunDate);
-    if (failures.count >= maxFailedAttempts) {
-      return null;
-    }
-    if (failures.lastFinishedAt) {
-      const lastFailedMs = Date.parse(failures.lastFinishedAt);
-      const elapsedMs = now.getTime() - lastFailedMs;
-      if (Number.isFinite(lastFailedMs) && elapsedMs >= 0 && elapsedMs < failureCooldownMs) {
+    if (decision.reason === "outside_schedule_window") {
+      if (hasActiveTasks) {
         return null;
       }
+      const yesterday = resolveYesterdayDate(now);
+      if (
+        this.options.consolidator.hasCompletedForDate(yesterday) ||
+        this.shouldBackOff(yesterday, now)
+      ) {
+        return null;
+      }
+
+      this.isRunning = true;
+      try {
+        const externalSessions = await this.loadExternalSessions();
+        const missedDate = this.options.consolidator.detectMissedRun(now, externalSessions);
+        if (!missedDate || this.shouldBackOff(missedDate, now)) {
+          return null;
+        }
+        const record = await this.options.consolidator.run({
+          triggerMode: "scheduled",
+          runDateOverride: missedDate,
+          now,
+          externalSessions,
+          generator: this.options.generator,
+        });
+        this.options.onRunComplete?.(record, { isCatchUp: true });
+        return record;
+      } finally {
+        this.isRunning = false;
+      }
+    }
+
+    if (!decision.shouldRun || this.shouldBackOff(decision.logicalRunDate, now)) {
+      return null;
     }
 
     this.isRunning = true;
     try {
+      const externalSessions = await this.loadExternalSessions();
+      if (!this.options.consolidator.hasNewData(externalSessions)) {
+        return null;
+      }
       const record = await this.options.consolidator.run({
         triggerMode: "scheduled",
         now,
+        externalSessions,
         generator: this.options.generator,
       });
       this.options.onRunComplete?.(record, { isCatchUp: false });
@@ -982,17 +1109,18 @@ export class DreamScheduler {
       return null;
     }
 
-    const missedDate = this.options.consolidator.detectMissedRun(now);
-    if (!missedDate) {
-      return null;
-    }
-
     this.isRunning = true;
     try {
+      const externalSessions = await this.loadExternalSessions();
+      const missedDate = this.options.consolidator.detectMissedRun(now, externalSessions);
+      if (!missedDate || this.shouldBackOff(missedDate, now)) {
+        return null;
+      }
       const record = await this.options.consolidator.run({
         triggerMode: "scheduled",
         runDateOverride: missedDate,
         now,
+        externalSessions,
         generator: this.options.generator,
       });
       this.options.onRunComplete?.(record, { isCatchUp: true });
@@ -1008,7 +1136,7 @@ export class DreamScheduler {
     }
     const intervalMs = this.options.pollIntervalMs ?? 60_000;
     this.timer = setInterval(() => {
-      void this.tick();
+      void this.tick().catch(() => {});
     }, intervalMs);
     this.timer.unref();
   }

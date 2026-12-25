@@ -285,6 +285,7 @@ export function openSqliteDb(
   }
 
   const db = new Database(dbPath, { readonly });
+  db.pragma("busy_timeout = 5000");
   if (!readonly) {
     db.pragma("journal_mode = WAL");
     db.pragma("foreign_keys = ON");

@@ -99,15 +99,26 @@ export class L2Compaction {
     };
   }
 
-  getLatestRecap(): L2RollingRecap | null {
-    const row = this.db
-      .prepare(
-        `SELECT recap_json
-         FROM l2_rolling_recaps
-         ORDER BY created_at DESC, rowid DESC
-         LIMIT 1`,
-      )
-      .get() as { recap_json: string } | undefined;
+  getLatestRecap(sessionId?: string): L2RollingRecap | null {
+    const normalizedSessionId = sessionId?.trim();
+    const row = normalizedSessionId
+      ? (this.db
+          .prepare(
+            `SELECT recap_json
+             FROM l2_rolling_recaps
+             WHERE session_id = ?
+             ORDER BY created_at DESC, rowid DESC
+             LIMIT 1`,
+          )
+          .get(normalizedSessionId) as { recap_json: string } | undefined)
+      : (this.db
+          .prepare(
+            `SELECT recap_json
+             FROM l2_rolling_recaps
+             ORDER BY created_at DESC, rowid DESC
+             LIMIT 1`,
+          )
+          .get() as { recap_json: string } | undefined);
 
     if (!row) {
       return null;

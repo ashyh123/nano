@@ -1,15 +1,28 @@
-import type { MemoryWriteBudgetConfig } from "@pa/protocol";
+import { readFileSync, writeFileSync } from "node:fs";
+import { join, resolve, sep } from "node:path";
+import type { L0Proposal, MemoryWriteBudgetConfig } from "@pa/protocol";
 import type Database from "better-sqlite3";
 import { openMemoryDb } from "./db.js";
 import { DreamConsolidator } from "./dreaming.js";
-import { type L0CoreResult, loadL0StaticCore } from "./l0-static-core.js";
+import {
+  L0_FILE_ORDER,
+  L0_MAX_BYTES,
+  L0BudgetExceededError,
+  type L0CoreResult,
+  loadL0StaticCore,
+} from "./l0-static-core.js";
 import { L1RightBrain } from "./l1-right-brain.js";
 import { type EmbeddingProvider, L1VectorStore } from "./l1-vector.js";
 import { L2Compaction } from "./l2-compaction.js";
 import { L3Ledger } from "./l3-ledger.js";
 import { ObeliskAdapter, type ObeliskAdapterOptions } from "./obelisk-adapter.js";
 import { RoutingRecordStore } from "./routing-records.js";
-import { type RenderDreamedZoneBResult, renderDreamedZoneB } from "./system-prompt-budget.js";
+import {
+  containsForbiddenPromptMarker,
+  type RenderDreamedZoneBResult,
+  renderDreamedZoneB,
+  SystemPromptIntegrityError,
+} from "./system-prompt-budget.js";
 
 export * from "./db.js";
 export * from "./dreaming.js";
@@ -22,6 +35,14 @@ export * from "./obelisk-adapter.js";
 export * from "./routing-records.js";
 export * from "./system-prompt-budget.js";
 export type { Database };
+
+const ALLOWED_L0_FILES = new Set<string>(L0_FILE_ORDER);
+
+export interface ApproveL0ProposalResult {
+  proposal: L0Proposal;
+  targetPath: string;
+  l0: L0CoreResult;
+}
 
 export interface MemoryStoreOptions {
   dbPath: string;
@@ -39,7 +60,9 @@ export interface MemoryStoreOptions {
  */
 export class MemoryStore {
   readonly db: Database.Database;
-  readonly l0: L0CoreResult;
+  private readonly l0Dir: string;
+  private readonly bootstrapL0FromDir?: string;
+  private _l0: L0CoreResult;
   readonly l1: L1RightBrain;
   readonly l2: L2Compaction;
   readonly l3: L3Ledger;
@@ -48,7 +71,9 @@ export class MemoryStore {
   readonly obelisk: ObeliskAdapter;
 
   constructor(options: MemoryStoreOptions) {
-    this.l0 = loadL0StaticCore(options.l0Dir, {
+    this.l0Dir = options.l0Dir;
+    this.bootstrapL0FromDir = options.bootstrapL0FromDir;
+    this._l0 = loadL0StaticCore(options.l0Dir, {
       bootstrapFromDir: options.bootstrapL0FromDir,
     });
     this.db = openMemoryDb(options.dbPath);
@@ -61,11 +86,111 @@ export class MemoryStore {
     this.obelisk = new ObeliskAdapter(this.l3, options.obelisk);
   }
 
-  renderZoneB(now: Date = new Date()): RenderDreamedZoneBResult {
+  get l0(): L0CoreResult {
+    return this._l0;
+  }
+
+  reloadL0(): L0CoreResult {
+    this._l0 = loadL0StaticCore(this.l0Dir, {
+      bootstrapFromDir: this.bootstrapL0FromDir,
+    });
+    return this._l0;
+  }
+
+  approveL0Proposal(id: string): ApproveL0ProposalResult {
+    const raw = this.db
+      .prepare(
+        `SELECT id, target_file, rationale, proposed_addition, status, dream_run_id, created_at
+         FROM l0_proposals
+         WHERE id = ?`,
+      )
+      .get(id) as
+      | {
+          id: string;
+          target_file: string;
+          rationale: string;
+          proposed_addition: string;
+          status: string;
+          dream_run_id: string;
+          created_at: string;
+        }
+      | undefined;
+
+    if (!raw) {
+      throw new Error(`L0 proposal "${id}" not found`);
+    }
+    if (raw.status !== "pending") {
+      throw new Error(`L0 proposal "${id}" is not pending (status: ${raw.status})`);
+    }
+    if (!ALLOWED_L0_FILES.has(raw.target_file)) {
+      throw new Error(
+        `Invalid L0 proposal target file "${raw.target_file}"; allowed: ${L0_FILE_ORDER.join(", ")}`,
+      );
+    }
+
+    const addition = raw.proposed_addition.trim();
+    if (!addition) {
+      throw new Error(`L0 proposal "${id}" has an empty addition`);
+    }
+    if (containsForbiddenPromptMarker(addition)) {
+      throw new SystemPromptIntegrityError(
+        `Forbidden prompt marker detected in L0 proposal "${id}"`,
+      );
+    }
+
+    const resolvedL0Dir = resolve(this.l0Dir);
+    const targetPath = join(this.l0Dir, raw.target_file);
+    const resolvedTarget = resolve(targetPath);
+    if (!resolvedTarget.startsWith(`${resolvedL0Dir}${sep}`)) {
+      throw new Error(`L0 proposal target path escapes l0Dir: "${raw.target_file}"`);
+    }
+
+    const existingSections: string[] = [];
+    let existingTargetContent = "";
+    for (const filename of L0_FILE_ORDER) {
+      const filePath = join(this.l0Dir, filename);
+      let content: string;
+      try {
+        content = readFileSync(filePath, "utf8");
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        throw new Error(`Failed to read L0 file "${filename}" at "${filePath}": ${message}`);
+      }
+      if (filename === raw.target_file) {
+        existingTargetContent = content;
+        const projected = `${content.trimEnd()}\n\n${addition}\n`;
+        existingSections.push(projected.trim());
+      } else {
+        existingSections.push(content.trim());
+      }
+    }
+
+    const projectedText = existingSections.join("\n\n");
+    const projectedBytes = Buffer.byteLength(projectedText, "utf8");
+    if (projectedBytes > L0_MAX_BYTES) {
+      throw new L0BudgetExceededError(projectedBytes, L0_MAX_BYTES);
+    }
+
+    const nextContent = `${existingTargetContent.trimEnd()}\n\n${addition}\n`;
+    writeFileSync(targetPath, nextContent, "utf8");
+    try {
+      const proposal = this.dream.resolveL0Proposal(id, "approved");
+      if (!proposal) {
+        throw new Error(`L0 proposal "${id}" could not be marked approved (no longer pending)`);
+      }
+      const l0 = this.reloadL0();
+      return { proposal, targetPath, l0 };
+    } catch (err) {
+      writeFileSync(targetPath, existingTargetContent, "utf8");
+      throw err;
+    }
+  }
+
+  renderZoneB(now: Date = new Date(), options?: { sessionId?: string }): RenderDreamedZoneBResult {
     return renderDreamedZoneB({
       slots: this.l1.slots.listSlots(),
       topics: this.l1.topics.listActive(100),
-      latestRecap: this.l2.getLatestRecap(),
+      latestRecap: this.l2.getLatestRecap(options?.sessionId),
       narratives: this.l1.narratives.listRecent(50),
       now,
     });

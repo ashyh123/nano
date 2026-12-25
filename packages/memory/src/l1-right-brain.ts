@@ -16,6 +16,25 @@ import { containsForbiddenPromptMarker } from "./system-prompt-budget.js";
 const HALF_LIFE_DAYS = 10;
 const MS_PER_DAY = 86_400_000;
 
+export const DEFAULT_HYBRID_MIN_SIMILARITY = 0.62;
+export const DEFAULT_HYBRID_SLOT_MIN_SIMILARITY = 0.65;
+export const DEFAULT_HYBRID_RELATIVE_DROP = 0.08;
+export const DEFAULT_NARRATIVE_DEDUP_THRESHOLD = 0.88;
+export const DEFAULT_NARRATIVE_CONFLICT_THRESHOLD = 0.72;
+
+export function filterByRelativeDrop<T extends { similarity: number }>(
+  hits: T[],
+  minSim: number,
+  relativeDrop: number,
+): T[] {
+  if (hits.length === 0) {
+    return [];
+  }
+  const topSim = Math.max(...hits.map((h) => h.similarity));
+  const cutoff = Math.max(minSim, topSim - relativeDrop);
+  return hits.filter((h) => h.similarity >= cutoff);
+}
+
 export type MemoryWriteBoundCode =
   | "SLOT_KEY_TOO_LARGE"
   | "SLOT_VALUE_TOO_LARGE"
@@ -457,6 +476,42 @@ export class NarrativeStream {
     };
   }
 
+  updateById(
+    id: string,
+    content: string,
+    tags: string[],
+    importance: number,
+    createdAt: string = new Date().toISOString(),
+  ): NarrativeEntry | null {
+    if (!Number.isFinite(importance) || importance < 0) {
+      throw new MemoryWriteBoundError(
+        "INVALID_IMPORTANCE",
+        `Narrative importance must be a finite non-negative number (got ${importance})`,
+      );
+    }
+    this.guard.assertNarrativeWrite(content, tags);
+
+    const tagsJson = JSON.stringify(tags);
+    const result = this.db
+      .prepare(
+        `UPDATE l1_narrative_stream
+         SET content = ?, tags = ?, importance = ?, created_at = ?
+         WHERE id = ?`,
+      )
+      .run(content, tagsJson, importance, createdAt, id);
+    if (result.changes === 0) {
+      return null;
+    }
+
+    return {
+      id,
+      content,
+      tags: [...tags],
+      importance,
+      createdAt,
+    };
+  }
+
   recall(query: string, limit: number = 10, now: Date = new Date()): NarrativeRecallResult[] {
     const safeLimit = Math.max(1, limit);
     const candidateLimit = Math.max(safeLimit * 3, 50);
@@ -844,10 +899,28 @@ export class TopicIndex {
   }
 }
 
+export interface NarrativeConflictCandidate {
+  id: string;
+  content: string;
+  tags: string[];
+  similarity: number;
+}
+
+export interface SmartNarrativeWriteResult {
+  action: "created" | "merged_duplicate";
+  entry: NarrativeEntry;
+  mergedFromId?: string;
+  similarity?: number;
+  potentialConflicts: NarrativeConflictCandidate[];
+}
+
 export interface UnifiedRecallOptions {
   limit?: number;
   slotPrefix?: string;
   now?: Date;
+  minSimilarity?: number;
+  slotMinSimilarity?: number;
+  relativeDrop?: number;
 }
 
 export interface UnifiedRecallResult {
@@ -951,12 +1024,16 @@ export class L1RightBrain {
     }
 
     const limit = Math.max(1, opts?.limit ?? 10);
+    const minSimilarity = opts?.minSimilarity ?? DEFAULT_HYBRID_MIN_SIMILARITY;
+    const slotMinSimilarity = opts?.slotMinSimilarity ?? DEFAULT_HYBRID_SLOT_MIN_SIMILARITY;
+    const relativeDrop = opts?.relativeDrop ?? DEFAULT_HYBRID_RELATIVE_DROP;
+
     let vecHits: VectorSearchHit[];
     try {
       vecHits = await this.vectors.search(trimmedQuery, {
         entityTypes: ["narrative", "topic", "slot"],
         limit: Math.max(limit * 3, 20),
-        minSimilarity: 0.35,
+        minSimilarity: Math.min(minSimilarity, slotMinSimilarity),
       });
     } catch {
       return {
@@ -965,15 +1042,27 @@ export class L1RightBrain {
       };
     }
 
-    const narrativeVecHits = vecHits
-      .filter((h) => h.entityType === "narrative")
-      .map((h) => ({ id: h.entityId, similarity: h.similarity }));
-    const topicVecHits = vecHits
-      .filter((h) => h.entityType === "topic")
-      .map((h) => ({ id: h.entityId, similarity: h.similarity }));
-    const slotVecHits = vecHits
-      .filter((h) => h.entityType === "slot" && h.similarity >= 0.45)
-      .map((h) => ({ id: h.entityId, similarity: h.similarity }));
+    const narrativeVecHits = filterByRelativeDrop(
+      vecHits
+        .filter((h) => h.entityType === "narrative")
+        .map((h) => ({ id: h.entityId, similarity: h.similarity })),
+      minSimilarity,
+      relativeDrop,
+    );
+    const topicVecHits = filterByRelativeDrop(
+      vecHits
+        .filter((h) => h.entityType === "topic")
+        .map((h) => ({ id: h.entityId, similarity: h.similarity })),
+      minSimilarity,
+      relativeDrop,
+    );
+    const slotVecHits = filterByRelativeDrop(
+      vecHits
+        .filter((h) => h.entityType === "slot")
+        .map((h) => ({ id: h.entityId, similarity: h.similarity })),
+      slotMinSimilarity,
+      relativeDrop,
+    );
 
     // Merge slots respecting slotPrefix
     const slotByKey = new Map<string, StateSlot>();
@@ -1052,6 +1141,92 @@ export class L1RightBrain {
       topics: mergedTopics,
       provenance,
       retrievalMode: "hybrid",
+    };
+  }
+
+  async appendNarrativeSmart(
+    content: string,
+    tags: string[] = [],
+    importance: number = 1.0,
+    options?: { dedupThreshold?: number; conflictThreshold?: number },
+  ): Promise<SmartNarrativeWriteResult> {
+    if (!Number.isFinite(importance) || importance < 0) {
+      throw new MemoryWriteBoundError(
+        "INVALID_IMPORTANCE",
+        `Narrative importance must be a finite non-negative number (got ${importance})`,
+      );
+    }
+    this.narratives.guard.assertNarrativeWrite(content, tags);
+
+    const dedupThreshold = options?.dedupThreshold ?? DEFAULT_NARRATIVE_DEDUP_THRESHOLD;
+    const conflictThreshold = options?.conflictThreshold ?? DEFAULT_NARRATIVE_CONFLICT_THRESHOLD;
+
+    let vecHits: VectorSearchHit[] = [];
+    if (this.vectors.hasProvider) {
+      try {
+        vecHits = await this.vectors.search(content, {
+          entityTypes: ["narrative"],
+          limit: 3,
+          minSimilarity: conflictThreshold,
+        });
+      } catch {
+        vecHits = [];
+      }
+    }
+
+    const topHit = vecHits[0];
+    if (topHit && topHit.similarity >= dedupThreshold) {
+      const existing = this.narratives.getByIds([topHit.entityId])[0];
+      if (existing) {
+        const mergedTags = Array.from(new Set([...existing.tags, ...tags])).slice(
+          0,
+          this.writeBudget.maxNarrativeTags,
+        );
+        const mergedImportance = Math.max(existing.importance, importance);
+        const updated = this.narratives.updateById(
+          existing.id,
+          content,
+          mergedTags,
+          mergedImportance,
+        );
+        if (updated) {
+          await this.indexNarrative(updated).catch(() => {});
+          return {
+            action: "merged_duplicate",
+            entry: updated,
+            mergedFromId: existing.id,
+            similarity: topHit.similarity,
+            potentialConflicts: [],
+          };
+        }
+      }
+    }
+
+    const conflictHits = vecHits.filter(
+      (h) => h.similarity >= conflictThreshold && h.similarity < dedupThreshold,
+    );
+    const conflictEntries = this.narratives.getByIds(conflictHits.map((h) => h.entityId));
+    const entryById = new Map(conflictEntries.map((e) => [e.id, e]));
+    const potentialConflicts: NarrativeConflictCandidate[] = [];
+    for (const hit of conflictHits) {
+      const existing = entryById.get(hit.entityId);
+      if (!existing) {
+        continue;
+      }
+      potentialConflicts.push({
+        id: existing.id,
+        content: existing.content,
+        tags: existing.tags,
+        similarity: hit.similarity,
+      });
+    }
+
+    const entry = this.narratives.append(content, tags, importance);
+    void this.indexNarrative(entry).catch(() => {});
+    return {
+      action: "created",
+      entry,
+      potentialConflicts,
     };
   }
 

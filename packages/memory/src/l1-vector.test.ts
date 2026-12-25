@@ -4,12 +4,19 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
   DEFAULT_EMBEDDING_DIMS,
+  DEFAULT_HYBRID_MIN_SIMILARITY,
+  DEFAULT_HYBRID_RELATIVE_DROP,
+  DEFAULT_HYBRID_SLOT_MIN_SIMILARITY,
+  DEFAULT_NARRATIVE_CONFLICT_THRESHOLD,
+  DEFAULT_NARRATIVE_DEDUP_THRESHOLD,
   type EmbeddingProvider,
   type EmbeddingTaskType,
+  filterByRelativeDrop,
   fuseRrf,
   L1RightBrain,
   L1VectorStore,
   MemoryStore,
+  MemoryWriteBoundError,
   normalizeL2,
   openMemoryDb,
 } from "./index.js";
@@ -306,5 +313,220 @@ describe("L1 local-first hybrid vector search", () => {
     expect(hybrid.slots.map((s) => s.key)).toEqual(["user.coffee"]);
 
     store.close();
+  });
+});
+
+/**
+ * Controlled embedding provider that assigns exact cosine similarity against
+ * unit axis e0 using [s, sqrt(1 - s^2), 0, ...].
+ */
+class ControlledSimilarityProvider implements EmbeddingProvider {
+  readonly model = "controlled-sim-1024";
+  readonly dims = DEFAULT_EMBEDDING_DIMS;
+  private readonly simByText = new Map<string, number>();
+  shouldThrow = false;
+
+  setSimilarity(text: string, similarityToAxis0: number): void {
+    this.simByText.set(text, similarityToAxis0);
+  }
+
+  async embed(text: string): Promise<Float32Array> {
+    if (this.shouldThrow) {
+      throw new Error("Controlled provider failure");
+    }
+    const baseText = text.replace(/\s+\[[^\]]*\]$/, "");
+    const sim = this.simByText.get(text) ?? this.simByText.get(baseText) ?? 0;
+    const clamped = Math.max(-1, Math.min(1, sim));
+    const vec = new Float32Array(this.dims);
+    vec[0] = clamped;
+    vec[1] = Math.sqrt(Math.max(0, 1 - clamped * clamped));
+    return normalizeL2(vec);
+  }
+}
+
+describe("L1 vector threshold calibration and online write dedup/conflicts", () => {
+  let tempDir: string;
+
+  beforeEach(() => {
+    tempDir = mkdtempSync(join(tmpdir(), "pa-l1-cal-test-"));
+  });
+
+  afterEach(() => {
+    rmSync(tempDir, { recursive: true, force: true });
+  });
+
+  it("exports calibrated defaults and filters noise below minSimilarity 0.62", async () => {
+    expect(DEFAULT_HYBRID_MIN_SIMILARITY).toBe(0.62);
+    expect(DEFAULT_HYBRID_SLOT_MIN_SIMILARITY).toBe(0.65);
+    expect(DEFAULT_HYBRID_RELATIVE_DROP).toBe(0.08);
+    expect(DEFAULT_NARRATIVE_DEDUP_THRESHOLD).toBe(0.88);
+    expect(DEFAULT_NARRATIVE_CONFLICT_THRESHOLD).toBe(0.72);
+
+    const provider = new ControlledSimilarityProvider();
+    provider.setSimilarity("query", 1.0);
+    provider.setSimilarity("noisy note alpha", 0.59);
+    provider.setSimilarity("relevant note beta", 0.69);
+
+    const store = new MemoryStore({
+      dbPath: join(tempDir, "memory.db"),
+      l0Dir: join(tempDir, "l0"),
+      embeddingProvider: provider,
+    });
+
+    const noisy = store.l1.narratives.append("noisy note alpha");
+    const relevant = store.l1.narratives.append("relevant note beta");
+    await store.l1.indexNarrative(noisy);
+    await store.l1.indexNarrative(relevant);
+
+    const hybrid = await store.l1.recallHybrid("query", { limit: 10 });
+    expect(hybrid.retrievalMode).toBe("hybrid");
+    const ids = hybrid.narratives.map((n) => n.id);
+    expect(ids).toContain(relevant.id);
+    expect(ids).not.toContain(noisy.id);
+
+    store.close();
+  });
+
+  it("applies relativeDrop filtering (Top-1=0.92 keeps 0.85 and drops 0.70)", async () => {
+    expect(filterByRelativeDrop([], 0.55, 0.12)).toEqual([]);
+
+    const provider = new ControlledSimilarityProvider();
+    provider.setSimilarity("query", 1.0);
+    provider.setSimilarity("top match gamma", 0.92);
+    provider.setSimilarity("near match delta", 0.85);
+    provider.setSimilarity("tail match epsilon", 0.7);
+
+    const store = new MemoryStore({
+      dbPath: join(tempDir, "memory.db"),
+      l0Dir: join(tempDir, "l0"),
+      embeddingProvider: provider,
+    });
+
+    const top = store.l1.narratives.append("top match gamma");
+    const near = store.l1.narratives.append("near match delta");
+    const tail = store.l1.narratives.append("tail match epsilon");
+    await store.l1.indexNarrative(top);
+    await store.l1.indexNarrative(near);
+    await store.l1.indexNarrative(tail);
+
+    const hybrid = await store.l1.recallHybrid("query", { limit: 10 });
+    const ids = hybrid.narratives.map((n) => n.id);
+    expect(ids).toContain(top.id);
+    expect(ids).toContain(near.id);
+    expect(ids).not.toContain(tail.id);
+
+    store.close();
+  });
+
+  it("appendNarrativeSmart merges duplicate in-place (>= 0.88) preserving id, unioning tags, keeping max importance", async () => {
+    const provider = new ControlledSimilarityProvider();
+    provider.setSimilarity("Prefer oat milk latte without sugar", 1.0);
+    provider.setSimilarity("Prefer unsweetened oat milk latte daily", 0.91);
+
+    const store = new MemoryStore({
+      dbPath: join(tempDir, "memory.db"),
+      l0Dir: join(tempDir, "l0"),
+      embeddingProvider: provider,
+    });
+
+    const first = await store.l1.appendNarrativeSmart(
+      "Prefer oat milk latte without sugar",
+      ["coffee", "morning"],
+      0.8,
+    );
+    expect(first.action).toBe("created");
+    expect(first.potentialConflicts).toEqual([]);
+    // Ensure initial vector is persisted before second call
+    await store.l1.indexNarrative(first.entry);
+
+    const merged = await store.l1.appendNarrativeSmart(
+      "Prefer unsweetened oat milk latte daily",
+      ["morning", "health"],
+      0.5,
+    );
+    expect(merged.action).toBe("merged_duplicate");
+    expect(merged.entry.id).toBe(first.entry.id);
+    expect(merged.mergedFromId).toBe(first.entry.id);
+    expect(merged.similarity).toBeGreaterThanOrEqual(0.88);
+    expect(merged.potentialConflicts).toEqual([]);
+    expect(merged.entry.content).toBe("Prefer unsweetened oat milk latte daily");
+    expect(merged.entry.tags).toEqual(["coffee", "morning", "health"]);
+    expect(merged.entry.importance).toBe(0.8);
+
+    // No second row created
+    expect(store.l1.narratives.listRecent(10)).toHaveLength(1);
+    // FTS5 update trigger synced updated content
+    expect(store.l1.narratives.recall("unsweetened", 5).map((n) => n.id)).toEqual([first.entry.id]);
+    expect(store.l1.narratives.recall("sugar", 5)).toHaveLength(0);
+    // Missing row update returns null
+    expect(store.l1.narratives.updateById("non-existent-id", "x", [], 1)).toBeNull();
+
+    store.close();
+  });
+
+  it("appendNarrativeSmart creates entry and surfaces potentialConflicts for [0.72, 0.88)", async () => {
+    const provider = new ControlledSimilarityProvider();
+    provider.setSimilarity("User prefers morning standup at 10am", 1.0);
+    provider.setSimilarity("User wants morning standup at 9am", 0.78);
+
+    const store = new MemoryStore({
+      dbPath: join(tempDir, "memory.db"),
+      l0Dir: join(tempDir, "l0"),
+      embeddingProvider: provider,
+    });
+
+    const existing = store.l1.narratives.append(
+      "User prefers morning standup at 10am",
+      ["schedule"],
+      0.7,
+    );
+    await store.l1.indexNarrative(existing);
+
+    const res = await store.l1.appendNarrativeSmart(
+      "User wants morning standup at 9am",
+      ["schedule"],
+      0.9,
+    );
+    expect(res.action).toBe("created");
+    expect(res.entry.id).not.toBe(existing.id);
+    expect(res.potentialConflicts).toHaveLength(1);
+    expect(res.potentialConflicts[0]?.id).toBe(existing.id);
+    expect(res.potentialConflicts[0]?.content).toBe("User prefers morning standup at 10am");
+    expect(res.potentialConflicts[0]?.tags).toEqual(["schedule"]);
+    expect(res.potentialConflicts[0]?.similarity).toBeCloseTo(0.78, 2);
+
+    expect(store.l1.narratives.listRecent(10)).toHaveLength(2);
+
+    store.close();
+  });
+
+  it("appendNarrativeSmart gracefully falls back to created when provider is null or throws", async () => {
+    const noProviderStore = new MemoryStore({
+      dbPath: join(tempDir, "no-provider.db"),
+      l0Dir: join(tempDir, "l0-none"),
+      embeddingProvider: null,
+    });
+
+    const r1 = await noProviderStore.l1.appendNarrativeSmart("Offline note one", ["a"], 0.6);
+    expect(r1.action).toBe("created");
+    expect(r1.potentialConflicts).toEqual([]);
+    await expect(
+      noProviderStore.l1.appendNarrativeSmart("bad importance", [], -1),
+    ).rejects.toBeInstanceOf(MemoryWriteBoundError);
+    noProviderStore.close();
+
+    const throwingProvider = new ControlledSimilarityProvider();
+    throwingProvider.shouldThrow = true;
+    const throwingStore = new MemoryStore({
+      dbPath: join(tempDir, "throwing.db"),
+      l0Dir: join(tempDir, "l0-throw"),
+      embeddingProvider: throwingProvider,
+    });
+
+    const r2 = await throwingStore.l1.appendNarrativeSmart("Fallback note two", ["b"], 0.7);
+    expect(r2.action).toBe("created");
+    expect(r2.potentialConflicts).toEqual([]);
+    expect(throwingStore.l1.narratives.listRecent(10)).toHaveLength(1);
+    throwingStore.close();
   });
 });
