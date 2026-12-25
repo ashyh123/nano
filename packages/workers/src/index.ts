@@ -6,6 +6,7 @@ export * from "./ego-pi-extension.js";
 export * from "./google-models.js";
 export * from "./headless-worker.js";
 export * from "./herdr-agent-worker.js";
+export * from "./model-pricing.js";
 export * from "./output-capture.js";
 export * from "./pi-worker.js";
 export * from "./sedna-pi-extension.js";

@@ -1,6 +1,7 @@
 import type { Api, Context, Model, SimpleStreamOptions } from "@mariozechner/pi-ai";
 import { streamSimpleGoogle } from "@mariozechner/pi-ai/google";
 import type { ModelRegistry } from "@mariozechner/pi-coding-agent";
+import { getModelPricing, toPiModelCost } from "./model-pricing.js";
 
 export const GOOGLE_AI_STUDIO_BASE_URL = "https://generativelanguage.googleapis.com/v1beta";
 export const DEFAULT_GOOGLE_HELIUM_MODEL_ID = "gemini-4-helium";
@@ -31,6 +32,14 @@ const GEMINI_4_THINKING_LEVEL_MAP: Model<Api>["thinkingLevelMap"] = {
   high: "HIGH",
 };
 
+function resolveGoogleModelCost(modelId: string): GoogleModelDefinition["cost"] {
+  const rates = getModelPricing(modelId);
+  if (!rates) {
+    return { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
+  }
+  return toPiModelCost(rates);
+}
+
 export const GOOGLE_GEMINI_HELIUM_MODEL: GoogleModelDefinition = {
   id: DEFAULT_GOOGLE_HELIUM_MODEL_ID,
   name: "Gemini 4 Helium",
@@ -39,7 +48,7 @@ export const GOOGLE_GEMINI_HELIUM_MODEL: GoogleModelDefinition = {
   reasoning: true,
   thinkingLevelMap: GEMINI_4_THINKING_LEVEL_MAP,
   input: ["text", "image"],
-  cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+  cost: resolveGoogleModelCost(DEFAULT_GOOGLE_HELIUM_MODEL_ID),
   contextWindow: 1_048_576,
   maxTokens: 65_536,
 };
@@ -54,7 +63,7 @@ export const GOOGLE_GEMINI_4_MODELS: GoogleModelDefinition[] = [
     reasoning: true,
     thinkingLevelMap: GEMINI_4_THINKING_LEVEL_MAP,
     input: ["text", "image"],
-    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+    cost: resolveGoogleModelCost("gemini-helium"),
     contextWindow: 1_048_576,
     maxTokens: 65_536,
   },
@@ -66,7 +75,7 @@ export const GOOGLE_GEMINI_4_MODELS: GoogleModelDefinition[] = [
     reasoning: true,
     thinkingLevelMap: GEMINI_4_THINKING_LEVEL_MAP,
     input: ["text", "image"],
-    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+    cost: resolveGoogleModelCost("gemini-4-hydrogen"),
     contextWindow: 1_048_576,
     maxTokens: 65_536,
   },
@@ -78,7 +87,7 @@ export const GOOGLE_GEMINI_4_MODELS: GoogleModelDefinition[] = [
     reasoning: true,
     thinkingLevelMap: GEMINI_4_THINKING_LEVEL_MAP,
     input: ["text", "image"],
-    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+    cost: resolveGoogleModelCost("gemini-4-neon"),
     contextWindow: 1_048_576,
     maxTokens: 65_536,
   },
@@ -90,7 +99,7 @@ export const GOOGLE_GEMINI_4_MODELS: GoogleModelDefinition[] = [
     reasoning: true,
     thinkingLevelMap: GEMINI_4_THINKING_LEVEL_MAP,
     input: ["text", "image"],
-    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+    cost: resolveGoogleModelCost("gemini-4-carbon"),
     contextWindow: 1_048_576,
     maxTokens: 32_768,
   },
@@ -102,7 +111,7 @@ export const GOOGLE_GEMINI_4_MODELS: GoogleModelDefinition[] = [
     reasoning: true,
     thinkingLevelMap: GEMINI_4_THINKING_LEVEL_MAP,
     input: ["text", "image"],
-    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+    cost: resolveGoogleModelCost("gemini-4-argon"),
     contextWindow: 1_048_576,
     maxTokens: 32_768,
   },

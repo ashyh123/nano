@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process";
+import os from "node:os";
 import path from "node:path";
 import {
   type HerdrAgentKind,
@@ -20,7 +21,13 @@ import {
   sliceTailLines,
 } from "./pi-worker.js";
 import { defaultExec, type ExecFn } from "./sedna-runner.js";
-import { buildSanitizedWorkerEnv } from "./worker-sandbox.js";
+import {
+  buildSanitizedWorkerEnv,
+  buildTernSeatbeltProfile,
+  resolveTernSandboxMode,
+  type WorkerSandboxMode,
+  wrapCommandWithSeatbelt,
+} from "./worker-sandbox.js";
 
 /** Default total wall-clock wait budget for a Tern agent session (30 minutes). */
 export const DEFAULT_TERN_WAIT_TIMEOUT_MS = 30 * 60 * 1000;
@@ -106,6 +113,9 @@ export interface TernAgentWorkerOptions {
   devinConfigPath?: string;
   blockedConfirmActions?: BlockedConfirmationAction[];
   autoConfirmMaxAttempts?: number;
+  sandboxMode?: WorkerSandboxMode;
+  l0Dir?: string;
+  sandboxExecBin?: string;
 }
 
 function splitOutputLines(text: string): string[] {
@@ -266,6 +276,9 @@ export class TernAgentWorker implements WorkerRunner {
   private readonly devinConfigPath?: string;
   private readonly blockedConfirmActions: BlockedConfirmationAction[];
   private readonly autoConfirmMaxAttempts: number;
+  private readonly sandboxMode?: WorkerSandboxMode;
+  private readonly l0Dir?: string;
+  private readonly sandboxExecBin?: string;
 
   constructor(options: TernAgentWorkerOptions = {}) {
     this.tern = options.tern ?? new TernAdapter();
@@ -282,6 +295,42 @@ export class TernAgentWorker implements WorkerRunner {
     this.devinConfigPath = (options.devinConfigPath ?? process.env.PA_HERDR_DEVIN_CONFIG)?.trim();
     this.blockedConfirmActions = options.blockedConfirmActions ?? DEFAULT_BLOCKED_CONFIRM_ACTIONS;
     this.autoConfirmMaxAttempts = options.autoConfirmMaxAttempts ?? 3;
+    this.sandboxMode = options.sandboxMode;
+    this.l0Dir = options.l0Dir;
+    this.sandboxExecBin = options.sandboxExecBin;
+  }
+
+  private wrapCommandForExecution(
+    command: readonly string[],
+    spec: WorkerTaskSpec,
+    workdir: string,
+  ): string[] {
+    const [executable, ...args] = command;
+    if (!executable) {
+      return [...command];
+    }
+    const mode = this.sandboxMode ?? resolveTernSandboxMode(process.env, this.sandboxExecBin);
+    if (mode !== "seatbelt") {
+      return [...command];
+    }
+    const metadataL0Dir =
+      typeof spec.metadata?.l0Dir === "string" && spec.metadata.l0Dir.trim().length > 0
+        ? spec.metadata.l0Dir.trim()
+        : undefined;
+    const effectiveL0Dir = this.l0Dir ?? metadataL0Dir ?? process.env.PA_L0_DIR?.trim();
+    const profile = buildTernSeatbeltProfile({
+      worktreePath: workdir,
+      tmpDir: os.tmpdir(),
+      ...(spec.repoRoot ? { repoRoot: spec.repoRoot } : {}),
+      ...(effectiveL0Dir ? { l0Dir: effectiveL0Dir } : {}),
+    });
+    const wrapped = wrapCommandWithSeatbelt(executable, args, {
+      workdir,
+      mode,
+      profile,
+      sandboxExecBin: this.sandboxExecBin,
+    });
+    return [wrapped.command, ...wrapped.args];
   }
 
   private matchConfirmationAction(output: string): BlockedConfirmationAction | undefined {
@@ -394,7 +443,8 @@ export class TernAgentWorker implements WorkerRunner {
       worktreeBaseRef,
       herdrReceiptFields,
     } = params;
-    const [executable = agentKind, ...args] = command;
+    const wrappedCommand = this.wrapCommandForExecution(command, spec, workdir);
+    const [executable = agentKind, ...args] = wrappedCommand;
 
     let capturedOutput = "";
     let pendingProgress = "";
@@ -745,10 +795,11 @@ export class TernAgentWorker implements WorkerRunner {
     });
 
     try {
+      const ternCommand = this.wrapCommandForExecution(command, spec, workdir);
       const created = await this.tern.newSession({
         name: sessionName,
         cwd: workdir,
-        command,
+        command: ternCommand,
         keepOpen: true,
         disableTsp: this.disableTsp,
       });

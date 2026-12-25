@@ -1,10 +1,15 @@
 import { type TelemetrySummary, TelemetrySummarySchema } from "@pa/protocol";
+import { computeUsageCostUsd } from "./model-pricing.js";
 
 export interface TelemetrySessionLike<TEvent = unknown> {
   subscribe?: (listener: (event: TEvent) => void) => (() => void) | undefined;
   getContextUsage?: () => { tokens?: number | null; contextWindow?: number | null } | undefined;
   model?: { id?: string | null } | null;
   thinkingLevel?: string | null;
+}
+
+export interface SessionTelemetryCollectorOptions {
+  env?: NodeJS.ProcessEnv;
 }
 
 export interface SessionTelemetryCollector {
@@ -41,15 +46,29 @@ function toNonEmptyString(value: unknown): string | undefined {
   return trimmed.length > 0 ? trimmed : undefined;
 }
 
+function firstNonNegativeInt(...values: unknown[]): number | undefined {
+  for (const value of values) {
+    const parsed = toNonNegativeInt(value);
+    if (parsed !== undefined) return parsed;
+  }
+  return undefined;
+}
+
 export function createSessionTelemetryCollector<TEvent>(
   session: TelemetrySessionLike<TEvent>,
+  options?: SessionTelemetryCollectorOptions,
 ): SessionTelemetryCollector {
+  const env = options?.env ?? process.env;
   let inputTokens = 0;
   let hasInputTokens = false;
   let outputTokens = 0;
   let hasOutputTokens = false;
   let cacheReadTokens = 0;
   let hasCacheReadTokens = false;
+  let cacheWriteTokens = 0;
+  let hasCacheWriteTokens = false;
+  let thinkingTokens = 0;
+  let hasThinkingTokens = false;
   let costUsd = 0;
   let hasCostUsd = false;
   let toolCalls = 0;
@@ -87,10 +106,43 @@ export function createSessionTelemetryCollector<TEvent>(
         cacheReadTokens += cacheRead;
         hasCacheReadTokens = true;
       }
-      if (isRecord(usage.cost)) {
-        const totalCost = toNonNegativeFinite(usage.cost.total);
-        if (totalCost !== undefined) {
-          costUsd += totalCost;
+      const cacheWrite = firstNonNegativeInt(usage.cacheWrite, usage.cacheWriteTokens);
+      if (cacheWrite !== undefined) {
+        cacheWriteTokens += cacheWrite;
+        hasCacheWriteTokens = true;
+      }
+      const thinking = firstNonNegativeInt(
+        usage.thinking,
+        usage.thinkingTokens,
+        usage.reasoningTokens,
+      );
+      if (thinking !== undefined) {
+        thinkingTokens += thinking;
+        hasThinkingTokens = true;
+      }
+
+      const explicitCost = isRecord(usage.cost) ? toNonNegativeFinite(usage.cost.total) : undefined;
+      if (explicitCost !== undefined && explicitCost > 0) {
+        costUsd += explicitCost;
+        hasCostUsd = true;
+      } else {
+        const messageModel = toNonEmptyString(message.model) ?? toNonEmptyString(session.model?.id);
+        const computedCost = computeUsageCostUsd(
+          messageModel,
+          {
+            inputTokens: input,
+            outputTokens: output,
+            cacheReadTokens: cacheRead,
+            cacheWriteTokens: cacheWrite,
+            thinkingTokens: thinking,
+          },
+          env,
+        );
+        if (computedCost !== undefined) {
+          costUsd += computedCost;
+          hasCostUsd = true;
+        } else if (explicitCost !== undefined) {
+          costUsd += explicitCost;
           hasCostUsd = true;
         }
       }
@@ -131,7 +183,7 @@ export function createSessionTelemetryCollector<TEvent>(
     const model = toNonEmptyString(session.model?.id);
     const thinkingLevel = toNonEmptyString(session.thinkingLevel);
 
-    return TelemetrySummarySchema.parse({
+    const payload: Record<string, unknown> = {
       durationMs,
       ...(model !== undefined ? { model } : {}),
       ...(thinkingLevel !== undefined ? { thinkingLevel } : {}),
@@ -142,7 +194,17 @@ export function createSessionTelemetryCollector<TEvent>(
       ...(contextWindow !== undefined ? { contextWindow } : {}),
       ...(hasSubscribe ? { toolCalls } : {}),
       ...(hasCostUsd ? { costUsd } : {}),
-    });
+    };
+
+    const shape = TelemetrySummarySchema.shape as Record<string, unknown>;
+    if (hasCacheWriteTokens && "cacheWriteTokens" in shape) {
+      payload.cacheWriteTokens = cacheWriteTokens;
+    }
+    if (hasThinkingTokens && "thinkingTokens" in shape) {
+      payload.thinkingTokens = thinkingTokens;
+    }
+
+    return TelemetrySummarySchema.parse(payload);
   };
 
   return { finish, dispose };

@@ -1,5 +1,7 @@
 import { type ChildProcess, spawn } from "node:child_process";
 import { EventEmitter } from "node:events";
+import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { PassThrough } from "node:stream";
 import type { WorkerMessage, WorkerTaskSpec } from "@pa/protocol";
@@ -323,6 +325,7 @@ describe("TernAgentWorker execution", () => {
       exec,
       progressPollMs: 15,
       waitSliceSeconds: 5,
+      sandboxMode: "off",
     });
     const receipt = await worker.execute(makeSpec({ herdrAgent: "auto" }), ctx);
 
@@ -497,12 +500,18 @@ describe("TernAgentWorker execution", () => {
 
 describe("TernAgentWorker direct spawn fallback", () => {
   const originalExecutionMode = process.env.PA_TERN_EXECUTION_MODE;
+  const originalSandboxMode = process.env.PA_TERN_SANDBOX;
 
   afterEach(() => {
     if (originalExecutionMode === undefined) {
       delete process.env.PA_TERN_EXECUTION_MODE;
     } else {
       process.env.PA_TERN_EXECUTION_MODE = originalExecutionMode;
+    }
+    if (originalSandboxMode === undefined) {
+      delete process.env.PA_TERN_SANDBOX;
+    } else {
+      process.env.PA_TERN_SANDBOX = originalSandboxMode;
     }
   });
 
@@ -525,6 +534,7 @@ describe("TernAgentWorker direct spawn fallback", () => {
       exec,
       spawnFn,
       progressPollMs: 0,
+      sandboxMode: "off",
     });
     const execPromise = worker.execute(makeSpec({ herdrAgent: "auto" }), ctx);
 
@@ -578,6 +588,7 @@ describe("TernAgentWorker direct spawn fallback", () => {
     const { ctx } = createMockContext();
 
     process.env.PA_TERN_EXECUTION_MODE = "direct";
+    process.env.PA_TERN_SANDBOX = "off";
     const worker = new TernAgentWorker({ tern, exec, spawnFn });
     const execPromise = worker.execute(makeSpec({ herdrAgent: "pi" }), ctx);
 
@@ -775,7 +786,13 @@ describe("TernAgentWorker direct spawn fallback", () => {
     const exec = createMockExec();
     const { ctx } = createMockContext();
 
-    const worker = new TernAgentWorker({ tern, exec, spawnFn, executionMode: "direct" });
+    const worker = new TernAgentWorker({
+      tern,
+      exec,
+      spawnFn,
+      executionMode: "direct",
+      sandboxMode: "off",
+    });
     const execPromise = worker.execute(makeSpec({ herdrAgent: "codex" }), ctx);
 
     await sleep(10);
@@ -787,6 +804,85 @@ describe("TernAgentWorker direct spawn fallback", () => {
     expect(receipt.verification.passed).toBe(false);
     expect(receipt.verification.evidence).toContain('CLI "codex" not found in PATH');
     expect(receipt.nextActions[0]).toContain("PATH");
+  });
+
+  it("wraps both tern.newSession and executeDirect commands with Seatbelt by default on macOS and respects PA_TERN_SANDBOX=off", async () => {
+    const canRunSeatbelt = process.platform === "darwin" && fs.existsSync("/usr/bin/sandbox-exec");
+    const workdir = fs.mkdtempSync(path.join(os.tmpdir(), "pa-tern-wrap-"));
+    try {
+      delete process.env.PA_TERN_SANDBOX;
+
+      // 1. tern.newSession path
+      const tern = createMockTern();
+      const exec = createMockExec();
+      const ternWorker = new TernAgentWorker({ tern, exec, progressPollMs: 0 });
+      await ternWorker.execute(
+        makeSpec({ herdrAgent: "codex", cwd: workdir, repoRoot: workdir }),
+        createMockContext().ctx,
+      );
+      const ternCmd = vi.mocked(tern.newSession).mock.calls[0]?.[0]?.command ?? [];
+      if (canRunSeatbelt) {
+        expect(ternCmd[0]).toBe("/usr/bin/sandbox-exec");
+        expect(ternCmd[1]).toBe("-p");
+        expect(ternCmd[2]).toContain('.ssh"');
+        expect(ternCmd[2]).toContain('.config/gh"');
+        expect(ternCmd[2]).toContain('/data/l0(/|$)"');
+        expect(ternCmd[3]).toBe("codex");
+      } else {
+        expect(ternCmd[0]).toBe("codex");
+      }
+
+      // 2. executeDirect path
+      const mockChild = createMockChild();
+      const spawnFn = vi.fn(() => mockChild.child) as unknown as typeof spawn;
+      const directWorker = new TernAgentWorker({
+        tern: createMockTern({ isAvailable: vi.fn(async () => false) }),
+        exec,
+        spawnFn,
+        executionMode: "direct",
+      });
+      const directPromise = directWorker.execute(
+        makeSpec({ herdrAgent: "gemini", cwd: workdir }),
+        createMockContext().ctx,
+      );
+      await sleep(10);
+      mockChild.emitClose(0);
+      await directPromise;
+
+      const [directCmd, directArgs] = vi.mocked(spawnFn).mock.calls[0] ?? [];
+      if (canRunSeatbelt) {
+        expect(directCmd).toBe("/usr/bin/sandbox-exec");
+        expect(directArgs?.[0]).toBe("-p");
+        expect(directArgs?.[1]).toContain("(deny file-read* file-write*");
+        expect(directArgs?.[2]).toBe("gemini");
+      } else {
+        expect(directCmd).toBe("gemini");
+      }
+
+      // 3. PA_TERN_SANDBOX=off disables wrapping on both paths
+      process.env.PA_TERN_SANDBOX = "off";
+      const ternOff = createMockTern();
+      await new TernAgentWorker({ tern: ternOff, exec, progressPollMs: 0 }).execute(
+        makeSpec({ herdrAgent: "codex", cwd: workdir }),
+        createMockContext().ctx,
+      );
+      expect(vi.mocked(ternOff.newSession).mock.calls[0]?.[0]?.command?.[0]).toBe("codex");
+
+      const mockChildOff = createMockChild();
+      const spawnFnOff = vi.fn(() => mockChildOff.child) as unknown as typeof spawn;
+      const offPromise = new TernAgentWorker({
+        tern: createMockTern({ isAvailable: vi.fn(async () => false) }),
+        exec,
+        spawnFn: spawnFnOff,
+        executionMode: "direct",
+      }).execute(makeSpec({ herdrAgent: "gemini", cwd: workdir }), createMockContext().ctx);
+      await sleep(10);
+      mockChildOff.emitClose(0);
+      await offPromise;
+      expect(vi.mocked(spawnFnOff).mock.calls[0]?.[0]).toBe("gemini");
+    } finally {
+      fs.rmSync(workdir, { recursive: true, force: true });
+    }
   });
 
   it("streams and flushes real node child process output via event-driven pipes", async () => {

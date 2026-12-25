@@ -202,13 +202,151 @@ export function checkSensitiveWritePath(
   return { blocked: false };
 }
 
+export const DEFAULT_DENIED_CREDENTIAL_SUBDIRS = [".ssh", ".aws", ".gnupg", ".config/gh"] as const;
+
+export const DEFAULT_TERN_CLI_STATE_DIRS = [
+  ".codex",
+  ".gemini",
+  ".devin",
+  ".pi",
+  ".config/devin",
+  ".cache/antigravity",
+  ".cache/codex-runtimes",
+  ".cache/devin",
+  ".cache/node",
+  "Library/Application Support/Antigravity",
+  "Library/Application Support/Codex",
+  "Library/Application Support/Devin",
+  "Library/Caches/Codex",
+  "Library/Caches/com.openai.codex",
+  "Library/Caches/com.google.antigravity",
+] as const;
+
 export function resolveWorkerSandboxMode(env: NodeJS.ProcessEnv = process.env): WorkerSandboxMode {
   return env.PA_WORKER_SANDBOX?.trim().toLowerCase() === "seatbelt" ? "seatbelt" : "off";
+}
+
+function isSandboxExecAvailable(sandboxExecBin = "/usr/bin/sandbox-exec"): boolean {
+  if (process.platform !== "darwin") {
+    return false;
+  }
+  try {
+    fs.accessSync(sandboxExecBin, fs.constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function resolveTernSandboxMode(
+  env: NodeJS.ProcessEnv = process.env,
+  sandboxExecBin = "/usr/bin/sandbox-exec",
+): WorkerSandboxMode {
+  const raw = env.PA_TERN_SANDBOX?.trim().toLowerCase();
+  if (raw === "off" || raw === "0" || raw === "false" || raw === "none") {
+    return "off";
+  }
+  if (raw === "seatbelt") {
+    return isSandboxExecAvailable(sandboxExecBin) ? "seatbelt" : "off";
+  }
+  return isSandboxExecAvailable(sandboxExecBin) ? "seatbelt" : "off";
 }
 
 export interface BuildSeatbeltProfileOptions {
   homeDir?: string;
   l0Dir?: string;
+}
+
+export interface BuildTernSeatbeltProfileOptions {
+  worktreePath: string;
+  tmpDir?: string;
+  cliStateDirs?: readonly string[];
+  extraWriteRoots?: readonly string[];
+  l0Dir?: string;
+  repoRoot?: string;
+  homeDir?: string;
+}
+
+function expandWithCanonicalVariants(rawPaths: readonly string[], homeDir: string): string[] {
+  const expanded: string[] = [];
+  for (const raw of rawPaths) {
+    const trimmed = raw.trim();
+    if (!trimmed) continue;
+    const resolved = path.resolve(expandHomePrefix(trimmed, homeDir));
+    expanded.push(resolved, canonicalizePath(resolved));
+  }
+  return uniquePaths(expanded);
+}
+
+/**
+ * Builds a Seatbelt profile tailored for YOLO-mode coding CLIs invoked by `TernAgentWorker`.
+ * - Allows reading workspace & standard tool paths.
+ * - Allows writing to `[worktreePath, tmpDir, safe CLI state/cache dirs]` plus stdio/tty devices.
+ * - Hard-denies writes to `data/l0/` (via regex and explicit subpaths when known).
+ * - Hard-denies reads and writes to `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.config/gh`.
+ */
+export function buildTernSeatbeltProfile(options: BuildTernSeatbeltProfileOptions): string {
+  const homeDir = options.homeDir ?? os.homedir();
+  const tmpDir = options.tmpDir ?? os.tmpdir();
+  const cliStateDirs = options.cliStateDirs ?? DEFAULT_TERN_CLI_STATE_DIRS;
+
+  const resolvedCliStateRoots = cliStateDirs.map((entry) => {
+    const trimmed = entry.trim();
+    if (!trimmed) return "";
+    if (path.isAbsolute(trimmed) || trimmed === "~" || trimmed.startsWith("~/")) {
+      return expandHomePrefix(trimmed, homeDir);
+    }
+    return path.join(homeDir, trimmed);
+  });
+
+  const allowedWriteRoots = expandWithCanonicalVariants(
+    [options.worktreePath, tmpDir, ...resolvedCliStateRoots, ...(options.extraWriteRoots ?? [])],
+    homeDir,
+  );
+
+  const allowClauses = [
+    '  (literal "/dev/null")',
+    '  (literal "/dev/zero")',
+    '  (literal "/dev/tty")',
+    '  (regex #"^/dev/ttys[0-9]+$")',
+    ...allowedWriteRoots.map((root) => `  (subpath "${escapeSeatbeltString(root)}")`),
+  ];
+
+  const rawL0DenyPaths: string[] = [path.join(options.worktreePath, "data", "l0")];
+  if (options.repoRoot?.trim()) {
+    rawL0DenyPaths.push(path.join(options.repoRoot.trim(), "data", "l0"));
+  }
+  if (options.l0Dir?.trim()) {
+    rawL0DenyPaths.push(options.l0Dir.trim());
+  }
+  const l0DenyPaths = expandWithCanonicalVariants(rawL0DenyPaths, homeDir);
+  const l0DenyClauses = [
+    '  (regex #".*/data/l0(/|$)")',
+    ...l0DenyPaths.map((p) => `  (subpath "${escapeSeatbeltString(p)}")`),
+  ];
+
+  const credentialDenyPaths = expandWithCanonicalVariants(
+    DEFAULT_DENIED_CREDENTIAL_SUBDIRS.map((rel) => path.join(homeDir, rel)),
+    homeDir,
+  );
+  const credentialDenyClauses = credentialDenyPaths.map(
+    (p) => `  (subpath "${escapeSeatbeltString(p)}")`,
+  );
+
+  return [
+    "(version 1)",
+    "(allow default)",
+    "(deny file-write*)",
+    "(allow file-write*",
+    ...allowClauses,
+    ")",
+    "(deny file-write*",
+    ...l0DenyClauses,
+    ")",
+    "(deny file-read* file-write*",
+    ...credentialDenyClauses,
+    ")",
+  ].join("\n");
 }
 
 export function buildMacOsSeatbeltProfile(
@@ -262,6 +400,7 @@ export interface WrapCommandWithSeatbeltOptions {
   mode?: WorkerSandboxMode;
   extraWriteRoots?: readonly string[];
   l0Dir?: string;
+  profile?: string;
   sandboxExecBin?: string;
 }
 
@@ -288,10 +427,11 @@ export function wrapCommandWithSeatbelt(
     return { command, args: [...args], sandboxed: false };
   }
 
-  const allowedWriteRoots = [options.workdir, ...(options.extraWriteRoots ?? [])];
-  const profile = buildMacOsSeatbeltProfile(allowedWriteRoots, {
-    ...(options.l0Dir ? { l0Dir: options.l0Dir } : {}),
-  });
+  const profile =
+    options.profile ??
+    buildMacOsSeatbeltProfile([options.workdir, ...(options.extraWriteRoots ?? [])], {
+      ...(options.l0Dir ? { l0Dir: options.l0Dir } : {}),
+    });
 
   return {
     command: sandboxExecBin,

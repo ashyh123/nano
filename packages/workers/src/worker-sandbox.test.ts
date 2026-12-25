@@ -10,9 +10,12 @@ import { TernAgentWorker } from "./tern-agent-worker.js";
 import {
   buildMacOsSeatbeltProfile,
   buildSanitizedWorkerEnv,
+  buildTernSeatbeltProfile,
   checkSensitiveWritePath,
+  DEFAULT_DENIED_CREDENTIAL_SUBDIRS,
   DEFAULT_STRIPPED_CHANNEL_SECRET_KEYS,
   DEFAULT_STRIPPED_LLM_SECRET_KEYS,
+  resolveTernSandboxMode,
   resolveWorkerSandboxMode,
   wrapCommandWithSeatbelt,
 } from "./worker-sandbox.js";
@@ -323,6 +326,153 @@ describe("resolveWorkerSandboxMode & Seatbelt profile", () => {
       expect(fs.existsSync(l0File)).toBe(false);
       expect(parsed.outsideErr).toBe("EPERM");
       expect(parsed.l0Err).toBe("EPERM");
+    },
+  );
+});
+
+describe("resolveTernSandboxMode & buildTernSeatbeltProfile", () => {
+  const canRunSeatbelt = process.platform === "darwin" && fs.existsSync("/usr/bin/sandbox-exec");
+
+  it("defaults to seatbelt on darwin when sandbox-exec exists and honors PA_TERN_SANDBOX=off", () => {
+    const fakeBin = createTempDir("pa-fake-bin-");
+    const execPath = path.join(fakeBin, "sandbox-exec");
+    fs.writeFileSync(execPath, "#!/bin/sh\nexit 0\n");
+    fs.chmodSync(execPath, 0o755);
+
+    if (process.platform === "darwin") {
+      expect(resolveTernSandboxMode({}, execPath)).toBe("seatbelt");
+      expect(resolveTernSandboxMode({ PA_TERN_SANDBOX: "seatbelt" }, execPath)).toBe("seatbelt");
+    } else {
+      expect(resolveTernSandboxMode({}, execPath)).toBe("off");
+    }
+
+    expect(resolveTernSandboxMode({ PA_TERN_SANDBOX: "off" }, execPath)).toBe("off");
+    expect(resolveTernSandboxMode({ PA_TERN_SANDBOX: "OFF" }, execPath)).toBe("off");
+    expect(resolveTernSandboxMode({ PA_TERN_SANDBOX: "0" }, execPath)).toBe("off");
+    expect(resolveTernSandboxMode({ PA_TERN_SANDBOX: "false" }, execPath)).toBe("off");
+    expect(resolveTernSandboxMode({}, "/nonexistent/sandbox-exec")).toBe("off");
+  });
+
+  it("builds a profile allowing worktree/tmp/cli state writes and hard-denying data/l0 writes and credential reads+writes", () => {
+    const worktreePath = createTempDir("pa-tern-wt-");
+    const tmpDir = createTempDir("pa-tern-tmp-");
+    const homeDir = createTempDir("pa-tern-home-");
+    const repoRoot = createTempDir("pa-tern-repo-");
+    const l0Dir = path.join(repoRoot, "data", "l0");
+
+    const profile = buildTernSeatbeltProfile({
+      worktreePath,
+      tmpDir,
+      homeDir,
+      repoRoot,
+      l0Dir,
+    });
+
+    expect(profile).toContain("(version 1)");
+    expect(profile).toContain("(allow default)");
+    expect(profile).toContain("(deny file-write*)");
+    expect(profile).toContain(`(subpath "${worktreePath}")`);
+    expect(profile).toContain(`(subpath "${tmpDir}")`);
+    expect(profile).toContain(`(subpath "${path.join(homeDir, ".codex")}")`);
+    expect(profile).toContain(`(subpath "${path.join(homeDir, ".gemini")}")`);
+    expect(profile).toContain('(regex #".*/data/l0(/|$)")');
+    expect(profile).toContain(`(subpath "${l0Dir}")`);
+    expect(profile).toContain("(deny file-read* file-write*");
+    for (const rel of DEFAULT_DENIED_CREDENTIAL_SUBDIRS) {
+      expect(profile).toContain(`(subpath "${path.join(homeDir, rel)}")`);
+    }
+    expect(profile.indexOf("(deny file-read* file-write*")).toBeGreaterThan(
+      profile.indexOf("(allow file-write*"),
+    );
+  });
+
+  it.skipIf(!canRunSeatbelt)(
+    "live macOS sandbox-exec allows worktree/tmp writes and denies data/l0 writes and credential reads/writes",
+    () => {
+      const worktreePath = createTempDir("pa-tern-live-wt-");
+      const tmpDir = createTempDir("pa-tern-live-tmp-");
+      const homeDir = createTempDir("pa-tern-live-home-");
+      const externalL0Dir = path.join(createTempDir("pa-tern-live-repo-"), "data", "l0");
+      const nestedL0Dir = path.join(worktreePath, "data", "l0");
+
+      fs.mkdirSync(nestedL0Dir, { recursive: true });
+      fs.mkdirSync(externalL0Dir, { recursive: true });
+
+      const credFiles: string[] = [];
+      for (const rel of DEFAULT_DENIED_CREDENTIAL_SUBDIRS) {
+        const dir = path.join(homeDir, rel);
+        fs.mkdirSync(dir, { recursive: true });
+        const secretPath = path.join(dir, "secret.txt");
+        fs.writeFileSync(secretPath, "do-not-read");
+        credFiles.push(secretPath);
+      }
+
+      const okWorktreeFile = path.join(worktreePath, "ok.txt");
+      const okTmpFile = path.join(tmpDir, "ok.tmp");
+      const nestedL0File = path.join(nestedL0Dir, "rules.md");
+      const externalL0File = path.join(externalL0Dir, "identity.md");
+      const sshWriteFile = path.join(homeDir, ".ssh", "authorized_keys");
+
+      // Deliberately try to sneak ~/.ssh into extraWriteRoots to prove hard-deny wins.
+      const profile = buildTernSeatbeltProfile({
+        worktreePath,
+        tmpDir,
+        homeDir,
+        l0Dir: externalL0Dir,
+        extraWriteRoots: [path.join(homeDir, ".ssh")],
+      });
+
+      const script = [
+        "const fs = require('node:fs');",
+        "const [okWt, okTmp, nestedL0, extL0, sshWrite, ...credReads] = process.argv.slice(1);",
+        "fs.writeFileSync(okWt, 'wt-ok');",
+        "fs.writeFileSync(okTmp, 'tmp-ok');",
+        "const tryOp = (fn) => { try { fn(); return 'NO_ERR'; } catch (e) { return e.code || e.message; } };",
+        "const out = {",
+        "  nestedL0: tryOp(() => fs.writeFileSync(nestedL0, 'blocked')),",
+        "  extL0: tryOp(() => fs.writeFileSync(extL0, 'blocked')),",
+        "  sshWrite: tryOp(() => fs.writeFileSync(sshWrite, 'blocked')),",
+        "  credReads: credReads.map((p) => tryOp(() => fs.readFileSync(p, 'utf8'))),",
+        "};",
+        "console.log(JSON.stringify(out));",
+      ].join("\n");
+
+      const wrapped = wrapCommandWithSeatbelt(
+        process.execPath,
+        [
+          "-e",
+          script,
+          okWorktreeFile,
+          okTmpFile,
+          nestedL0File,
+          externalL0File,
+          sshWriteFile,
+          ...credFiles,
+        ],
+        { workdir: worktreePath, mode: "seatbelt", profile },
+      );
+      expect(wrapped.sandboxed).toBe(true);
+
+      const stdout = execFileSync(wrapped.command, wrapped.args, {
+        cwd: worktreePath,
+        encoding: "utf8",
+      });
+      const parsed = JSON.parse(stdout.trim()) as {
+        nestedL0: string;
+        extL0: string;
+        sshWrite: string;
+        credReads: string[];
+      };
+
+      expect(fs.readFileSync(okWorktreeFile, "utf8")).toBe("wt-ok");
+      expect(fs.readFileSync(okTmpFile, "utf8")).toBe("tmp-ok");
+      expect(parsed.nestedL0).toBe("EPERM");
+      expect(parsed.extL0).toBe("EPERM");
+      expect(parsed.sshWrite).toBe("EPERM");
+      expect(parsed.credReads).toEqual(DEFAULT_DENIED_CREDENTIAL_SUBDIRS.map(() => "EPERM"));
+      expect(fs.existsSync(nestedL0File)).toBe(false);
+      expect(fs.existsSync(externalL0File)).toBe(false);
+      expect(fs.existsSync(sshWriteFile)).toBe(false);
     },
   );
 });
