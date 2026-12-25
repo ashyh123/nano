@@ -1,15 +1,83 @@
 import crypto from "node:crypto";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
-import { type SednaWebhookEvent, SednaWebhookEventSchema } from "@pa/protocol";
+import {
+  type AutonomyLevel,
+  AutonomyLevelSchema,
+  type SednaWebhookEvent,
+  SednaWebhookEventSchema,
+} from "@pa/protocol";
 import { z } from "zod";
 import { SednaWebhookVerifier } from "./adapter.js";
+import { renderMissionControlHtml } from "./mission-control-html.js";
 
 export const DEFAULT_WEBHOOK_HOST = "127.0.0.1";
 export const DEFAULT_WEBHOOK_MAX_BODY_BYTES = 1_048_576;
 export const DEFAULT_FEISHU_WEBHOOK_PATH = "/webhooks/feishu";
 export const DEFAULT_INGEST_PATH = "/ingest";
+export const MISSION_PAGE_PATH = "/mission";
+export const MISSION_API_PREFIX = "/api/mission";
+export const QUICK_CAPTURE_PATH = "/api/capture";
 const MAX_SEEN_INGEST_IDS = 500;
+const SSE_KEEPALIVE_INTERVAL_MS = 20_000;
+const MAX_MUTE_MINUTES = 10_080;
+
+export const QuickCapturePayloadSchema = z.object({
+  text: z.string().min(1),
+  activeApp: z.string().min(1).optional(),
+  activeUrl: z.string().min(1).optional(),
+  filePath: z.string().min(1).optional(),
+  mirrorToFeishu: z.boolean().optional(),
+  sessionKey: z.string().min(1).optional(),
+});
+export type QuickCapturePayload = z.infer<typeof QuickCapturePayloadSchema>;
+
+export interface QuickCaptureResult {
+  ok: boolean;
+  reply?: string;
+  sessionKey?: string;
+  mirroredToFeishu?: boolean;
+  error?: string;
+}
+
+const MissionAutonomyBodySchema = z.object({
+  capability: z.string().min(1),
+  level: AutonomyLevelSchema,
+});
+
+const MissionMuteBodySchema = z.object({
+  minutes: z.number().finite().min(0).max(MAX_MUTE_MINUTES),
+});
+
+export function isLoopbackAddress(remoteAddress: string | undefined): boolean {
+  return (
+    remoteAddress === "127.0.0.1" || remoteAddress === "::1" || remoteAddress === "::ffff:127.0.0.1"
+  );
+}
+
+export function verifyMissionToken(
+  providedHeader: string | string[] | undefined,
+  expectedToken: string | undefined,
+): boolean {
+  if (!expectedToken || typeof providedHeader !== "string") {
+    return false;
+  }
+  const provided = providedHeader.trim();
+  if (!provided) {
+    return false;
+  }
+  const expectedDigest = crypto.createHash("sha256").update(expectedToken, "utf8").digest();
+  const providedDigest = crypto.createHash("sha256").update(provided, "utf8").digest();
+  return crypto.timingSafeEqual(expectedDigest, providedDigest);
+}
+
+interface SseConnection {
+  res: http.ServerResponse;
+  keepalive?: NodeJS.Timeout;
+  unsubscribe?: () => void;
+  closed: boolean;
+  cleanup: () => void;
+}
 
 export const IngestEventSchema = z.object({
   id: z.string().min(1).optional(),
@@ -56,6 +124,16 @@ export interface SednaWebhookServerOptions {
     headers: http.IncomingHttpHeaders,
   ) => Promise<FeishuWebhookResult> | FeishuWebhookResult;
   getHealth?: () => Record<string, unknown>;
+  missionToken?: string;
+  getMissionSnapshot?: () => Promise<Record<string, unknown>> | Record<string, unknown>;
+  onSetAutonomy?: (capability: string, level: AutonomyLevel) => Promise<void> | void;
+  onSetMute?: (
+    minutes: number,
+  ) => Promise<{ muteUntil: string | null }> | { muteUntil: string | null };
+  onQuickCapture?: (
+    payload: QuickCapturePayload,
+  ) => Promise<QuickCaptureResult> | QuickCaptureResult;
+  missionSubscribe?: (send: (event: string, data: unknown) => void) => () => void;
 }
 
 class PayloadTooLargeError extends Error {
@@ -144,8 +222,16 @@ export class SednaWebhookServer {
   private readonly onIngestEvent?: (event: IngestEvent) => Promise<void> | void;
   private readonly onFeishuWebhook?: SednaWebhookServerOptions["onFeishuWebhook"];
   private readonly getHealth?: () => Record<string, unknown>;
+  private readonly missionToken?: string;
+  private readonly getMissionSnapshot?: SednaWebhookServerOptions["getMissionSnapshot"];
+  private readonly onSetAutonomy?: SednaWebhookServerOptions["onSetAutonomy"];
+  private readonly onSetMute?: SednaWebhookServerOptions["onSetMute"];
+  private readonly onQuickCapture?: SednaWebhookServerOptions["onQuickCapture"];
+  private readonly missionSubscribe?: SednaWebhookServerOptions["missionSubscribe"];
+  private readonly sseConnections = new Set<SseConnection>();
   private readonly seenIngestIds = new Set<string>();
   private readonly server: http.Server;
+  private stopping = false;
   private startedAtMs = Date.now();
 
   constructor(options: SednaWebhookServerOptions) {
@@ -159,10 +245,41 @@ export class SednaWebhookServer {
     this.onIngestEvent = options.onIngestEvent;
     this.onFeishuWebhook = options.onFeishuWebhook;
     this.getHealth = options.getHealth;
+    const rawMissionToken =
+      options.missionToken !== undefined ? options.missionToken : process.env.PA_MISSION_TOKEN;
+    this.missionToken = rawMissionToken?.trim() ? rawMissionToken.trim() : undefined;
+    this.getMissionSnapshot = options.getMissionSnapshot;
+    this.onSetAutonomy = options.onSetAutonomy;
+    this.onSetMute = options.onSetMute;
+    this.onQuickCapture = options.onQuickCapture;
+    this.missionSubscribe = options.missionSubscribe;
 
     this.server = http.createServer((req, res) => {
       void this.handleRequest(req, res);
     });
+  }
+
+  private isMissionProtectedPath(pathname: string): boolean {
+    return (
+      pathname === MISSION_PAGE_PATH ||
+      pathname === MISSION_API_PREFIX ||
+      pathname.startsWith(`${MISSION_API_PREFIX}/`) ||
+      pathname === QUICK_CAPTURE_PATH
+    );
+  }
+
+  private isMissionAuthorized(req: http.IncomingMessage): boolean {
+    if (isLoopbackAddress(req.socket?.remoteAddress)) {
+      return true;
+    }
+    return verifyMissionToken(req.headers["x-nano-token"], this.missionToken);
+  }
+
+  private async readMissionSnapshot(): Promise<Record<string, unknown>> {
+    if (!this.getMissionSnapshot) {
+      return { ok: true, tasks: [], drafts: [], activity: [] };
+    }
+    return await this.getMissionSnapshot();
   }
 
   private async handleRequest(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
@@ -174,6 +291,53 @@ export class SednaWebhookServer {
         const uptimeSec = Math.floor((Date.now() - this.startedAtMs) / 1000);
         const extra = this.getHealth ? this.getHealth() : {};
         sendJson(res, 200, { ok: true, uptimeSec, ...extra });
+        return;
+      }
+
+      if (this.isMissionProtectedPath(pathname)) {
+        if (!this.isMissionAuthorized(req)) {
+          sendJson(res, 403, { error: "forbidden" });
+          return;
+        }
+
+        if (method === "GET" && pathname === MISSION_PAGE_PATH) {
+          const html = renderMissionControlHtml();
+          res.writeHead(200, {
+            "content-type": "text/html; charset=utf-8",
+            "content-length": Buffer.byteLength(html, "utf8"),
+            "cache-control": "no-store",
+          });
+          res.end(html);
+          return;
+        }
+
+        if (method === "GET" && pathname === `${MISSION_API_PREFIX}/snapshot`) {
+          const snapshot = await this.readMissionSnapshot();
+          sendJson(res, 200, snapshot, { "cache-control": "no-store" });
+          return;
+        }
+
+        if (method === "GET" && pathname === `${MISSION_API_PREFIX}/stream`) {
+          await this.handleMissionStream(req, res);
+          return;
+        }
+
+        if (method === "POST" && pathname === `${MISSION_API_PREFIX}/autonomy`) {
+          await this.handleMissionAutonomy(req, res);
+          return;
+        }
+
+        if (method === "POST" && pathname === `${MISSION_API_PREFIX}/mute`) {
+          await this.handleMissionMute(req, res);
+          return;
+        }
+
+        if (method === "POST" && pathname === QUICK_CAPTURE_PATH) {
+          await this.handleQuickCapture(req, res);
+          return;
+        }
+
+        sendJson(res, 404, { error: "Not found" });
         return;
       }
 
@@ -204,6 +368,194 @@ export class SednaWebhookServer {
         res.end();
       }
     }
+  }
+
+  private async handleMissionStream(
+    req: http.IncomingMessage,
+    res: http.ServerResponse,
+  ): Promise<void> {
+    if (this.stopping) {
+      sendJson(res, 503, { error: "Server stopping" });
+      return;
+    }
+
+    res.writeHead(200, {
+      "content-type": "text/event-stream; charset=utf-8",
+      "cache-control": "no-cache, no-transform",
+      connection: "keep-alive",
+      "x-accel-buffering": "no",
+    });
+    res.flushHeaders?.();
+
+    const connection: SseConnection = {
+      res,
+      closed: false,
+      cleanup: () => {
+        if (connection.closed) {
+          return;
+        }
+        connection.closed = true;
+        this.sseConnections.delete(connection);
+        if (connection.keepalive) {
+          clearInterval(connection.keepalive);
+          connection.keepalive = undefined;
+        }
+        if (connection.unsubscribe) {
+          const unsubscribe = connection.unsubscribe;
+          connection.unsubscribe = undefined;
+          try {
+            unsubscribe();
+          } catch {
+            // Ignore unsubscribe errors during teardown
+          }
+        }
+        if (!res.writableEnded && !res.destroyed) {
+          res.end();
+        }
+      },
+    };
+
+    const sendEvent = (event: string, data: unknown): void => {
+      if (connection.closed || res.destroyed || res.writableEnded) {
+        connection.cleanup();
+        return;
+      }
+      const safeEvent = event.replace(/[\r\n]/g, "") || "message";
+      res.write(`event: ${safeEvent}\ndata: ${JSON.stringify(data)}\n\n`);
+    };
+
+    this.sseConnections.add(connection);
+    req.on("close", connection.cleanup);
+    res.on("close", connection.cleanup);
+    res.on("error", connection.cleanup);
+
+    try {
+      const snapshot = await this.readMissionSnapshot();
+      if (connection.closed || this.stopping) {
+        connection.cleanup();
+        return;
+      }
+      sendEvent("snapshot", snapshot);
+    } catch {
+      if (!connection.closed) {
+        sendEvent("error", { error: "Failed to load snapshot" });
+      }
+      connection.cleanup();
+      return;
+    }
+
+    if (connection.closed || this.stopping) {
+      connection.cleanup();
+      return;
+    }
+
+    const keepalive = setInterval(() => {
+      if (connection.closed || res.destroyed || res.writableEnded) {
+        connection.cleanup();
+        return;
+      }
+      res.write(": keepalive\n\n");
+    }, SSE_KEEPALIVE_INTERVAL_MS);
+    keepalive.unref?.();
+    connection.keepalive = keepalive;
+
+    if (this.missionSubscribe && !connection.closed) {
+      const unsubscribe = this.missionSubscribe((event, data) => {
+        sendEvent(event, data);
+      });
+      if (connection.closed) {
+        try {
+          unsubscribe();
+        } catch {
+          // Ignore unsubscribe errors during teardown
+        }
+      } else {
+        connection.unsubscribe = unsubscribe;
+      }
+    }
+  }
+
+  private async handleMissionAutonomy(
+    req: http.IncomingMessage,
+    res: http.ServerResponse,
+  ): Promise<void> {
+    const rawBody = await readRawBody(req, this.maxBodyBytes);
+    const parsedJson = parseJsonBody(rawBody);
+    if (!parsedJson.ok) {
+      sendJson(res, 400, { error: "Malformed JSON" });
+      return;
+    }
+
+    const bodyResult = MissionAutonomyBodySchema.safeParse(parsedJson.value);
+    if (!bodyResult.success) {
+      sendJson(res, 400, {
+        error: "Invalid autonomy payload",
+        issues: bodyResult.error.issues,
+      });
+      return;
+    }
+
+    const { capability, level } = bodyResult.data;
+    if (this.onSetAutonomy) {
+      await this.onSetAutonomy(capability, level);
+    }
+
+    sendJson(res, 200, { ok: true, capability, level });
+  }
+
+  private async handleMissionMute(
+    req: http.IncomingMessage,
+    res: http.ServerResponse,
+  ): Promise<void> {
+    const rawBody = await readRawBody(req, this.maxBodyBytes);
+    const parsedJson = parseJsonBody(rawBody);
+    if (!parsedJson.ok) {
+      sendJson(res, 400, { error: "Malformed JSON" });
+      return;
+    }
+
+    const bodyResult = MissionMuteBodySchema.safeParse(parsedJson.value);
+    if (!bodyResult.success) {
+      sendJson(res, 400, {
+        error: "Invalid mute payload",
+        issues: bodyResult.error.issues,
+      });
+      return;
+    }
+
+    const result = this.onSetMute
+      ? await this.onSetMute(bodyResult.data.minutes)
+      : { muteUntil: null };
+    sendJson(res, 200, { ok: true, muteUntil: result.muteUntil });
+  }
+
+  private async handleQuickCapture(
+    req: http.IncomingMessage,
+    res: http.ServerResponse,
+  ): Promise<void> {
+    const rawBody = await readRawBody(req, this.maxBodyBytes);
+    const parsedJson = parseJsonBody(rawBody);
+    if (!parsedJson.ok) {
+      sendJson(res, 400, { error: "Malformed JSON" });
+      return;
+    }
+
+    const payloadResult = QuickCapturePayloadSchema.safeParse(parsedJson.value);
+    if (!payloadResult.success) {
+      sendJson(res, 400, {
+        error: "Invalid capture payload",
+        issues: payloadResult.error.issues,
+      });
+      return;
+    }
+
+    if (!this.onQuickCapture) {
+      sendJson(res, 503, { ok: false, error: "Quick capture handler not configured" });
+      return;
+    }
+
+    const result = await this.onQuickCapture(payloadResult.data);
+    sendJson(res, result.ok ? 200 : 500, { ...result });
   }
 
   private async handleSednaWebhook(
@@ -340,6 +692,7 @@ export class SednaWebhookServer {
       }
     }
 
+    this.stopping = false;
     this.startedAtMs = Date.now();
     await new Promise<void>((resolve, reject) => {
       const onError = (err: Error) => {
@@ -363,6 +716,10 @@ export class SednaWebhookServer {
   }
 
   async stop(): Promise<void> {
+    this.stopping = true;
+    for (const connection of Array.from(this.sseConnections)) {
+      connection.cleanup();
+    }
     if (!this.server.listening) {
       return;
     }

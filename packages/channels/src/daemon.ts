@@ -13,6 +13,7 @@ import {
   MemoryStore,
 } from "@pa/memory";
 import {
+  AutonomyLevelSchema,
   type CardImage,
   type CronJob,
   type DreamRunRecord,
@@ -66,12 +67,14 @@ import {
   buildWorkerCompletionUpdate,
   computeExitReason,
   createWorkerCompletionCoalescer,
+  extractSuggestedCommand,
   findDreamRunFromExit,
   formatCancelWaveCard,
   formatCostSummary,
   formatCronJobsBody,
   formatDigestItems,
   formatDiscardResultCard,
+  formatDraftList,
   formatDreamDiffBody,
   formatDreamProposalsBody,
   formatDreamStatusBody,
@@ -79,10 +82,12 @@ import {
   formatGraphEntity,
   formatInspectBody,
   formatMergeResultCard,
+  formatMissionStatus,
   formatObeliskSearchCard,
   formatPromptBudgetBody,
   formatPruneWorktreesBody,
   formatRecapBody,
+  formatRecipeList,
   formatRoutesBody,
   formatSettledInterruptedWavesCard,
   formatSlotsCard,
@@ -128,17 +133,26 @@ import {
 export {
   formatCostSummary,
   formatDigestItems,
+  formatDraftList,
   formatEvalSummary,
   formatGraphEntity,
+  formatMissionStatus,
+  formatRecipeList,
   formatTraceSpans,
   formatUndoList,
   formatUndoResult,
+  type MissionStatusInput,
   parseCostWindow,
   resolveCostWindowSinceIso,
 } from "./cli.js";
 
 import { TelegramAdapter } from "./telegram-adapter.js";
-import { DEFAULT_WEBHOOK_HOST, type IngestEvent, SednaWebhookServer } from "./webhook-server.js";
+import {
+  DEFAULT_WEBHOOK_HOST,
+  type IngestEvent,
+  type QuickCapturePayload,
+  SednaWebhookServer,
+} from "./webhook-server.js";
 
 const DEFAULT_WEBHOOK_PORT = 18790;
 const FEISHU_LAST_TARGET_FILENAME = "feishu-last-target.json";
@@ -886,6 +900,16 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
       dailyNudgeCap: parseDailyNudgeCap(process.env.PA_DAILY_NUDGE_CAP),
       getSourceWeight: (src) => memory.digestQueue.getSourceWeight(src),
     });
+  const missionListeners = new Set<(event: string, data: unknown) => void>();
+  const emitMissionEvent = (event: string, data: unknown): void => {
+    for (const listener of missionListeners) {
+      try {
+        listener(event, data);
+      } catch {
+        // Non-fatal: SSE listener errors must not disrupt daemon operations.
+      }
+    }
+  };
   let dreamScheduler!: DreamScheduler;
 
   const cronScheduler = new CronScheduler({
@@ -1856,6 +1880,194 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
       return;
     }
 
+    if (line === "/draft" || line.startsWith("/draft ")) {
+      const arg = line.slice("/draft".length).trim();
+      const tokens = arg.length > 0 ? arg.split(/\s+/) : [];
+      const sub = (tokens[0] ?? "list").toLowerCase();
+      if (sub === "list" && tokens.length <= 1) {
+        const drafts = memory.drafts.listDrafts({ status: "pending", limit: 20 });
+        await sendReply(makeSystemCard("Staged Drafts", formatDraftList(drafts)));
+        return;
+      }
+      if ((sub === "approve" || sub === "dismiss") && tokens[1]) {
+        const id = tokens[1];
+        const draft = memory.drafts.getDraft(id);
+        if (!draft) {
+          await sendReply(makeSystemCard("Draft Not Found", `No draft found with id: ${id}`));
+          return;
+        }
+        const nextStatus = sub === "approve" ? "approved" : "dismissed";
+        const updated = memory.drafts.updateStatus(id, nextStatus) ?? draft;
+        const activityEntry = memory.activity.record({
+          trigger: `draft:${sub}:${draft.source}`,
+          decision: nextStatus,
+          rationale: `${sub === "approve" ? "Approved" : "Dismissed"} staged draft ${draft.id} (${draft.title})`,
+          autonomyLevel: draft.autonomyLevel,
+          artifactsJson: JSON.stringify({ draftId: draft.id, actionKind: draft.actionKind }),
+        });
+        emitMissionEvent("mission", {
+          type: "draft",
+          action: nextStatus,
+          draft: updated,
+          activity: activityEntry,
+        });
+        const suggestedCommand =
+          sub === "approve" ? extractSuggestedCommand(draft.actionPayloadJson) : undefined;
+        const lines = [
+          `Draft: ${updated.id}`,
+          `Title: ${updated.title}`,
+          `Status: ${updated.status}`,
+          `ActionKind: ${updated.actionKind}`,
+        ];
+        if (suggestedCommand) {
+          lines.push(`SuggestedCommand: ${suggestedCommand}`);
+        }
+        await sendReply(
+          makeSystemCard(
+            sub === "approve" ? "Draft Approved" : "Draft Dismissed",
+            lines.join("\n"),
+          ),
+        );
+        return;
+      }
+      await sendReply(makeSystemCard("Usage", "/draft [list|approve <id>|dismiss <id>]"));
+      return;
+    }
+
+    if (line === "/recipes" || line.startsWith("/recipes ")) {
+      const arg = line.slice("/recipes".length).trim();
+      const tokens = arg.length > 0 ? arg.split(/\s+/) : [];
+      const sub = (tokens[0] ?? "list").toLowerCase();
+      if (sub === "list" && tokens.length <= 1) {
+        const recipes = memory.recipes.listRecipes({ limit: 30 });
+        await sendReply(makeSystemCard("Procedural Recipes", formatRecipeList(recipes)));
+        return;
+      }
+      if (sub === "materialize" && tokens[1]) {
+        const slug = tokens[1];
+        try {
+          const skillsRoot = path.join(dataDir, "skills", "learned");
+          const materialized = memory.recipes.materializeSkillFile(slug, skillsRoot);
+          await sendReply(
+            makeSystemCard(
+              "Recipe Materialized",
+              `Slug: ${materialized.slug}\nFile: ${materialized.filePath}`,
+            ),
+          );
+        } catch (err) {
+          await sendReply(
+            makeSystemCard("Materialize Failed", err instanceof Error ? err.message : String(err)),
+          );
+        }
+        return;
+      }
+      await sendReply(makeSystemCard("Usage", "/recipes [list|materialize <slug>]"));
+      return;
+    }
+
+    if (line === "/mission" || line.startsWith("/mission ")) {
+      const arg = line.slice("/mission".length).trim();
+      const tokens = arg.length > 0 ? arg.split(/\s+/) : [];
+      if (tokens.length === 0) {
+        const telemetrySummary = memory.telemetry.summarize({
+          sinceIso: resolveCostWindowSinceIso("today"),
+        });
+        const pendingDraftCount = memory.drafts.listDrafts({
+          status: "pending",
+          limit: 100,
+        }).length;
+        const missionUrl = webhookAddress
+          ? `http://${webhookAddress.host}:${webhookAddress.port}/mission`
+          : undefined;
+        await sendReply(
+          makeSystemCard(
+            "Mission Control",
+            formatMissionStatus({
+              ...(missionUrl ? { missionUrl } : {}),
+              muteUntil: attentionRouter.getMuteUntil(),
+              autonomy: memory.activity.listAutonomySettings(),
+              activity: memory.activity.listRecent(10),
+              todaySpendUsd: telemetrySummary.totalCostUsd,
+              cacheHitRate: telemetrySummary.cacheHitRate,
+              pendingDraftCount,
+            }),
+          ),
+        );
+        return;
+      }
+      const sub = (tokens[0] ?? "").toLowerCase();
+      if (sub === "mute" && tokens.length === 2) {
+        const minutes = Number(tokens[1]);
+        if (!Number.isFinite(minutes) || minutes <= 0) {
+          await sendReply(makeSystemCard("Usage", "/mission mute <minutes>"));
+          return;
+        }
+        const muteUntil = attentionRouter.muteFor(minutes * 60_000);
+        const activityEntry = memory.activity.record({
+          trigger: "mission:mute",
+          decision: "muted",
+          rationale: `Muted proactive notifications for ${minutes}m until ${muteUntil}`,
+          autonomyLevel: "assist",
+        });
+        emitMissionEvent("mission", { type: "mute", muteUntil, activity: activityEntry });
+        await sendReply(
+          makeSystemCard(
+            "Mission Muted",
+            `Muted proactive notifications for ${minutes}m until ${muteUntil}`,
+          ),
+        );
+        return;
+      }
+      if (sub === "unmute" && tokens.length === 1) {
+        attentionRouter.unmute();
+        const activityEntry = memory.activity.record({
+          trigger: "mission:unmute",
+          decision: "unmuted",
+          rationale: "Unmuted proactive notifications",
+          autonomyLevel: "assist",
+        });
+        emitMissionEvent("mission", { type: "mute", muteUntil: null, activity: activityEntry });
+        await sendReply(
+          makeSystemCard("Mission Unmuted", "Proactive notifications are active again."),
+        );
+        return;
+      }
+      if (sub === "autonomy" && tokens.length === 3) {
+        const capability = tokens[1] ?? "";
+        const parsedLevel = AutonomyLevelSchema.safeParse(tokens[2]);
+        if (!capability || !parsedLevel.success) {
+          await sendReply(
+            makeSystemCard("Usage", "/mission autonomy <capability> <watch|assist|autonomous>"),
+          );
+          return;
+        }
+        const saved = memory.activity.setAutonomyLevel(capability, parsedLevel.data);
+        const activityEntry = memory.activity.record({
+          trigger: `mission:autonomy:${capability}`,
+          decision: `set:${saved}`,
+          rationale: `Set autonomy level for capability "${capability}" to "${saved}"`,
+          autonomyLevel: saved,
+        });
+        emitMissionEvent("mission", {
+          type: "autonomy",
+          capability,
+          level: saved,
+          activity: activityEntry,
+        });
+        await sendReply(
+          makeSystemCard("Autonomy Updated", `Capability: ${capability}\nLevel: ${saved}`),
+        );
+        return;
+      }
+      await sendReply(
+        makeSystemCard(
+          "Usage",
+          "/mission [mute <min>|unmute|autonomy <cap> <watch|assist|autonomous>]",
+        ),
+      );
+      return;
+    }
+
     if (line === "/graph" || line.startsWith("/graph ")) {
       const entity = line.slice("/graph".length).trim();
       if (!entity) {
@@ -2375,7 +2587,7 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
       await sendReply(
         makeSystemCard(
           "No LLM API Key Configured",
-          "Set an LLM API key for natural-language Router triage. Available commands: /doctor, /slots, /recap, /graph <entity>, /cost [today|7d|30d], /trace <id>, /eval [status|run|failures], /digest [flush], /undo [list|<taskId>], /new, /compact, /prompt-budget, /obelisk <query>, /approve <id>, /deny <id>, /resume <id> [answer...], /msg <id> <text>, /inspect <id>, /tasks, /cancel-wave <waveId>, /worktrees [prune [--force]], /merge <taskId> [--strategy=squash|ff-only|merge], /discard <taskId>, /routes [limit], /dream [status|diff|rollback|now|proposals|approve|reject], /cron [list|add|del], /remind <when> <msg>, /reminders [--all], /tern (/herdr), /dispatch <pi|headless|ego|sedna|cua|herdr|dreaming> [auto|agy|codex|devin|gemini|pi|force] <goal>.",
+          "Set an LLM API key for natural-language Router triage. Available commands: /doctor, /slots, /recap, /graph <entity>, /cost [today|7d|30d], /trace <id>, /eval [status|run|failures], /digest [flush], /undo [list|<taskId>], /draft [list|approve <id>|dismiss <id>], /recipes [list|materialize <slug>], /mission [mute <min>|unmute|autonomy <cap> <watch|assist|autonomous>], /new, /compact, /prompt-budget, /obelisk <query>, /approve <id>, /deny <id>, /resume <id> [answer...], /msg <id> <text>, /inspect <id>, /tasks, /cancel-wave <waveId>, /worktrees [prune [--force]], /merge <taskId> [--strategy=squash|ff-only|merge], /discard <taskId>, /routes [limit], /dream [status|diff|rollback|now|proposals|approve|reject], /cron [list|add|del], /remind <when> <msg>, /reminders [--all], /tern (/herdr), /dispatch <pi|headless|ego|sedna|cua|herdr|dreaming> [auto|agy|codex|devin|gemini|pi|force] <goal>.",
         ),
       );
       return;
@@ -2560,11 +2772,101 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
           urgentBypass,
         });
 
+        const autonomyLevel = memory.activity.getAutonomyLevel(event.source, "assist");
+        const activityEntry = memory.activity.record({
+          trigger: `ingest:${event.source}`,
+          decision: decision.decision,
+          rationale: decision.reason,
+          autonomyLevel,
+          artifactsJson: JSON.stringify({
+            eventId: event.id ?? null,
+            title: event.title,
+            priority: event.priority,
+            score: decision.score,
+          }),
+        });
+
+        const draftPreviewRaw =
+          typeof event.metadata?.draftPreview === "string"
+            ? event.metadata.draftPreview.trim()
+            : undefined;
+        const suggestedCommandRaw =
+          typeof event.metadata?.suggestedCommand === "string"
+            ? event.metadata.suggestedCommand.trim()
+            : undefined;
+        const draftFirstTags = new Set(["draft", "ci_failed", "meeting_imminent"]);
+        const isDraftFirst = Boolean(
+          draftPreviewRaw || suggestedCommandRaw || event.tags.some((t) => draftFirstTags.has(t)),
+        );
+
+        let createdDraft: ReturnType<typeof memory.drafts.createDraft> | null = null;
+        if (isDraftFirst) {
+          const actionKind = suggestedCommandRaw ? "suggested_command" : "review_draft";
+          const preview = (
+            draftPreviewRaw ||
+            suggestedCommandRaw ||
+            event.body.trim() ||
+            event.title
+          ).slice(0, 2_000);
+          try {
+            createdDraft = memory.drafts.createDraft({
+              source: event.source,
+              triggerSummary: `[${event.source}] ${event.title}`.slice(0, 300),
+              title: event.title,
+              preview,
+              actionKind,
+              actionPayloadJson: JSON.stringify({
+                ...(suggestedCommandRaw ? { suggestedCommand: suggestedCommandRaw } : {}),
+                ...(draftPreviewRaw ? { draftPreview: draftPreviewRaw } : {}),
+                ...(event.metadata ? { metadata: event.metadata } : {}),
+                tags: event.tags,
+              }),
+              autonomyLevel,
+            });
+          } catch (err) {
+            log(`ingest draft create error: ${err instanceof Error ? err.message : String(err)}`);
+          }
+        }
+
+        emitMissionEvent("mission", {
+          type: "ingest",
+          source: event.source,
+          decision: decision.decision,
+          activity: activityEntry,
+          ...(createdDraft ? { draft: createdDraft } : {}),
+        });
+
         if (decision.decision === "immediate") {
-          const card = makeSystemCard(
-            `外部事件 · ${event.source}: ${event.title}`,
-            event.body.slice(0, 2_000),
-          );
+          const card = createdDraft
+            ? LayeredCardSchema.parse({
+                id: randomUUID(),
+                kind: "system",
+                title: `待确认草稿 · ${event.source}: ${event.title}`,
+                body: [
+                  createdDraft.preview,
+                  ...(suggestedCommandRaw ? ["", `建议命令：\`${suggestedCommandRaw}\``] : []),
+                  "",
+                  `Draft ID: \`${createdDraft.id}\``,
+                ].join("\n"),
+                provenance: [],
+                actions: [
+                  {
+                    id: `draft-approve-${createdDraft.id}`,
+                    label: "✅ 批准执行",
+                    command: `/draft approve ${createdDraft.id}`,
+                  },
+                  {
+                    id: `draft-dismiss-${createdDraft.id}`,
+                    label: "🗑 忽略",
+                    command: `/draft dismiss ${createdDraft.id}`,
+                  },
+                ],
+                createdAt: new Date().toISOString(),
+              })
+            : makeSystemCard(
+                `外部事件 · ${event.source}: ${event.title}`,
+                event.body.slice(0, 2_000),
+              );
           options.onCard?.(card);
           await broadcastToIm(card);
         } else if (decision.decision === "digest") {
@@ -2588,6 +2890,95 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
             `ingest routed to silent source=${event.source} score=${decision.score.toFixed(2)} reason=${decision.reason}`,
           );
         }
+      },
+      getMissionSnapshot: () => {
+        const todayStart = resolveCostWindowSinceIso("today");
+        return {
+          ok: true,
+          tasks: supervisor.listTasks(),
+          drafts: memory.drafts.listDrafts({ limit: 50 }),
+          activity: memory.activity.listRecent(50),
+          autonomy: memory.activity.listAutonomySettings(),
+          muteUntil: attentionRouter.getMuteUntil(),
+          telemetry: memory.telemetry.summarize({ sinceIso: todayStart }),
+        };
+      },
+      onSetAutonomy: (capability, level) => {
+        const saved = memory.activity.setAutonomyLevel(capability, level);
+        const activityEntry = memory.activity.record({
+          trigger: `mission:autonomy:${capability}`,
+          decision: `set:${saved}`,
+          rationale: `Updated autonomy level for capability "${capability}" to "${saved}" via Mission Control`,
+          autonomyLevel: saved,
+        });
+        emitMissionEvent("mission", {
+          type: "autonomy",
+          capability,
+          level: saved,
+          activity: activityEntry,
+        });
+      },
+      onSetMute: (minutes) => {
+        let muteUntil: string | null = null;
+        if (minutes <= 0) {
+          attentionRouter.unmute();
+        } else {
+          muteUntil = attentionRouter.muteFor(minutes * 60_000);
+        }
+        const activityEntry = memory.activity.record({
+          trigger: minutes <= 0 ? "mission:unmute" : "mission:mute",
+          decision: minutes <= 0 ? "unmuted" : "muted",
+          rationale:
+            minutes <= 0
+              ? "Unmuted proactive notifications via Mission Control"
+              : `Muted proactive notifications for ${minutes}m until ${muteUntil} via Mission Control`,
+          autonomyLevel: "assist",
+        });
+        emitMissionEvent("mission", { type: "mute", muteUntil, activity: activityEntry });
+        return { muteUntil };
+      },
+      onQuickCapture: async (payload: QuickCapturePayload) => {
+        const sessionKey = payload.sessionKey ?? DEFAULT_SESSION_KEY;
+        const contextLines: string[] = [];
+        if (payload.activeApp) {
+          contextLines.push(`Active App: ${payload.activeApp}`);
+        }
+        if (payload.activeUrl) {
+          contextLines.push(`Active URL: ${payload.activeUrl}`);
+        }
+        if (payload.filePath) {
+          contextLines.push(`File: ${payload.filePath}`);
+        }
+        const prompt =
+          contextLines.length > 0
+            ? `[Quick Capture]\n${contextLines.join("\n")}\n\n${payload.text}`
+            : payload.text;
+
+        const result = await routerPool.runOnSessionQueue(sessionKey, (sessionRouter) =>
+          sessionRouter.handleMessage(prompt),
+        );
+
+        let mirroredToFeishu = false;
+        if (payload.mirrorToFeishu) {
+          const card = makeSystemCard("Quick Capture Reply", result.reply);
+          options.onCard?.(card);
+          await broadcastToIm(card);
+          mirroredToFeishu = Boolean(feishu);
+        }
+
+        emitMissionEvent("mission", { type: "capture", sessionKey, mirroredToFeishu });
+        return {
+          ok: true,
+          reply: result.reply,
+          sessionKey,
+          mirroredToFeishu,
+        };
+      },
+      missionSubscribe: (send) => {
+        missionListeners.add(send);
+        return () => {
+          missionListeners.delete(send);
+        };
       },
       ...(feishu && feishu.getConnectionMode() === "webhook"
         ? {

@@ -18,6 +18,9 @@ import {
   type TelemetryLedgerSummary,
 } from "@pa/memory";
 import {
+  type ActivityLedgerEntry,
+  type AutonomyLevel,
+  AutonomyLevelSchema,
   type CardImage,
   type CronJob,
   type DigestItem,
@@ -34,11 +37,13 @@ import {
   LayeredCardSchema,
   type MemoryProvenance,
   MemoryProvenanceSchema,
+  type ProceduralRecipe,
   type ProgressEvent,
   type ProgressKind,
   parseAgentRef,
   type ReceiptWorktreeSummary,
   type RouteOutcome,
+  type StagedDraft,
   type TelemetrySpan,
   type TelemetrySummary,
   type UndoTransactionRecord,
@@ -53,6 +58,7 @@ import {
   type WorktreeSummary,
 } from "@pa/protocol";
 import {
+  AttentionRouter,
   CalmGuard,
   createDeepSeekDreamPatchGenerator,
   ENV_LLM_API_KEYS,
@@ -865,6 +871,119 @@ export function formatDigestItems(items: readonly DigestItem[], flushed = false)
   return lines.join("\n");
 }
 
+export function extractSuggestedCommand(actionPayloadJson: string): string | undefined {
+  try {
+    const parsed = JSON.parse(actionPayloadJson) as unknown;
+    if (
+      typeof parsed === "object" &&
+      parsed !== null &&
+      "suggestedCommand" in parsed &&
+      typeof (parsed as { suggestedCommand?: unknown }).suggestedCommand === "string"
+    ) {
+      const cmd = (parsed as { suggestedCommand: string }).suggestedCommand.trim();
+      return cmd.length > 0 ? cmd : undefined;
+    }
+  } catch {
+    // Ignore malformed JSON payloads.
+  }
+  return undefined;
+}
+
+export function formatDraftList(drafts: readonly StagedDraft[]): string {
+  if (drafts.length === 0) {
+    return "No pending staged drafts.";
+  }
+  const lines: string[] = [`Staged Drafts (${drafts.length}):`];
+  for (const draft of drafts) {
+    const preview = truncateSingleLine(draft.preview, 140);
+    const suggestedCmd = extractSuggestedCommand(draft.actionPayloadJson);
+    lines.push(
+      `- [${draft.status}] ${draft.id} | ${draft.source} | ${draft.actionKind} | autonomy=${draft.autonomyLevel} | ${draft.title}`,
+    );
+    lines.push(`  ${preview}`);
+    if (suggestedCmd) {
+      lines.push(`  suggestedCommand: ${suggestedCmd}`);
+    }
+  }
+  lines.push("Use /draft approve <id> or /draft dismiss <id> to resolve.");
+  return lines.join("\n");
+}
+
+export function formatRecipeList(recipes: readonly ProceduralRecipe[]): string {
+  if (recipes.length === 0) {
+    return "No procedural recipes recorded.";
+  }
+  const lines: string[] = [`Procedural Recipes (${recipes.length}):`];
+  for (const recipe of recipes) {
+    const workers =
+      recipe.workerKinds.length > 0 ? ` workers=[${recipe.workerKinds.join(",")}]` : "";
+    const trigger = truncateSingleLine(recipe.triggerSignature, 120);
+    lines.push(
+      `- [${recipe.status}] ${recipe.slug} (v${recipe.version}) ok=${recipe.successCount} fail=${recipe.failureCount} steps=${recipe.steps.length}${workers} — ${trigger}`,
+    );
+  }
+  lines.push("Use /recipes materialize <slug> to export a SKILL.md file.");
+  return lines.join("\n");
+}
+
+export interface MissionStatusInput {
+  missionUrl?: string;
+  muteUntil?: string | null;
+  autonomy: Array<{ capability: string; level: AutonomyLevel }>;
+  activity: ActivityLedgerEntry[];
+  todaySpendUsd?: number;
+  cacheHitRate?: number;
+  pendingDraftCount?: number;
+}
+
+export function formatMissionStatus(input: MissionStatusInput): string {
+  const lines: string[] = [];
+  if (input.missionUrl) {
+    lines.push(`Mission Control: ${input.missionUrl}`);
+  }
+  lines.push(
+    input.muteUntil
+      ? `Notifications: muted until ${input.muteUntil}`
+      : "Notifications: active (unmuted)",
+  );
+  if (input.pendingDraftCount !== undefined) {
+    lines.push(`Pending Drafts: ${input.pendingDraftCount}`);
+  }
+  if (input.todaySpendUsd !== undefined || input.cacheHitRate !== undefined) {
+    const parts: string[] = [];
+    if (input.todaySpendUsd !== undefined) {
+      parts.push(`todaySpend=$${input.todaySpendUsd.toFixed(4)}`);
+    }
+    if (input.cacheHitRate !== undefined) {
+      parts.push(`cacheHitRate=${(input.cacheHitRate * 100).toFixed(1)}%`);
+    }
+    lines.push(`Telemetry: ${parts.join(" | ")}`);
+  }
+
+  if (input.autonomy.length === 0) {
+    lines.push("Autonomy: (default: assist)");
+  } else {
+    lines.push("Autonomy:");
+    for (const item of input.autonomy) {
+      lines.push(`- ${item.capability}: ${item.level}`);
+    }
+  }
+
+  if (input.activity.length === 0) {
+    lines.push("Recent Activity: none");
+  } else {
+    lines.push(`Recent Activity (${input.activity.length}):`);
+    for (const entry of input.activity.slice(0, 10)) {
+      const rationale = truncateSingleLine(entry.rationale, 120);
+      lines.push(
+        `- [${entry.autonomyLevel}] ${entry.trigger} -> ${entry.decision} | ${rationale} (${entry.createdAt})`,
+      );
+    }
+  }
+
+  return lines.join("\n");
+}
+
 export function formatEvalSummary(
   counts: EvalCaseCounts,
   runs?: readonly EvalRun[],
@@ -1052,6 +1171,11 @@ export function buildHelpCard(): LayeredCard {
       "- `/digest [flush]` — 查看待推送摘要队列或立即打包刷出简报",
       "- `/remind <时间> <内容>` / `/reminders [--all]` / `/remind snooze <id> [分钟]` / `/remind del <id>` / `/remind test`",
       "- `/cron [list|add|del]`",
+      "",
+      "**自治与 Mission Control**",
+      "- `/draft [list|approve <id>|dismiss <id>]` — 查看、批准或忽略 Draft-First 待确认草稿",
+      "- `/recipes [list|materialize <slug>]` — 查看程序化配方或导出 SKILL.md",
+      "- `/mission [mute <min>|unmute|autonomy <cap> <watch|assist|autonomous>]` — 查看 Mission Control 状态、静音通知或调整自治等级",
     ].join("\n"),
   );
 }
@@ -1925,6 +2049,10 @@ export async function createCliRuntime(options: CliChannelOptions = {}): Promise
       ...(dailyBudgetUsd !== undefined ? { dailyBudgetUsd } : {}),
       maxToolCallsPerTurn,
     });
+  const attentionRouter = new AttentionRouter({
+    calmGuard,
+    getSourceWeight: (src) => memory.digestQueue.getSourceWeight(src),
+  });
   let dreamScheduler!: DreamScheduler;
   let suppressRawExitDepth = 0;
   const forwardedRouterCardIds = new Set<string>();
@@ -3143,6 +3271,178 @@ export async function createCliRuntime(options: CliChannelOptions = {}): Promise
       return true;
     }
 
+    if (line === "/draft" || line.startsWith("/draft ")) {
+      const arg = line.slice("/draft".length).trim();
+      const tokens = arg.length > 0 ? arg.split(/\s+/) : [];
+      const sub = (tokens[0] ?? "list").toLowerCase();
+      if (sub === "list" && tokens.length <= 1) {
+        const drafts = memory.drafts.listDrafts({ status: "pending", limit: 20 });
+        await channel.sendCard(makeSystemCard("Staged Drafts", formatDraftList(drafts)));
+        return true;
+      }
+      if ((sub === "approve" || sub === "dismiss") && tokens[1]) {
+        const id = tokens[1];
+        const draft = memory.drafts.getDraft(id);
+        if (!draft) {
+          await channel.sendCard(
+            makeSystemCard("Draft Not Found", `No draft found with id: ${id}`),
+          );
+          return true;
+        }
+        const nextStatus = sub === "approve" ? "approved" : "dismissed";
+        const updated = memory.drafts.updateStatus(id, nextStatus) ?? draft;
+        memory.activity.record({
+          trigger: `draft:${sub}:${draft.source}`,
+          decision: nextStatus,
+          rationale: `${sub === "approve" ? "Approved" : "Dismissed"} staged draft ${draft.id} (${draft.title})`,
+          autonomyLevel: draft.autonomyLevel,
+          artifactsJson: JSON.stringify({ draftId: draft.id, actionKind: draft.actionKind }),
+        });
+        const suggestedCommand =
+          sub === "approve" ? extractSuggestedCommand(draft.actionPayloadJson) : undefined;
+        const lines = [
+          `Draft: ${updated.id}`,
+          `Title: ${updated.title}`,
+          `Status: ${updated.status}`,
+          `ActionKind: ${updated.actionKind}`,
+        ];
+        if (suggestedCommand) {
+          lines.push(`SuggestedCommand: ${suggestedCommand}`);
+        }
+        await channel.sendCard(
+          makeSystemCard(
+            sub === "approve" ? "Draft Approved" : "Draft Dismissed",
+            lines.join("\n"),
+          ),
+        );
+        return true;
+      }
+      await channel.sendCard(makeSystemCard("Usage", "/draft [list|approve <id>|dismiss <id>]"));
+      return true;
+    }
+
+    if (line === "/recipes" || line.startsWith("/recipes ")) {
+      const arg = line.slice("/recipes".length).trim();
+      const tokens = arg.length > 0 ? arg.split(/\s+/) : [];
+      const sub = (tokens[0] ?? "list").toLowerCase();
+      if (sub === "list" && tokens.length <= 1) {
+        const recipes = memory.recipes.listRecipes({ limit: 30 });
+        await channel.sendCard(makeSystemCard("Procedural Recipes", formatRecipeList(recipes)));
+        return true;
+      }
+      if (sub === "materialize" && tokens[1]) {
+        const slug = tokens[1];
+        try {
+          const skillsRoot = path.join(dataDir, "skills", "learned");
+          const materialized = memory.recipes.materializeSkillFile(slug, skillsRoot);
+          await channel.sendCard(
+            makeSystemCard(
+              "Recipe Materialized",
+              `Slug: ${materialized.slug}\nFile: ${materialized.filePath}`,
+            ),
+          );
+        } catch (err) {
+          await channel.sendCard(
+            makeSystemCard("Materialize Failed", err instanceof Error ? err.message : String(err)),
+          );
+        }
+        return true;
+      }
+      await channel.sendCard(makeSystemCard("Usage", "/recipes [list|materialize <slug>]"));
+      return true;
+    }
+
+    if (line === "/mission" || line.startsWith("/mission ")) {
+      const arg = line.slice("/mission".length).trim();
+      const tokens = arg.length > 0 ? arg.split(/\s+/) : [];
+      if (tokens.length === 0) {
+        const telemetrySummary = memory.telemetry.summarize({
+          sinceIso: resolveCostWindowSinceIso("today"),
+        });
+        const pendingDraftCount = memory.drafts.listDrafts({
+          status: "pending",
+          limit: 100,
+        }).length;
+        await channel.sendCard(
+          makeSystemCard(
+            "Mission Control",
+            formatMissionStatus({
+              muteUntil: attentionRouter.getMuteUntil(),
+              autonomy: memory.activity.listAutonomySettings(),
+              activity: memory.activity.listRecent(10),
+              todaySpendUsd: telemetrySummary.totalCostUsd,
+              cacheHitRate: telemetrySummary.cacheHitRate,
+              pendingDraftCount,
+            }),
+          ),
+        );
+        return true;
+      }
+      const sub = (tokens[0] ?? "").toLowerCase();
+      if (sub === "mute" && tokens.length === 2) {
+        const minutes = Number(tokens[1]);
+        if (!Number.isFinite(minutes) || minutes <= 0) {
+          await channel.sendCard(makeSystemCard("Usage", "/mission mute <minutes>"));
+          return true;
+        }
+        const muteUntil = attentionRouter.muteFor(minutes * 60_000);
+        memory.activity.record({
+          trigger: "mission:mute",
+          decision: "muted",
+          rationale: `Muted proactive notifications for ${minutes}m until ${muteUntil}`,
+          autonomyLevel: "assist",
+        });
+        await channel.sendCard(
+          makeSystemCard(
+            "Mission Muted",
+            `Muted proactive notifications for ${minutes}m until ${muteUntil}`,
+          ),
+        );
+        return true;
+      }
+      if (sub === "unmute" && tokens.length === 1) {
+        attentionRouter.unmute();
+        memory.activity.record({
+          trigger: "mission:unmute",
+          decision: "unmuted",
+          rationale: "Unmuted proactive notifications",
+          autonomyLevel: "assist",
+        });
+        await channel.sendCard(
+          makeSystemCard("Mission Unmuted", "Proactive notifications are active again."),
+        );
+        return true;
+      }
+      if (sub === "autonomy" && tokens.length === 3) {
+        const capability = tokens[1] ?? "";
+        const parsedLevel = AutonomyLevelSchema.safeParse(tokens[2]);
+        if (!capability || !parsedLevel.success) {
+          await channel.sendCard(
+            makeSystemCard("Usage", "/mission autonomy <capability> <watch|assist|autonomous>"),
+          );
+          return true;
+        }
+        const saved = memory.activity.setAutonomyLevel(capability, parsedLevel.data);
+        memory.activity.record({
+          trigger: `mission:autonomy:${capability}`,
+          decision: `set:${saved}`,
+          rationale: `Set autonomy level for capability "${capability}" to "${saved}"`,
+          autonomyLevel: saved,
+        });
+        await channel.sendCard(
+          makeSystemCard("Autonomy Updated", `Capability: ${capability}\nLevel: ${saved}`),
+        );
+        return true;
+      }
+      await channel.sendCard(
+        makeSystemCard(
+          "Usage",
+          "/mission [mute <min>|unmute|autonomy <cap> <watch|assist|autonomous>]",
+        ),
+      );
+      return true;
+    }
+
     if (line === "/graph" || line.startsWith("/graph ")) {
       const entity = line.slice("/graph".length).trim();
       if (!entity) {
@@ -3368,7 +3668,7 @@ export async function createCliRuntime(options: CliChannelOptions = {}): Promise
       await channel.sendCard(
         makeSystemCard(
           "No LLM API Key Configured",
-          "Set DEEPSEEK_API_KEY, ANTHROPIC_API_KEY, OPENAI_API_KEY, GEMINI_API_KEY, or OPENROUTER_API_KEY for natural-language Router triage.\nYou can still use /doctor, /slots, /recap, /cost [today|7d|30d], /trace <id>, /tasks, /cancel-wave <waveId>, /worktrees [prune [--force]], /merge <taskId> [--strategy=squash|ff-only|merge], /discard <taskId>, /routes [limit], /dream, /cron, /remind <when> <msg>, /reminders [--all], /prompt-budget, /obelisk <query>, /resume <taskId> [answer...], /msg <id> <text>, /inspect <id>, /tern (/herdr), /sedna, /ledger <query>, /dispatch <pi|headless|ego|sedna|cua|herdr|dreaming> [auto|agy|codex|devin|gemini|pi|force] <goal>, and /quit.",
+          "Set DEEPSEEK_API_KEY, ANTHROPIC_API_KEY, OPENAI_API_KEY, GEMINI_API_KEY, or OPENROUTER_API_KEY for natural-language Router triage.\nYou can still use /doctor, /slots, /recap, /cost [today|7d|30d], /trace <id>, /draft [list|approve <id>|dismiss <id>], /recipes [list|materialize <slug>], /mission [mute <min>|unmute|autonomy <cap> <watch|assist|autonomous>], /tasks, /cancel-wave <waveId>, /worktrees [prune [--force]], /merge <taskId> [--strategy=squash|ff-only|merge], /discard <taskId>, /routes [limit], /dream, /cron, /remind <when> <msg>, /reminders [--all], /prompt-budget, /obelisk <query>, /resume <taskId> [answer...], /msg <id> <text>, /inspect <id>, /tern (/herdr), /sedna, /ledger <query>, /dispatch <pi|headless|ego|sedna|cua|herdr|dreaming> [auto|agy|codex|devin|gemini|pi|force] <goal>, and /quit.",
         ),
       );
       return true;
@@ -3424,14 +3724,14 @@ export async function runCli(options: CliChannelOptions = {}): Promise<void> {
     await runtime.channel.sendCard(
       makeSystemCard(
         "Personal Agent CLI (Offline Triage Mode)",
-        "No LLM API key detected (DEEPSEEK_API_KEY / ANTHROPIC_API_KEY / OPENAI_API_KEY / GEMINI_API_KEY / OPENROUTER_API_KEY).\nCommands available: /doctor, /slots, /recap, /graph <entity>, /cost [today|7d|30d], /trace <id>, /eval [status|run|failures], /digest [flush], /undo [list|<taskId>], /tasks, /cancel-wave <waveId>, /worktrees [prune [--force]], /merge <taskId> [--strategy=squash|ff-only|merge], /discard <taskId>, /routes [limit], /new, /compact, /dream [status|diff|rollback|now|proposals|approve|reject], /cron [list|add|del], /remind <when> <msg>, /reminders [--all], /prompt-budget, /obelisk <query>, /approve <id>, /deny <id>, /resume <id> [answer...], /msg <id> <text>, /inspect <id>, /tern (/herdr), /sedna, /ledger <query>, /dispatch <pi|headless|ego|sedna|cua|herdr|dreaming> [auto|agy|codex|devin|gemini|pi|force] <goal>, /quit.",
+        "No LLM API key detected (DEEPSEEK_API_KEY / ANTHROPIC_API_KEY / OPENAI_API_KEY / GEMINI_API_KEY / OPENROUTER_API_KEY).\nCommands available: /doctor, /slots, /recap, /graph <entity>, /cost [today|7d|30d], /trace <id>, /eval [status|run|failures], /digest [flush], /undo [list|<taskId>], /draft [list|approve <id>|dismiss <id>], /recipes [list|materialize <slug>], /mission [mute <min>|unmute|autonomy <cap> <watch|assist|autonomous>], /tasks, /cancel-wave <waveId>, /worktrees [prune [--force]], /merge <taskId> [--strategy=squash|ff-only|merge], /discard <taskId>, /routes [limit], /new, /compact, /dream [status|diff|rollback|now|proposals|approve|reject], /cron [list|add|del], /remind <when> <msg>, /reminders [--all], /prompt-budget, /obelisk <query>, /approve <id>, /deny <id>, /resume <id> [answer...], /msg <id> <text>, /inspect <id>, /tern (/herdr), /sedna, /ledger <query>, /dispatch <pi|headless|ego|sedna|cua|herdr|dreaming> [auto|agy|codex|devin|gemini|pi|force] <goal>, /quit.",
       ),
     );
   } else {
     await runtime.channel.sendCard(
       makeSystemCard(
         "Personal Agent CLI Ready",
-        "Commands: /doctor, /slots, /recap, /graph <entity>, /cost [today|7d|30d], /trace <id>, /eval [status|run|failures], /digest [flush], /undo [list|<taskId>], /tasks, /cancel-wave <waveId>, /worktrees [prune [--force]], /merge <taskId> [--strategy=squash|ff-only|merge], /discard <taskId>, /routes [limit], /new, /compact, /dream [status|diff|rollback|now|proposals|approve|reject], /cron [list|add|del], /remind <when> <msg>, /reminders [--all], /prompt-budget, /obelisk <query>, /approve <id>, /deny <id>, /resume <id> [answer...], /msg <id> <text>, /inspect <id>, /tern (/herdr), /sedna, /ledger <query>, /dispatch <pi|headless|ego|sedna|cua|herdr|dreaming> [auto|agy|codex|devin|gemini|pi|force] <goal>, /quit.",
+        "Commands: /doctor, /slots, /recap, /graph <entity>, /cost [today|7d|30d], /trace <id>, /eval [status|run|failures], /digest [flush], /undo [list|<taskId>], /draft [list|approve <id>|dismiss <id>], /recipes [list|materialize <slug>], /mission [mute <min>|unmute|autonomy <cap> <watch|assist|autonomous>], /tasks, /cancel-wave <waveId>, /worktrees [prune [--force]], /merge <taskId> [--strategy=squash|ff-only|merge], /discard <taskId>, /routes [limit], /new, /compact, /dream [status|diff|rollback|now|proposals|approve|reject], /cron [list|add|del], /remind <when> <msg>, /reminders [--all], /prompt-budget, /obelisk <query>, /approve <id>, /deny <id>, /resume <id> [answer...], /msg <id> <text>, /inspect <id>, /tern (/herdr), /sedna, /ledger <query>, /dispatch <pi|headless|ego|sedna|cua|herdr|dreaming> [auto|agy|codex|devin|gemini|pi|force] <goal>, /quit.",
       ),
     );
   }
