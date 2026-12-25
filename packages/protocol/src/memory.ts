@@ -181,11 +181,43 @@ export const L2RollingRecapSchema = z.object({
   state: z.string().min(1).max(2048),
   artifacts: z.array(z.string().max(512)).max(32).default([]),
   risks: z.array(z.string().max(512)).max(32).default([]),
+  deadEnds: z.array(z.string().max(240)).max(16).default([]),
   next: z.array(z.string().max(512)).max(32).default([]),
   ledgerSessionId: z.string().min(1),
   createdAt: z.string().min(1),
 });
 export type L2RollingRecap = z.infer<typeof L2RollingRecapSchema>;
+
+export const ExecutionModePresetSchema = z.enum(["fast", "balanced", "ultimate"]);
+export type ExecutionModePreset = z.infer<typeof ExecutionModePresetSchema>;
+
+export const ProjectItemStatusSchema = z.enum(["todo", "in_progress", "completed", "archived"]);
+export type ProjectItemStatus = z.infer<typeof ProjectItemStatusSchema>;
+
+export const ProjectItemArtifactSchema = z.object({
+  kind: z.enum(["imported", "delivery"]),
+  location: z.string().min(1),
+  description: z.string().min(1),
+  taskId: z.string().min(1).optional(),
+  addedAt: z.string().min(1),
+});
+export type ProjectItemArtifact = z.infer<typeof ProjectItemArtifactSchema>;
+
+export const ProjectItemSlugRegex = /^[a-z0-9][a-z0-9-]{0,63}$/;
+
+export const ProjectItemSchema = z.object({
+  slug: z.string().regex(ProjectItemSlugRegex),
+  title: z.string().min(1).max(160),
+  goal: z.string().min(1).max(1024),
+  status: ProjectItemStatusSchema.default("in_progress"),
+  workspacePath: z.string().min(1).optional(),
+  contextMd: z.string().default(""),
+  materials: z.array(ProjectItemArtifactSchema).default([]),
+  deliveries: z.array(ProjectItemArtifactSchema).default([]),
+  createdAt: z.string().min(1),
+  updatedAt: z.string().min(1),
+});
+export type ProjectItem = z.infer<typeof ProjectItemSchema>;
 
 export const TopicStatusSchema = z.enum(["active", "archived"]);
 export type TopicStatus = z.infer<typeof TopicStatusSchema>;

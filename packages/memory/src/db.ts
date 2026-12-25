@@ -785,6 +785,28 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_forget_blocklist_uri
   ON forget_blocklist(source_uri) WHERE source_uri IS NOT NULL;
 CREATE UNIQUE INDEX IF NOT EXISTS idx_forget_blocklist_ext
   ON forget_blocklist(external_key) WHERE external_key IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS pa_items (
+  slug TEXT PRIMARY KEY,
+  title TEXT NOT NULL,
+  goal TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'in_progress',
+  workspace_path TEXT,
+  context_md TEXT NOT NULL DEFAULT '',
+  materials_json TEXT NOT NULL DEFAULT '[]',
+  deliveries_json TEXT NOT NULL DEFAULT '[]',
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_pa_items_status_updated
+  ON pa_items(status, updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS pa_runtime_settings (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
 `;
 
 /**

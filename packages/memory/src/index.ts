@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { readFileSync, writeFileSync } from "node:fs";
-import { join, resolve, sep } from "node:path";
+import { dirname, join, resolve, sep } from "node:path";
 import type { ForgetResult, L0Proposal, MemoryWriteBudgetConfig } from "@pa/protocol";
 import { ActivityLedger } from "./activity-ledger.js";
 import { CrystallizedSkillStore } from "./crystallized-skills.js";
@@ -28,6 +28,7 @@ import { L3PersonalVault } from "./l3-vault.js";
 import { ObeliskAdapter, type ObeliskAdapterOptions } from "./obelisk-adapter.js";
 import { PredictivePrefetcher, type PredictivePrefetcherOptions } from "./prefetch.js";
 import { ProceduralRecipeStore } from "./procedural-recipes.js";
+import { ProjectItemStore } from "./project-items.js";
 import { RoutingRecordStore } from "./routing-records.js";
 import { StagedDraftStore } from "./staged-drafts.js";
 import {
@@ -55,6 +56,7 @@ export * from "./l3-vault.js";
 export * from "./obelisk-adapter.js";
 export * from "./prefetch.js";
 export * from "./procedural-recipes.js";
+export * from "./project-items.js";
 export * from "./routing-records.js";
 export * from "./staged-drafts.js";
 export * from "./system-prompt-budget.js";
@@ -72,6 +74,7 @@ export interface ApproveL0ProposalResult {
 export interface MemoryStoreOptions {
   dbPath: string;
   l0Dir: string;
+  itemsDir?: string;
   bootstrapL0FromDir?: string;
   obelisk?: ObeliskAdapterOptions;
   writeBudget?: Partial<MemoryWriteBudgetConfig>;
@@ -101,6 +104,7 @@ export class MemoryStore {
   readonly evals: EvalFlywheel;
   readonly digestQueue: DigestQueue;
   readonly recipes: ProceduralRecipeStore;
+  readonly items: ProjectItemStore;
   readonly skills: CrystallizedSkillStore;
   readonly drafts: StagedDraftStore;
   readonly activity: ActivityLedger;
@@ -141,6 +145,10 @@ export class MemoryStore {
     this.evals = new EvalFlywheel(this.db);
     this.digestQueue = new DigestQueue(this.db);
     this.recipes = new ProceduralRecipeStore(this.db);
+    const itemsDir =
+      options.itemsDir ??
+      (options.dbPath !== ":memory:" ? join(dirname(options.dbPath), "items") : undefined);
+    this.items = new ProjectItemStore(this.db, { itemsDir });
     this.skills = new CrystallizedSkillStore(this.db);
     this.drafts = new StagedDraftStore(this.db);
     this.activity = new ActivityLedger(this.db);

@@ -3619,6 +3619,44 @@ export class TaskSupervisor {
     this.bus.emit(event);
   }
 
+  /**
+   * Transitions a task into Bunny-style `reviewing` status while the Router verifies
+   * the worker's receipt against the goal before surfacing completion to the user.
+   */
+  markTaskReviewing(taskId: string, summary: string = "Reviewing worker receipt"): boolean {
+    const state = this.tasks.get(taskId);
+    if (!state) {
+      return false;
+    }
+    state.record.status = "reviewing";
+    state.record.updatedAt = new Date().toISOString();
+    this.persistTask(state.record);
+    this.emitStateEvent(taskId, state.record.workerKind, "reviewing", summary);
+    return true;
+  }
+
+  /**
+   * Finalizes a task out of `reviewing` into `completed` or `failed`.
+   */
+  finishTaskReview(
+    taskId: string,
+    outcome: "completed" | "failed",
+    summary: string = outcome === "completed" ? "Review approved" : "Review rejected",
+  ): boolean {
+    const state = this.tasks.get(taskId);
+    if (!state) {
+      return false;
+    }
+    state.record.status = outcome;
+    state.record.updatedAt = new Date().toISOString();
+    if (outcome === "failed") {
+      state.record.error = summary;
+    }
+    this.persistTask(state.record);
+    this.pushInspectEvent(taskId, "state", summary, state.record.updatedAt);
+    return true;
+  }
+
   private emitStateEvent(
     taskId: string,
     workerKind: WorkerKind,

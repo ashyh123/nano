@@ -97,6 +97,10 @@ export const WorkerTaskSpecSchema = z.object({
   joinPolicy: TaskJoinPolicySchema.optional(),
   retryPolicy: TaskRetryPolicySchema.optional(),
   verifierGate: TaskVerifierGateSchema.optional(),
+  itemSlug: z
+    .string()
+    .regex(/^[a-z0-9][a-z0-9-]{0,63}$/)
+    .optional(),
   metadata: z.record(z.unknown()).optional(),
 });
 export type WorkerTaskSpec = z.infer<typeof WorkerTaskSpecSchema>;

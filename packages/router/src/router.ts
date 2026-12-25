@@ -47,6 +47,8 @@ import {
   MemoryProvenanceSchema,
   type PopupReminderDelivery,
   type ProceduralRecipe,
+  type ProjectItem,
+  type ProjectItemStatus,
   parseAgentRef,
   type ReceiptWorktreeSummary,
   type ReminderRecord,
@@ -690,6 +692,34 @@ function truncateUtf8Bytes(text: string, maxBytes: number): string {
     used += chBytes;
   }
   return targetBytes > 0 ? `${out.trimEnd()}${ellipsis}` : "";
+}
+
+export const PROJECT_ITEM_CONTEXT_MAX_BYTES = 1_500;
+
+export function formatProjectItemContextBlock(
+  item: ProjectItem,
+  maxBytes: number = PROJECT_ITEM_CONTEXT_MAX_BYTES,
+): string {
+  const lines: string[] = [
+    `[Project Item: ${item.slug}]`,
+    `Title: ${item.title}`,
+    `Goal: ${item.goal}`,
+  ];
+  if (item.workspacePath) {
+    lines.push(`Workspace: ${item.workspacePath}`);
+  }
+  if (item.contextMd.trim()) {
+    lines.push("Context:", item.contextMd.trim());
+  }
+  if (item.materials.length > 0) {
+    lines.push(
+      `Materials: ${item.materials
+        .slice(-5)
+        .map((m) => m.location)
+        .join(", ")}`,
+    );
+  }
+  return truncateUtf8Bytes(lines.join("\n"), maxBytes);
 }
 
 function formatLearnedRecipeBlock(
@@ -3738,6 +3768,59 @@ export class ThinRouter {
       ],
     });
 
+    registry.registerNamespace({
+      namespace: "items",
+      description:
+        "Persistent project Item spaces (goal, living context.md, imported materials, and verified task deliveries).",
+      methods: [
+        {
+          name: "list",
+          signature:
+            "list(status?: 'todo' | 'in_progress' | 'completed' | 'archived'): Array<{ slug: string; title: string; goal: string; status: string; deliveriesCount: number; updatedAt: string }>",
+          description: "List persistent project Items",
+          handler: (status?: unknown) => {
+            const st =
+              status === "todo" ||
+              status === "in_progress" ||
+              status === "completed" ||
+              status === "archived"
+                ? (status as ProjectItemStatus)
+                : undefined;
+            return this.memory.items.listItems({ status: st }).map((item) => ({
+              slug: item.slug,
+              title: item.title,
+              goal: item.goal,
+              status: item.status,
+              deliveriesCount: item.deliveries.length,
+              updatedAt: item.updatedAt,
+            }));
+          },
+        },
+        {
+          name: "get",
+          signature:
+            "get(slug: string): { slug: string; title: string; goal: string; status: string; workspacePath?: string; contextMd: string; materials: unknown[]; deliveries: unknown[] } | null",
+          description: "Get full project Item details including living context.md and deliveries",
+          handler: (slug: unknown) => {
+            const item = this.memory.items.getItem(String(slug ?? ""));
+            if (!item) {
+              return null;
+            }
+            return {
+              slug: item.slug,
+              title: item.title,
+              goal: item.goal,
+              status: item.status,
+              ...(item.workspacePath ? { workspacePath: item.workspacePath } : {}),
+              contextMd: item.contextMd,
+              materials: item.materials,
+              deliveries: item.deliveries,
+            };
+          },
+        },
+      ],
+    });
+
     return registry;
   }
 
@@ -5349,6 +5432,23 @@ export class ThinRouter {
     this.dispatchRecordIdByTaskId.set(spec.taskId, routingEntry.id);
 
     let specToDispatch: WorkerTaskSpec = spec;
+    const itemSlug =
+      spec.itemSlug ??
+      (typeof spec.metadata?.itemSlug === "string" ? spec.metadata.itemSlug.trim() : undefined);
+    const contextPrefixes: string[] = [];
+    if (itemSlug) {
+      try {
+        const item = this.memory.items.getItem(itemSlug);
+        if (item) {
+          const itemBlock = formatProjectItemContextBlock(item, PROJECT_ITEM_CONTEXT_MAX_BYTES);
+          if (itemBlock.length > 0) {
+            contextPrefixes.push(itemBlock);
+          }
+        }
+      } catch {
+        // Non-fatal: item lookup must never block task dispatch
+      }
+    }
     try {
       const matched = this.memory.recipes.matchRecipes(spec.goal, {
         workerKind: spec.workerKind,
@@ -5359,14 +5459,17 @@ export class ThinRouter {
       if (topRecipe) {
         const recipeBlock = formatLearnedRecipeBlock(topRecipe, LEARNED_RECIPE_MAX_BYTES);
         if (recipeBlock.length > 0) {
-          specToDispatch = {
-            ...spec,
-            instructions: `${recipeBlock}\n\n${spec.instructions}`,
-          };
+          contextPrefixes.push(recipeBlock);
         }
       }
     } catch {
       // Non-fatal: recipe lookup must never block task dispatch
+    }
+    if (contextPrefixes.length > 0) {
+      specToDispatch = {
+        ...spec,
+        instructions: `${contextPrefixes.join("\n\n")}\n\n${spec.instructions}`,
+      };
     }
 
     let record: TaskRecord;
@@ -5394,6 +5497,53 @@ export class ThinRouter {
         : specToDispatch;
     this.onTaskDispatched?.(record, dispatchedSpec, this.asyncDeliveryEpoch);
     return record;
+  }
+
+  /**
+   * Bunny-style review gate: transitions a completed worker task through `reviewing`,
+   * performs deterministic receipt acceptance, archives verified artifacts into the
+   * linked Project Item's `deliveries` + rolling `context.md`, and finalizes status.
+   */
+  reviewWorkerReceipt(
+    taskId: string,
+    goal: string,
+    receipt: WorkerDoneReceipt,
+    itemSlug?: string,
+  ): { accepted: boolean; reason: string; status: "completed" | "failed"; deliveredCount: number } {
+    this.supervisor?.markTaskReviewing?.(taskId, `Reviewing receipt for: ${goal.slice(0, 80)}`);
+
+    const summary = receipt.summary.trim();
+    const accepted =
+      receipt.status === "completed" && receipt.verification.passed && summary.length > 0;
+    const reason = accepted
+      ? `Approved: ${summary.slice(0, 160)}`
+      : receipt.status !== "completed"
+        ? `Rejected: receipt status="${receipt.status}"`
+        : !receipt.verification.passed
+          ? `Rejected: verification failed (${receipt.verification.evidence.slice(0, 100)})`
+          : "Rejected: empty receipt summary";
+
+    let deliveredCount = 0;
+    if (accepted && itemSlug) {
+      const item = this.memory.items.getItem(itemSlug);
+      if (item) {
+        for (const art of receipt.artifacts) {
+          this.memory.items.recordDelivery(item.slug, {
+            location: art.location,
+            description: art.description,
+            taskId,
+          });
+          deliveredCount += 1;
+        }
+        const dateTag = new Date().toISOString().slice(0, 10);
+        const note = `- [${dateTag}] (${taskId}) ${summary.replace(/\s+/g, " ").slice(0, 180)}`;
+        this.memory.items.updateContext(item.slug, note, { append: true });
+      }
+    }
+
+    const finalStatus: "completed" | "failed" = accepted ? "completed" : "failed";
+    this.supervisor?.finishTaskReview?.(taskId, finalStatus, reason);
+    return { accepted, reason, status: finalStatus, deliveredCount };
   }
 
   /**

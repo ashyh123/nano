@@ -12,7 +12,7 @@ export const StateEventSchema = z.object({
   type: z.literal("state"),
   taskId: z.string().min(1),
   workerKind: WorkerKindSchema,
-  phase: z.enum(["queued", "starting", "running", "verifying", "resumed"]),
+  phase: z.enum(["queued", "starting", "running", "reviewing", "verifying", "resumed"]),
   summary: z.string().min(1),
   waveId: z.string().optional(),
   herdrAgent: HerdrAgentKindSchema.optional(),

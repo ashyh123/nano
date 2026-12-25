@@ -154,6 +154,7 @@ describe("dreaming, topic index, and system prompt budget", () => {
         state: "Implementing tests",
         artifacts: ["dreaming.ts"],
         risks: ["Overflow"],
+        deadEnds: [],
         next: ["Run vitest"],
         ledgerSessionId: "s1",
         createdAt: "2026-01-01T03:00:00.000Z",

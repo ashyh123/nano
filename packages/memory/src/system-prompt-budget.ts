@@ -203,6 +203,10 @@ function buildRecapLines(recap: L2RollingRecap, compactionLevel: number): string
   if (compactionLevel < 2 && recap.next.length > 0) {
     lines.push(`- Next: ${recap.next.join("; ")}`);
   }
+  if (compactionLevel < 2 && recap.deadEnds && recap.deadEnds.length > 0) {
+    const shown = compactionLevel === 0 ? recap.deadEnds : recap.deadEnds.slice(0, 2);
+    lines.push(`- DeadEnds: ${shown.join("; ")}`);
+  }
   if (compactionLevel < 1) {
     if (recap.risks.length > 0) {
       lines.push(`- Risks: ${recap.risks.join("; ")}`);

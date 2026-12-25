@@ -19,6 +19,7 @@ export interface CompactionRecapInput {
   state: string;
   artifacts?: string[];
   risks?: string[];
+  deadEnds?: string[];
   next?: string[];
   createdAt?: string;
 }
@@ -79,6 +80,9 @@ export class L2Compaction {
     }
     for (const item of validatedRecap.risks) {
       assertNoForbiddenPromptMarker("risks", item);
+    }
+    for (const item of validatedRecap.deadEnds) {
+      assertNoForbiddenPromptMarker("deadEnds", item);
     }
     for (const item of validatedRecap.next) {
       assertNoForbiddenPromptMarker("next", item);

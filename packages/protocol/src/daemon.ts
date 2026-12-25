@@ -62,6 +62,7 @@ export type WorktreeSummary = z.infer<typeof WorktreeSummarySchema>;
 export const DurableTaskStatusSchema = z.enum([
   "queued",
   "running",
+  "reviewing",
   "blocked",
   "completed",
   "failed",

@@ -2113,6 +2113,173 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
       return;
     }
 
+    if (line === "/mode" || line.startsWith("/mode ")) {
+      const arg = line.slice("/mode".length).trim().toLowerCase();
+      if (!arg) {
+        const current = memory.items.getExecutionMode();
+        await sendReply(
+          makeSystemCard(
+            "执行挡位（Execution Mode）",
+            [
+              `当前挡位：**\`${current}\`**`,
+              "",
+              "- `fast`：优先低成本/快速模型（升档阈值 `0.85`）",
+              "- `balanced`：默认均衡挡位（升档阈值 `0.68`）",
+              "- `ultimate`：复杂推理优先前沿模型（升档阈值 `0.25`）",
+              "",
+              "切换命令：`/mode fast`、`/mode balanced` 或 `/mode ultimate`",
+              "注：命中 `local_only_sensitive` 时仍强制本地 MLX 或 Fail-Closed，不受挡位影响。",
+            ].join("\n"),
+          ),
+        );
+        return;
+      }
+      if (arg === "fast" || arg === "balanced" || arg === "ultimate") {
+        const saved = memory.items.setExecutionMode(arg);
+        await sendReply(
+          makeSystemCard(
+            "执行挡位已切换",
+            `已持久化为 **\`${saved}\`**（\`local_only_sensitive\` 隐私红线始终优先）。`,
+          ),
+        );
+        return;
+      }
+      await sendReply(
+        makeSystemCard("用法提示", "支持挡位：`/mode fast`、`/mode balanced`、`/mode ultimate`"),
+      );
+      return;
+    }
+
+    if (line === "/item" || line.startsWith("/item ")) {
+      const arg = line.slice("/item".length).trim();
+      const tokens = arg ? arg.split(/\s+/) : [];
+      const sub = (tokens[0] ?? "list").toLowerCase();
+
+      if (sub === "list") {
+        const items = memory.items.listItems({ limit: 20 });
+        if (items.length === 0) {
+          await sendReply(
+            makeSystemCard(
+              "Project Items（项目空间）",
+              "暂无项目空间。示例：\n`/item new nano-v3 重构记忆层 | 保持 16KB 预算并补齐回归测试`",
+            ),
+          );
+          return;
+        }
+        const rows = items.map(
+          (it) =>
+            `- **\`${it.slug}\`** [${it.status}] · ${it.title}（资料 ${it.materials.length} / 交付 ${it.deliveries.length}）`,
+        );
+        await sendReply(
+          makeSystemCard(
+            "Project Items（项目空间）",
+            `${rows.join("\n")}\n\n查看详情：\`/item show <slug>\``,
+          ),
+        );
+        return;
+      }
+
+      if (sub === "new" && tokens.length >= 3) {
+        const slug = (tokens[1] ?? "").toLowerCase();
+        const rest = arg.replace(/^new\s+\S+\s+/i, "").trim();
+        const [rawTitle, rawGoal] = rest.includes("|") ? rest.split("|", 2) : [rest, rest];
+        const title = (rawTitle ?? "").trim();
+        const goal = (rawGoal ?? "").trim() || title;
+        try {
+          const item = memory.items.upsertItem({ slug, title, goal, status: "in_progress" });
+          await sendReply(
+            makeSystemCard(
+              "已创建项目空间",
+              [
+                `Slug: \`${item.slug}\``,
+                `标题: ${item.title}`,
+                `目标: ${item.goal}`,
+                `状态: \`${item.status}\``,
+              ].join("\n"),
+            ),
+          );
+        } catch (err) {
+          await sendReply(
+            makeSystemCard("创建项目空间失败", err instanceof Error ? err.message : String(err)),
+          );
+        }
+        return;
+      }
+
+      if (sub === "show" && tokens[1]) {
+        const item = memory.items.getItem(tokens[1]);
+        if (!item) {
+          await sendReply(makeSystemCard("未找到项目空间", `不存在 \`${tokens[1]}\`。`));
+          return;
+        }
+        const parts = [
+          `**${item.title}** (\`${item.slug}\` · \`${item.status}\`)`,
+          `目标：${item.goal}`,
+          ...(item.workspacePath ? [`目录：\`${item.workspacePath}\``] : []),
+          "",
+          "**活简报 `context.md`：**",
+          item.contextMd.trim() || "（空）",
+          "",
+          `**参考资料 (${item.materials.length})**：${
+            item.materials
+              .slice(-5)
+              .map((m) => `\`${m.location}\``)
+              .join("、") || "无"
+          }`,
+          `**交付物 (${item.deliveries.length})**：${
+            item.deliveries
+              .slice(-5)
+              .map((d) => `\`${d.location}\``)
+              .join("、") || "无"
+          }`,
+        ];
+        await sendReply(makeSystemCard(`Item · ${item.slug}`, parts.join("\n")));
+        return;
+      }
+
+      if (sub === "context" && tokens.length >= 3) {
+        const slug = tokens[1] ?? "";
+        const note = arg.replace(/^context\s+\S+\s+/i, "").trim();
+        const updated = memory.items.updateContext(slug, note, { append: true });
+        await sendReply(
+          makeSystemCard(
+            updated ? "已追加项目简报" : "未找到项目空间",
+            updated
+              ? `\`${updated.slug}\` 的 \`context.md\` 已更新（当前 ${Buffer.byteLength(updated.contextMd, "utf8")} B / 2,048 B）。`
+              : `不存在 \`${slug}\`。`,
+          ),
+        );
+        return;
+      }
+
+      if (sub === "done" && tokens[1]) {
+        const updated = memory.items.setStatus(tokens[1], "completed");
+        await sendReply(
+          makeSystemCard(
+            updated ? "项目空间已完成" : "未找到项目空间",
+            updated
+              ? `\`${updated.slug}\` 状态已更新为 \`completed\`。`
+              : `不存在 \`${tokens[1]}\`。`,
+          ),
+        );
+        return;
+      }
+
+      await sendReply(
+        makeSystemCard(
+          "Item 用法",
+          [
+            "- `/item list`：列出项目空间",
+            "- `/item new <slug> <标题> | <目标>`：创建项目空间",
+            "- `/item show <slug>`：查看目标、`context.md`、资料与交付物",
+            "- `/item context <slug> <补充说明>`：追加滚动简报",
+            "- `/item done <slug>`：标记完成",
+          ].join("\n"),
+        ),
+      );
+      return;
+    }
+
     if (line === "/vault" || line.startsWith("/vault ")) {
       const arg = line.slice("/vault".length).trim().toLowerCase();
       if (arg === "sync" || arg === "sync browser" || arg === "sync qq") {

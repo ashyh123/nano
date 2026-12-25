@@ -1,8 +1,14 @@
-import type { PrivacyTier } from "@pa/protocol";
+import type { ExecutionModePreset, PrivacyTier } from "@pa/protocol";
 import type { LocalMlxProvider } from "@pa/workers";
 
 export type CascadeTier =
   "local_mlx" | "cloud_fast" | "cloud_frontier" | "blocked_local_unavailable";
+
+export const EXECUTION_MODE_THRESHOLDS: Record<ExecutionModePreset, number> = {
+  fast: 0.85,
+  balanced: 0.68,
+  ultimate: 0.25,
+};
 
 export interface CascadeInput {
   userMessage: string;
@@ -10,6 +16,7 @@ export interface CascadeInput {
   isRework?: boolean;
   previousToolCalls?: number;
   retrievedTiers?: PrivacyTier[];
+  mode?: ExecutionModePreset;
 }
 
 export interface CascadeDecision {
@@ -27,6 +34,7 @@ export interface CascadeRouterOptions {
   fastCloudModel: string;
   frontierCloudModel: string;
   escalateThreshold?: number;
+  mode?: ExecutionModePreset;
 }
 
 export const DEFAULT_CASCADE_ESCALATE_THRESHOLD = 0.68;
@@ -131,7 +139,9 @@ export class CascadeRouter {
   readonly localModel: string;
   readonly fastCloudModel: string;
   readonly frontierCloudModel: string;
-  readonly escalateThreshold: number;
+  escalateThreshold: number;
+  private mode: ExecutionModePreset;
+  private readonly hasExplicitThreshold: boolean;
 
   constructor(options: CascadeRouterOptions) {
     this.localProvider = options.localProvider ?? null;
@@ -139,11 +149,23 @@ export class CascadeRouter {
       options.localModel?.trim() || options.localProvider?.model?.trim() || DEFAULT_LOCAL_MODEL;
     this.fastCloudModel = options.fastCloudModel;
     this.frontierCloudModel = options.frontierCloudModel;
+    this.mode = options.mode ?? "balanced";
     const rawThreshold = options.escalateThreshold;
-    this.escalateThreshold =
-      typeof rawThreshold === "number" && Number.isFinite(rawThreshold)
-        ? clampUnit(rawThreshold)
-        : DEFAULT_CASCADE_ESCALATE_THRESHOLD;
+    this.hasExplicitThreshold = typeof rawThreshold === "number" && Number.isFinite(rawThreshold);
+    this.escalateThreshold = this.hasExplicitThreshold
+      ? clampUnit(rawThreshold as number)
+      : EXECUTION_MODE_THRESHOLDS[this.mode];
+  }
+
+  getMode(): ExecutionModePreset {
+    return this.mode;
+  }
+
+  setMode(mode: ExecutionModePreset): void {
+    this.mode = mode;
+    if (!this.hasExplicitThreshold) {
+      this.escalateThreshold = EXECUTION_MODE_THRESHOLDS[mode];
+    }
   }
 
   async decide(input: CascadeInput): Promise<CascadeDecision> {
@@ -188,10 +210,13 @@ export class CascadeRouter {
       };
     }
 
+    const effectiveThreshold =
+      input.mode !== undefined ? EXECUTION_MODE_THRESHOLDS[input.mode] : this.escalateThreshold;
+
     const isShortPiiTurn =
       scored.hasPii &&
       !input.isRework &&
-      scored.score < this.escalateThreshold &&
+      scored.score < effectiveThreshold &&
       (input.userMessage ?? "").trim().length <= PII_SHORT_MAX_CHARS;
 
     if (input.isHeartbeat || isShortPiiTurn) {
@@ -214,11 +239,8 @@ export class CascadeRouter {
       };
     }
 
-    if (input.isRework || scored.score >= this.escalateThreshold) {
-      if (
-        scored.score >= this.escalateThreshold &&
-        !reasons.includes("difficulty_above_threshold")
-      ) {
+    if (input.isRework || scored.score >= effectiveThreshold) {
+      if (scored.score >= effectiveThreshold && !reasons.includes("difficulty_above_threshold")) {
         reasons.push("difficulty_above_threshold");
       }
       return {
