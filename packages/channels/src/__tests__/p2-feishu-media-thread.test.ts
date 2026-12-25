@@ -93,16 +93,14 @@ describe("P2 Feishu telemetry footer & note element", () => {
         telemetry: full,
       }),
     );
-    const elements = built.elements as Array<Record<string, unknown>>;
+    const body = built.body as { elements: Array<Record<string, unknown>> };
+    const elements = body.elements;
+    expect(built.schema).toBe("2.0");
     expect(elements.at(-1)).toEqual({
-      tag: "note",
-      elements: [
-        {
-          tag: "plain_text",
-          content:
-            "53s · gemini-4-hydrogen (medium) · ↑164k ↓2.0k · ctx 156k/1.0M · tools 5 · #f77",
-        },
-      ],
+      tag: "markdown",
+      content:
+        "<font color='grey'>53s · gemini-4-hydrogen (medium) · ↑164k ↓2.0k · ctx 156k/1.0M · tools 5 · #f77</font>",
+      text_size: "notation",
     });
   });
 
@@ -157,11 +155,18 @@ describe("P2 Feishu telemetry footer & note element", () => {
     expect(sentPayloads[0]?.msgType).toBe("text");
     expect(sentPayloads[1]?.msgType).toBe("interactive");
     expect(
-      ((sentPayloads[1]?.content.elements ?? []) as Array<{ tag: string }>).map((e) => e.tag),
-    ).toEqual(["markdown", "note"]);
+      (
+        ((
+          sentPayloads[1]?.content.body as { elements?: Array<{ tag: string; text_size?: string }> }
+        )?.elements ?? []) as Array<{ tag: string; text_size?: string }>
+      ).map((e) => (e.text_size ? `${e.tag}:${e.text_size}` : e.tag)),
+    ).toEqual(["markdown", "markdown:notation"]);
     expect(sentPayloads[2]?.msgType).toBe("interactive");
     expect(
-      ((sentPayloads[2]?.content.elements ?? []) as Array<{ tag: string }>).map((e) => e.tag),
+      (
+        ((sentPayloads[2]?.content.body as { elements?: Array<{ tag: string }> })?.elements ??
+          []) as Array<{ tag: string }>
+      ).map((e) => e.tag),
     ).toEqual(["markdown", "img"]);
     expect(sentPayloads[3]?.msgType).toBe("interactive");
   });
@@ -257,7 +262,8 @@ describe("P2 Feishu outbound image upload & degradation", () => {
       }),
     );
     expect(uploadCalls).toBe(4); // file 0 was cached; files 1,2,3 uploaded; file 4 omitted
-    const fiveImgElements = cardBodies[0]?.elements as Array<Record<string, unknown>>;
+    const fiveImgElements = (cardBodies[0]?.body as { elements?: Array<Record<string, unknown>> })
+      ?.elements as Array<Record<string, unknown>>;
     expect(fiveImgElements.filter((el) => el.tag === "img")).toHaveLength(4);
     expect(JSON.stringify(fiveImgElements)).toContain("超出 4 张上限");
 
@@ -282,7 +288,8 @@ describe("P2 Feishu outbound image upload & degradation", () => {
         images: [{ localPath: freshBiz, alt: "biz-fail" }],
       }),
     );
-    const degradedElements = cardBodies[1]?.elements as Array<Record<string, unknown>>;
+    const degradedElements = (cardBodies[1]?.body as { elements?: Array<Record<string, unknown>> })
+      ?.elements as Array<Record<string, unknown>>;
     expect(degradedElements.filter((el) => el.tag === "img")).toHaveLength(0);
     expect(JSON.stringify(degradedElements)).toContain("99991672");
     expect(JSON.stringify(degradedElements)).toContain(freshBiz);
@@ -730,12 +737,12 @@ describe("P2 daemon thread routing, stale epoch filtering & agent:// refs", () =
       expect(completionPost?.url).toContain("/messages/om_root_1/reply");
       expect(completionPost?.body.reply_in_thread).toBe(true);
 
-      // Verify PATCH updateCard includes telemetry note footer
+      // Verify PATCH updateCard includes telemetry notation footer
       const terminalPatch = feishuCalls.find(
         (c) => c.method === "PATCH" && String(c.body.content).includes("gemini-test"),
       );
       expect(terminalPatch).toBeDefined();
-      expect(String(terminalPatch?.body.content)).toContain('"tag":"note"');
+      expect(String(terminalPatch?.body.content)).toContain('"text_size":"notation"');
 
       // 2. Dispatch a task under initialEpoch, advance epoch via /new, verify stale null silently drops fallback card
       feishuCalls.length = 0;

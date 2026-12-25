@@ -5,6 +5,11 @@ import type { ThinRouter } from "@pa/router";
 export const DEFAULT_SESSION_KEY = "default";
 export const DEFAULT_POOL_MAX_SESSIONS = 16;
 export const DEFAULT_POOL_IDLE_TTL_MS = 2 * 60 * 60 * 1000;
+export const DEFAULT_EPHEMERAL_IDLE_TTL_MS = 2 * 60 * 1000;
+
+export function isEphemeralSessionKey(sessionKey: string): boolean {
+  return sessionKey.startsWith("system:");
+}
 
 const MAX_SESSION_DIR_BASE_LENGTH = 80;
 
@@ -48,11 +53,17 @@ export function resolveThreadSessionKey(params: {
   return `feishu:${receiveId}:main`;
 }
 
+export interface RouterCreateMeta {
+  ephemeral: boolean;
+  persistSession: boolean;
+}
+
 export interface RouterSessionPoolOptions {
-  createRouter: (sessionKey: string, sessionDir?: string) => ThinRouter;
+  createRouter: (sessionKey: string, sessionDir?: string, meta?: RouterCreateMeta) => ThinRouter;
   baseSessionDir?: string;
   maxSessions?: number;
   idleTtlMs?: number;
+  ephemeralIdleTtlMs?: number;
   now?: () => number;
   onEvict?: (sessionKey: string, router: ThinRouter) => void;
   canEvict?: (sessionKey: string) => boolean;
@@ -74,10 +85,15 @@ interface PoolEntry {
 }
 
 export class RouterSessionPool {
-  private readonly createRouter: (sessionKey: string, sessionDir?: string) => ThinRouter;
+  private readonly createRouter: (
+    sessionKey: string,
+    sessionDir?: string,
+    meta?: RouterCreateMeta,
+  ) => ThinRouter;
   private readonly baseSessionDir: string | undefined;
   private readonly maxSessions: number;
   private readonly idleTtlMs: number;
+  private readonly ephemeralIdleTtlMs: number;
   private readonly now: () => number;
   private readonly onEvict: ((sessionKey: string, router: ThinRouter) => void) | undefined;
   private readonly canEvict: ((sessionKey: string) => boolean) | undefined;
@@ -88,13 +104,14 @@ export class RouterSessionPool {
     this.baseSessionDir = options.baseSessionDir;
     this.maxSessions = options.maxSessions ?? DEFAULT_POOL_MAX_SESSIONS;
     this.idleTtlMs = options.idleTtlMs ?? DEFAULT_POOL_IDLE_TTL_MS;
+    this.ephemeralIdleTtlMs = options.ephemeralIdleTtlMs ?? DEFAULT_EPHEMERAL_IDLE_TTL_MS;
     this.now = options.now ?? (() => Date.now());
     this.onEvict = options.onEvict;
     this.canEvict = options.canEvict;
   }
 
   private resolveSessionDir(sessionKey: string): string | undefined {
-    if (!this.baseSessionDir) {
+    if (isEphemeralSessionKey(sessionKey) || !this.baseSessionDir) {
       return undefined;
     }
     if (sessionKey === DEFAULT_SESSION_KEY) {
@@ -106,10 +123,13 @@ export class RouterSessionPool {
   private pruneIdle(nowMs: number): void {
     const expired: PoolEntry[] = [];
     for (const entry of this.entries.values()) {
+      const ttlMs = isEphemeralSessionKey(entry.sessionKey)
+        ? this.ephemeralIdleTtlMs
+        : this.idleTtlMs;
       if (
         entry.sessionKey !== DEFAULT_SESSION_KEY &&
         entry.inFlight === 0 &&
-        nowMs - entry.lastAccessAt > this.idleTtlMs &&
+        nowMs - entry.lastAccessAt > ttlMs &&
         (this.canEvict ? this.canEvict(entry.sessionKey) : true)
       ) {
         expired.push(entry);
@@ -132,7 +152,13 @@ export class RouterSessionPool {
         ) {
           continue;
         }
-        if (!victim || entry.lastAccessAt < victim.lastAccessAt) {
+        const entryEphemeral = isEphemeralSessionKey(entry.sessionKey);
+        const victimEphemeral = victim ? isEphemeralSessionKey(victim.sessionKey) : false;
+        if (
+          !victim ||
+          (entryEphemeral && !victimEphemeral) ||
+          (entryEphemeral === victimEphemeral && entry.lastAccessAt < victim.lastAccessAt)
+        ) {
           victim = entry;
         }
       }
@@ -153,8 +179,12 @@ export class RouterSessionPool {
       return { router: existing.router, created: false };
     }
     this.evictLruIfNeeded();
+    const ephemeral = isEphemeralSessionKey(sessionKey);
     const sessionDir = this.resolveSessionDir(sessionKey);
-    const router = this.createRouter(sessionKey, sessionDir);
+    const router = this.createRouter(sessionKey, sessionDir, {
+      ephemeral,
+      persistSession: !ephemeral,
+    });
     this.entries.set(sessionKey, {
       sessionKey,
       router,

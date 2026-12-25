@@ -9,9 +9,12 @@ import { buildDoctorCard } from "./cli.js";
 import { CronScheduler } from "./cron-scheduler.js";
 import { ReminderService } from "./reminder-service.js";
 import {
+  DEFAULT_EPHEMERAL_IDLE_TTL_MS,
   DEFAULT_POOL_IDLE_TTL_MS,
   DEFAULT_POOL_MAX_SESSIONS,
   DEFAULT_SESSION_KEY,
+  isEphemeralSessionKey,
+  type RouterCreateMeta,
   RouterSessionPool,
   resolveThreadSessionKey,
   sanitizeSessionKeyForPath,
@@ -372,6 +375,132 @@ describe("RouterSessionPool", () => {
 
     pool.closeAll();
     expect(pool.listRouters()).toEqual([]);
+  });
+
+  it("identifies ephemeral system:* session keys and passes persistSession: false with no sessionDir", () => {
+    expect(DEFAULT_EPHEMERAL_IDLE_TTL_MS).toBe(2 * 60 * 1000);
+    expect(isEphemeralSessionKey("system:heartbeat")).toBe(true);
+    expect(isEphemeralSessionKey("system:cron:job-1")).toBe(true);
+    expect(isEphemeralSessionKey("default")).toBe(false);
+    expect(isEphemeralSessionKey("feishu:oc_1:main")).toBe(false);
+    expect(isEphemeralSessionKey("system")).toBe(false);
+
+    const calls: Array<{ key: string; sessionDir?: string; meta?: RouterCreateMeta }> = [];
+    const pool = new RouterSessionPool({
+      baseSessionDir: "/tmp/pa-router-sessions",
+      createRouter: (key, sessionDir, meta) => {
+        calls.push({ key, sessionDir, meta });
+        return makeFakeRouter(key);
+      },
+    });
+
+    pool.getDefault();
+    pool.getOrCreate("feishu:oc_1:thread:t1");
+    pool.getOrCreate("system:heartbeat");
+    pool.getOrCreate("system:cron:daily");
+
+    expect(calls[0]).toEqual({
+      key: DEFAULT_SESSION_KEY,
+      sessionDir: "/tmp/pa-router-sessions",
+      meta: { ephemeral: false, persistSession: true },
+    });
+    expect(calls[1]).toEqual({
+      key: "feishu:oc_1:thread:t1",
+      sessionDir: path.join(
+        "/tmp/pa-router-sessions",
+        "threads",
+        sanitizeSessionKeyForPath("feishu:oc_1:thread:t1"),
+      ),
+      meta: { ephemeral: false, persistSession: true },
+    });
+    expect(calls[2]).toEqual({
+      key: "system:heartbeat",
+      sessionDir: undefined,
+      meta: { ephemeral: true, persistSession: false },
+    });
+    expect(calls[3]).toEqual({
+      key: "system:cron:daily",
+      sessionDir: undefined,
+      meta: { ephemeral: true, persistSession: false },
+    });
+  });
+
+  it("runs system:* ephemeral sessions concurrently without blocking DEFAULT_SESSION_KEY", async () => {
+    const pool = new RouterSessionPool({
+      createRouter: (key) => makeFakeRouter(key),
+    });
+
+    const defaultGate = createDeferred<void>();
+    const defaultStarted = createDeferred<void>();
+    const events: string[] = [];
+
+    const defaultWork = pool.runOnSessionQueue(DEFAULT_SESSION_KEY, async () => {
+      events.push("default:start");
+      defaultStarted.resolve();
+      await defaultGate.promise;
+      events.push("default:end");
+      return "default";
+    });
+
+    await defaultStarted.promise;
+
+    const [hb, cron] = await Promise.all([
+      pool.runOnSessionQueue("system:heartbeat", async () => {
+        events.push("hb");
+        return "HEARTBEAT_OK";
+      }),
+      pool.runOnSessionQueue("system:cron:c1", async () => {
+        events.push("cron");
+        return "CRON_DONE";
+      }),
+    ]);
+
+    expect(hb).toBe("HEARTBEAT_OK");
+    expect(cron).toBe("CRON_DONE");
+    expect(events[0]).toBe("default:start");
+    expect(events).toContain("hb");
+    expect(events).toContain("cron");
+    expect(events).not.toContain("default:end");
+
+    defaultGate.resolve();
+    await defaultWork;
+    expect(events[events.length - 1]).toBe("default:end");
+  });
+
+  it("evicts ephemeral system:* sessions with shorter ephemeralIdleTtlMs and prefers them on LRU pressure", () => {
+    let nowMs = 0;
+    const evicted: string[] = [];
+    const pool = new RouterSessionPool({
+      maxSessions: 3,
+      idleTtlMs: 60 * 60_000,
+      ephemeralIdleTtlMs: 2 * 60_000,
+      now: () => nowMs,
+      createRouter: (key) => makeFakeRouter(key),
+      onEvict: (key) => {
+        evicted.push(key);
+      },
+    });
+
+    pool.getDefault(); // t=0
+    nowMs = 1_000;
+    pool.getOrCreate("feishu:oc_1:main"); // t=1s (user session)
+    nowMs = 2_000;
+    pool.getOrCreate("system:heartbeat"); // t=2s (ephemeral, newer than user)
+
+    // LRU pressure: even though user session is older, idle ephemeral session is evicted first.
+    nowMs = 3_000;
+    pool.getOrCreate("system:cron:c1");
+    expect(evicted).toEqual(["system:heartbeat"]);
+    expect(pool.get("feishu:oc_1:main")).toBeDefined();
+    expect(pool.get("system:cron:c1")).toBeDefined();
+
+    // Past ephemeralIdleTtlMs (2m) but well before idleTtlMs (60m): cron evicted, user survives.
+    nowMs = 3_000 + 2 * 60_000 + 1;
+    pool.getOrCreate("feishu:oc_2:main");
+    expect(evicted).toEqual(["system:heartbeat", "system:cron:c1"]);
+    expect(pool.get("feishu:oc_1:main")).toBeDefined();
+    expect(pool.get("feishu:oc_2:main")).toBeDefined();
+    expect(pool.get("system:cron:c1")).toBeUndefined();
   });
 });
 

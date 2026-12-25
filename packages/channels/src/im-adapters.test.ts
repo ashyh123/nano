@@ -416,16 +416,37 @@ describe("FeishuAdapter", () => {
         }),
       );
 
+      expect(card.schema).toBe("2.0");
       expect(card.header).toEqual({
         template,
         title: { tag: "plain_text", content: `Card ${kind} (completed)` },
       });
-      const elements = card.elements as Array<Record<string, unknown>>;
+      const bodyObj = card.body as { elements: Array<Record<string, unknown>> };
+      const elements = bodyObj.elements;
       expect(elements[0]).toEqual({ tag: "markdown", content: "**Summary**\n**bold** content" });
       expect(JSON.stringify(elements)).not.toContain("Provenance:");
       expect(JSON.stringify(elements)).not.toContain("[L2_RECAP]");
       if (kind === "task") {
-        expect(elements[1]).toMatchObject({ tag: "action" });
+        expect(elements[1]).toMatchObject({
+          tag: "column_set",
+          columns: [
+            {
+              tag: "column",
+              elements: [
+                {
+                  tag: "button",
+                  text: { tag: "plain_text", content: "Resume" },
+                  behaviors: [
+                    {
+                      type: "callback",
+                      value: { id: "a1", command: "/resume task-1" },
+                    },
+                  ],
+                },
+              ],
+            },
+          ],
+        });
       } else {
         expect(elements).toHaveLength(1);
       }
@@ -1944,12 +1965,16 @@ describe("FeishuAdapter", () => {
     const emptyInteractive = formatFeishuInteractiveCard(
       makeCard({ kind: "task", title: "空任务标题", body: "   \n  " }),
     );
-    expect(emptyInteractive.elements).toEqual([{ tag: "markdown", content: "空任务标题" }]);
+    expect((emptyInteractive.body as { elements: unknown[] }).elements).toEqual([
+      { tag: "markdown", content: "空任务标题" },
+    ]);
 
     const totallyEmptyInteractive = formatFeishuInteractiveCard(
       makeCard({ kind: "task", title: "   ", body: "" }),
     );
-    expect(totallyEmptyInteractive.elements).toEqual([{ tag: "markdown", content: "…" }]);
+    expect((totallyEmptyInteractive.body as { elements: unknown[] }).elements).toEqual([
+      { tag: "markdown", content: "…" },
+    ]);
 
     const sentPayloads: Array<{ msgType: string; content: string }> = [];
     let nextHttpError: { status: number; body: string } | null = null;
@@ -2397,12 +2422,14 @@ describe("FeishuAdapter", () => {
     expect(finalMsgId).toBe(`om_chunk_${sentMessages.length}`);
     for (let i = 0; i < sentMessages.length; i += 1) {
       const payload = JSON.parse(sentMessages[i]?.content ?? "{}") as {
-        elements: Array<Record<string, unknown>>;
+        schema?: string;
+        body: { elements: Array<Record<string, unknown>> };
       };
+      expect(payload.schema).toBe("2.0");
       expect(sentMessages[i]?.msg_type).toBe("interactive");
-      const md = String(payload.elements[0]?.content ?? "");
+      const md = String(payload.body.elements[0]?.content ?? "");
       expect(md.startsWith(`[${i + 1}/${sentMessages.length}]\n`)).toBe(true);
-      const hasAction = payload.elements.some((el) => el.tag === "action");
+      const hasAction = payload.body.elements.some((el) => el.tag === "column_set");
       expect(hasAction).toBe(i === sentMessages.length - 1);
     }
 
@@ -2698,30 +2725,30 @@ describe("FeishuAdapter", () => {
       "im.message.receive_v1",
     );
 
-    const audioEvent = {
-      event_id: "evt-audio-1",
+    const stickerEvent = {
+      event_id: "evt-sticker-1",
       sender: { sender_id: { open_id: "ou_u" } },
       message: {
-        message_id: "om_audio_1",
+        message_id: "om_sticker_1",
         chat_id: "oc_unsup",
-        message_type: "audio",
-        content: JSON.stringify({ file_key: "aud_1" }),
+        message_type: "sticker",
+        content: JSON.stringify({ file_key: "stk_1" }),
       },
     };
-    await receiveHandler?.(audioEvent);
+    await receiveHandler?.(stickerEvent);
     // Redelivery with same message_id must not send another notice
-    await receiveHandler?.({ ...audioEvent, event_id: "evt-audio-2" });
+    await receiveHandler?.({ ...stickerEvent, event_id: "evt-sticker-2" });
 
     // Send failure is swallowed best-effort
     shouldFailSend = true;
     await expect(
       receiveHandler?.({
-        event_id: "evt-merge-1",
+        event_id: "evt-loc-1",
         sender: { sender_id: { open_id: "ou_u" } },
         message: {
-          message_id: "om_merge_1",
+          message_id: "om_loc_1",
           chat_id: "oc_unsup",
-          message_type: "merge_forward",
+          message_type: "location",
           content: "{}",
         },
       }),
@@ -2730,7 +2757,7 @@ describe("FeishuAdapter", () => {
     expect(received).toHaveLength(0);
     expect(sentNotices).toHaveLength(1);
     expect(sentNotices[0]?.receive_id).toBe("oc_unsup");
-    expect(sentNotices[0]?.text).toContain("语音");
+    expect(sentNotices[0]?.text).toContain("表情贴纸");
 
     await adapter.stop();
   });
@@ -2867,11 +2894,13 @@ describe("TaskProgressTracker", () => {
     expect(tracker.hasMessage("task-1")).toBe(true);
     expect(sent[0]?.title).toBe("进行中 · 代码助手");
     expect(sent[0]?.body).toContain("**任务**\n实现流式进度卡片");
-    expect(sent[0]?.body).toContain("💭 思路");
     expect(sent[0]?.body).toContain("已用时 0 秒");
     expect(sent[0]?.body).toContain("#task-1 · 代码助手 · 进行中");
+    expect(sent[0]?.body).not.toContain("💭 思路");
     expect(sent[0]?.body).not.toContain("⚙️ 正在做");
     expect(sent[0]?.body).not.toContain("📤 现场进展");
+    expect(sent[0]?.collapsibleSections?.[0]?.expanded).toBe(true);
+    expect(sent[0]?.collapsibleSections?.[0]?.body).toContain("💭 思路");
 
     resolveCreate("om_stream_1");
     await Promise.resolve();
@@ -2886,14 +2915,16 @@ describe("TaskProgressTracker", () => {
     expect(updated).toHaveLength(1);
     expect(updated[0]?.messageId).toBe("om_stream_1");
     const body = updated[0]?.card.body ?? "";
-    expect(body).toContain("⚙️ 正在做");
-    expect(body).not.toContain("步骤-1");
-    expect(body).not.toContain("步骤-2");
-    for (let i = 3; i <= 8; i += 1) {
-      expect(body).toContain(`步骤-${i}`);
-    }
-    expect(body).toContain("输出-初始");
     expect(body).toContain("已用时 2 秒");
+    const timeline = updated[0]?.card.collapsibleSections?.[0];
+    expect(timeline?.expanded).toBe(true);
+    expect(timeline?.body).toContain("⚙️ 正在做");
+    expect(timeline?.body).not.toContain("步骤-1");
+    expect(timeline?.body).not.toContain("步骤-2");
+    for (let i = 3; i <= 8; i += 1) {
+      expect(timeline?.body).toContain(`步骤-${i}`);
+    }
+    expect(timeline?.body).toContain("输出-初始");
 
     // Push massive multi-byte Chinese + emoji payloads and assert strict <= 2400B valid UTF-8
     for (let i = 0; i < 15; i += 1) {
@@ -2913,9 +2944,12 @@ describe("TaskProgressTracker", () => {
     await vi.advanceTimersByTimeAsync(1500);
     expect(updated).toHaveLength(2);
     const largeBody = updated[1]?.card.body ?? "";
+    const largeTimeline = updated[1]?.card.collapsibleSections?.[0]?.body ?? "";
     expect(Buffer.byteLength(largeBody, "utf8")).toBeLessThanOrEqual(2400);
+    expect(Buffer.byteLength(largeTimeline, "utf8")).toBeLessThanOrEqual(2400);
     expect(largeBody).not.toContain("\uFFFD");
-    expect(largeBody).toContain("日志输出-14");
+    expect(largeTimeline).not.toContain("\uFFFD");
+    expect(largeTimeline).toContain("日志输出-14");
 
     tracker.close();
   });
@@ -2992,6 +3026,7 @@ describe("TaskProgressTracker", () => {
     expect(updated[2]?.card.body).toContain("#t-block · 代码助手 · 失败");
     expect(updated[2]?.card.body).toContain("用时 ");
     expect(updated[2]?.card.body).not.toContain("已用时 ");
+    expect(updated[2]?.card.collapsibleSections?.[0]?.expanded).toBe(false);
     expect(tracker.hasMessage("t-block")).toBe(true);
 
     // Advancing timer does not send a duplicate update after onExit

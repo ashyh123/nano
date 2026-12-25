@@ -354,16 +354,16 @@ const PHASE_STATUS_LABELS: Record<TrackerPhase, string> = {
 };
 
 function formatCardBody(entry: TrackedTaskState): string {
-  const headerSections: string[] = [];
+  const sections: string[] = [];
   if (entry.goal && entry.goal.trim().length > 0) {
-    headerSections.push(`**任务**\n${truncateHeadUtf8(entry.goal.trim(), MAX_GOAL_BYTES)}`);
+    sections.push(`**任务**\n${truncateHeadUtf8(entry.goal.trim(), MAX_GOAL_BYTES)}`);
   }
   if (entry.statusNote) {
     const cleanedNote = cleanStatusNote(entry.statusNote);
     if (cleanedNote.length > 0) {
       const label =
         entry.phase === "blocked" ? "等待原因" : entry.phase === "running" ? "状态" : "结果";
-      headerSections.push(`**${label}**\n${truncateHeadUtf8(cleanedNote, MAX_NOTE_BYTES)}`);
+      sections.push(`**${label}**\n${truncateHeadUtf8(cleanedNote, MAX_NOTE_BYTES)}`);
     }
   }
 
@@ -386,13 +386,26 @@ function formatCardBody(entry: TrackedTaskState): string {
   const elapsedPrefix = entry.phase === "running" || entry.phase === "blocked" ? "已用时" : "用时";
   const elapsedLine = `${elapsedPrefix} ${formatElapsed(elapsedMs)}`;
   const footer = metaLine.length > 0 ? `${metaLine}\n${elapsedLine}` : elapsedLine;
+  sections.push(footer);
 
+  const body = sections.join("\n\n");
+  if (Buffer.byteLength(body, "utf8") <= MAX_CARD_BODY_BYTES) {
+    return body;
+  }
+  return truncateTailUtf8(body, MAX_CARD_BODY_BYTES);
+}
+
+function formatTimelineBody(entry: TrackedTaskState): string | undefined {
   let toolSteps = [...entry.toolSteps];
   let thinking = entry.thinkingTail;
   let output = entry.outputTail;
 
+  if (!thinking && toolSteps.length === 0 && !output) {
+    return undefined;
+  }
+
   const assemble = (): string => {
-    const sections = [...headerSections];
+    const sections: string[] = [];
     if (thinking.length > 0) {
       sections.push(`**💭 思路**\n${thinking}`);
     }
@@ -402,7 +415,6 @@ function formatCardBody(entry: TrackedTaskState): string {
     if (output.length > 0) {
       sections.push(`**📤 现场进展**\n${output}`);
     }
-    sections.push(footer);
     return sections.join("\n\n");
   };
 
@@ -427,7 +439,6 @@ function formatCardBody(entry: TrackedTaskState): string {
     body = assemble();
   }
 
-  // Clear thinking/output sections if fixed headers + remaining text still exceed budget.
   if (Buffer.byteLength(body, "utf8") > MAX_CARD_BODY_BYTES) {
     thinking = "";
     body = assemble();
@@ -465,6 +476,20 @@ function buildProgressCard(entry: TrackedTaskState): LayeredCard {
   const role = workerRoleLabel(entry.workerKind, entry);
   const title = `${PHASE_STATUS_LABELS[entry.phase]} · ${role}`;
   const body = formatCardBody(entry) || title;
+  const timelineBody = formatTimelineBody(entry);
+  const isActive = entry.phase === "running" || entry.phase === "blocked";
+  const collapsibleSections = timelineBody
+    ? [
+        {
+          title:
+            entry.toolSteps.length > 0
+              ? `执行过程与思考（${entry.toolSteps.length} 步）`
+              : "执行过程与思考",
+          body: timelineBody,
+          expanded: isActive,
+        },
+      ]
+    : undefined;
   return LayeredCardSchema.parse({
     id: randomUUID(),
     kind: "task",
@@ -473,6 +498,7 @@ function buildProgressCard(entry: TrackedTaskState): LayeredCard {
     taskId: entry.taskId,
     status: entry.phase,
     provenance: [],
+    ...(collapsibleSections ? { collapsibleSections } : {}),
     ...(entry.actions && entry.actions.length > 0 ? { actions: entry.actions } : {}),
     ...(entry.telemetry ? { telemetry: entry.telemetry } : {}),
     ...(entry.images && entry.images.length > 0

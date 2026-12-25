@@ -1,7 +1,9 @@
+import { execFile } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { promisify } from "node:util";
 import { EventDispatcher, LoggerLevel, WSClient } from "@larksuiteoapi/node-sdk";
 import {
   type CardKind,
@@ -20,18 +22,29 @@ import {
 } from "./adapter.js";
 import { normalizeWebhookPath } from "./webhook-server.js";
 
+const execFileAsync = promisify(execFile);
+
 const DEFAULT_FEISHU_API_BASE_URL = "https://open.feishu.cn";
+const DEFAULT_GEMINI_API_BASE_URL = "https://generativelanguage.googleapis.com";
+const DEFAULT_GEMINI_AUDIO_MODEL = "gemini-2.5-flash";
 const DEFAULT_TOKEN_EXPIRE_SECONDS = 7200;
 const DEFAULT_FEISHU_MEDIA_DIR = path.join(os.tmpdir(), "pa-feishu-media");
 const MAX_FEISHU_IMAGE_BYTES = 10 * 1024 * 1024;
 const MAX_FEISHU_FILE_BYTES = 10 * 1024 * 1024;
+const MAX_FEISHU_AUDIO_BYTES = 10 * 1024 * 1024;
 const MAX_FEISHU_FILE_EXCERPT_BYTES = 8 * 1024;
+const MAX_FEISHU_MERGE_FORWARD_MESSAGES = 30;
+const MAX_FEISHU_MERGE_FORWARD_BYTES = 8 * 1024;
+const FEISHU_MERGE_FORWARD_TIMEOUT_MS = 5_000;
+const FEISHU_LOCAL_WHISPER_TIMEOUT_MS = 60_000;
+const FEISHU_GEMINI_AUDIO_TIMEOUT_MS = 30_000;
 const MAX_FEISHU_CARD_BODY_BYTES = 12_000;
 const MAX_FEISHU_QUOTED_TEXT_CHARS = 500;
 const FEISHU_PARENT_MESSAGE_TIMEOUT_MS = 2_000;
 const MAX_FEISHU_POST_IMAGES = 5;
 const MAX_FEISHU_OUTBOUND_IMAGES = 4;
 const MAX_FEISHU_UPLOAD_CACHE_SIZE = 100;
+const MAX_CARDKIT_TRACKED_SIZE = 500;
 const UNREPLIABLE_FEISHU_ERROR_CODES = new Set([230001, 230011]);
 const DEFAULT_FEISHU_IMAGE_PROMPT = "（用户发送了一张图片，请结合图片内容回复或处理）";
 const TEXT_LIKE_FILE_EXTENSIONS = new Set([
@@ -47,9 +60,7 @@ const TEXT_LIKE_FILE_EXTENSIONS = new Set([
   ".yml",
 ]);
 const UNSUPPORTED_MESSAGE_LABELS: Record<string, string> = {
-  audio: "语音",
   media: "视频/媒体",
-  merge_forward: "合并转发",
   sticker: "表情贴纸",
   location: "位置",
   share_chat: "群名片",
@@ -113,6 +124,57 @@ const FeishuParentMessageResponseSchema = z.object({
         )
         .optional(),
     })
+    .optional(),
+});
+
+const FeishuMergeForwardItemSchema = z.object({
+  message_id: z.string().optional(),
+  upper_message_id: z.string().optional(),
+  msg_type: z.string().optional(),
+  message_type: z.string().optional(),
+  create_time: z.union([z.string(), z.number()]).nullish(),
+  sender: z
+    .object({
+      id: z.string().optional(),
+      id_type: z.string().optional(),
+      sender_type: z.string().optional(),
+      name: z.string().optional(),
+    })
+    .nullish(),
+  body: z
+    .object({
+      content: z.string().optional(),
+    })
+    .optional(),
+});
+
+const FeishuMergeForwardResponseSchema = z.object({
+  code: z.number().optional(),
+  msg: z.string().optional(),
+  data: z
+    .object({
+      items: z.array(FeishuMergeForwardItemSchema).optional(),
+    })
+    .optional(),
+});
+
+const FeishuGeminiGenerateResponseSchema = z.object({
+  candidates: z
+    .array(
+      z.object({
+        content: z
+          .object({
+            parts: z
+              .array(
+                z.object({
+                  text: z.string().optional(),
+                }),
+              )
+              .optional(),
+          })
+          .optional(),
+      }),
+    )
     .optional(),
 });
 
@@ -188,9 +250,10 @@ const FeishuCardActionV2Schema = z.object({
       })
       .optional(),
     action: z.object({
-      value: z.unknown(),
+      value: z.unknown().optional(),
       tag: z.string().optional(),
       option: z.string().optional(),
+      behaviors: z.array(z.unknown()).optional(),
     }),
   }),
 });
@@ -229,9 +292,10 @@ const FeishuSdkCardActionDataSchema = z.object({
   open_chat_id: z.string().nullish(),
   open_message_id: z.string().nullish(),
   action: z.object({
-    value: z.unknown(),
+    value: z.unknown().optional(),
     tag: z.string().nullish(),
     option: z.string().nullish(),
+    behaviors: z.array(z.unknown()).nullish(),
   }),
 });
 
@@ -292,12 +356,48 @@ export interface FeishuWsHealth {
   lastInboundAt?: string;
 }
 
+export interface FeishuAudioTranscribeInput {
+  localPath: string;
+  bytes: Buffer;
+  mimeType: string;
+  messageId: string;
+  fileKey: string;
+}
+
+export type FeishuAudioTranscriber = (
+  input: FeishuAudioTranscribeInput,
+) => Promise<string | null | undefined>;
+
+export interface FeishuCardFormatOptions {
+  imageNotes?: string[];
+  streamingMode?: boolean;
+  bodyElementId?: string;
+}
+
+export interface FeishuUpdateCardElementParams {
+  cardId: string;
+  elementId?: string;
+  content: string;
+  fallbackMessageId?: string;
+  fallbackCard?: LayeredCard;
+}
+
+export interface FeishuUpdateCardOptions {
+  cardId?: string;
+  elementId?: string;
+}
+
 export interface FeishuAdapterOptions {
   config: FeishuAdapterConfig;
   fetchImpl?: typeof fetch;
   defaultReceiveId?: string;
   receiveIdType?: FeishuReceiveIdType;
   apiBaseUrl?: string;
+  geminiApiBaseUrl?: string;
+  geminiApiKey?: string | null;
+  geminiAudioModel?: string;
+  localWhisperCommand?: string | null;
+  audioTranscriber?: FeishuAudioTranscriber;
   mediaDir?: string;
   outboundImages?: boolean;
   dialogueCardMode?: boolean;
@@ -364,7 +464,7 @@ function extractWebhookToken(payload: unknown): string | undefined {
   return undefined;
 }
 
-function extractActionText(value: unknown, option?: string): string {
+function extractActionText(value: unknown, option?: string, behaviors?: unknown): string {
   if (typeof value === "string") {
     return value;
   }
@@ -374,6 +474,13 @@ function extractActionText(value: unknown, option?: string): string {
     }
     if ("text" in value && typeof value.text === "string") {
       return value.text;
+    }
+  }
+  if (Array.isArray(behaviors)) {
+    for (const behavior of behaviors) {
+      if (isPlainRecord(behavior) && behavior.type === "callback" && "value" in behavior) {
+        return extractActionText(behavior.value, option);
+      }
     }
   }
   if (typeof option === "string") {
@@ -549,6 +656,22 @@ export function parseFeishuFileContent(raw: unknown): { fileKey?: string; fileNa
   };
 }
 
+/**
+ * Parses a Feishu `audio` message payload `{ file_key, duration? }`.
+ */
+export function parseFeishuAudioContent(raw: unknown): { fileKey?: string; duration?: number } {
+  if (!isPlainRecord(raw)) {
+    return {};
+  }
+  const fileKey = typeof raw.file_key === "string" ? raw.file_key.trim() : "";
+  const duration =
+    typeof raw.duration === "number" && Number.isFinite(raw.duration) ? raw.duration : undefined;
+  return {
+    ...(fileKey.length > 0 ? { fileKey } : {}),
+    ...(duration !== undefined ? { duration } : {}),
+  };
+}
+
 function extractFeishuMessageText(msgType: string, rawContent: string): string {
   if (!rawContent) {
     return "";
@@ -571,6 +694,92 @@ function extractFeishuMessageText(msgType: string, rawContent: string): string {
     return fileParsed.fileName ? `[附件: ${fileParsed.fileName}]` : "[附件]";
   }
   return "";
+}
+
+function extractMergeForwardItemText(msgType: string, rawContent: string): string {
+  const extracted = extractFeishuMessageText(msgType, rawContent);
+  if (extracted) {
+    return extracted;
+  }
+  switch (msgType) {
+    case "image":
+      return "[图片]";
+    case "audio":
+      return "[语音]";
+    case "media":
+      return "[视频/媒体]";
+    case "sticker":
+      return "[表情]";
+    case "merge_forward":
+      return "[合并转发]";
+    case "location":
+      return "[位置]";
+    default:
+      return msgType ? `[${msgType}]` : "";
+  }
+}
+
+function deriveAudioMimeAndExt(contentTypeHeader: string | null): {
+  mimeType: string;
+  ext: string;
+} {
+  const base = contentTypeHeader?.split(";")[0]?.trim().toLowerCase() ?? "";
+  if (base === "audio/mpeg" || base === "audio/mp3") {
+    return { mimeType: "audio/mpeg", ext: "mp3" };
+  }
+  if (base === "audio/wav" || base === "audio/x-wav") {
+    return { mimeType: "audio/wav", ext: "wav" };
+  }
+  if (base === "audio/mp4" || base === "audio/m4a" || base === "audio/x-m4a") {
+    return { mimeType: "audio/mp4", ext: "m4a" };
+  }
+  if (base === "audio/webm") {
+    return { mimeType: "audio/webm", ext: "webm" };
+  }
+  if (base === "audio/opus") {
+    return { mimeType: "audio/opus", ext: "opus" };
+  }
+  if (base.startsWith("audio/")) {
+    return { mimeType: base, ext: "ogg" };
+  }
+  return { mimeType: "audio/ogg", ext: "opus" };
+}
+
+function findExecutableOnPath(command: string): string | null {
+  if (!command) {
+    return null;
+  }
+  if (command.includes(path.sep)) {
+    try {
+      fs.accessSync(command, fs.constants.X_OK);
+      return command;
+    } catch {
+      return null;
+    }
+  }
+  const pathEnv = process.env.PATH ?? "";
+  for (const dir of pathEnv.split(path.delimiter)) {
+    if (!dir) continue;
+    const candidate = path.join(dir, command);
+    try {
+      fs.accessSync(candidate, fs.constants.X_OK);
+      return candidate;
+    } catch {
+      // continue searching PATH
+    }
+  }
+  return null;
+}
+
+function formatMergeForwardTimestamp(raw?: string | number | null): string | undefined {
+  if (raw === undefined || raw === null || raw === "") {
+    return undefined;
+  }
+  const ms = Number(raw);
+  if (!Number.isFinite(ms) || ms <= 0) {
+    return undefined;
+  }
+  return new Date(ms).toISOString().slice(0, 19).replace("T", " ");
 }
 
 function sanitizeAttachmentFileName(fileName: string, fallback: string): string {
@@ -1053,11 +1262,11 @@ export function splitFeishuCardBody(body: string, maxBytes = MAX_FEISHU_CARD_BOD
 }
 
 /**
- * Formats a `LayeredCard` as a Feishu interactive card payload.
+ * Formats a `LayeredCard` as a Feishu CardKit JSON 2.0 interactive card payload.
  */
 export function formatFeishuInteractiveCard(
   card: LayeredCard,
-  options?: { imageNotes?: string[] },
+  options?: FeishuCardFormatOptions,
 ): Record<string, unknown> {
   const statusSuffix =
     card.status && !card.title.toLowerCase().includes(card.status.toLowerCase())
@@ -1070,10 +1279,38 @@ export function formatFeishuInteractiveCard(
   const imageNotes = (options?.imageNotes ?? []).map((n) => n.trim()).filter((n) => n.length > 0);
   const combinedBody = [cleanedBody, ...imageNotes].filter((s) => s.length > 0).join("\n\n");
   if (combinedBody.length > 0) {
-    elements.push({
+    const markdownEl: Record<string, unknown> = {
       tag: "markdown",
       content: combinedBody,
-    });
+    };
+    if (options?.bodyElementId) {
+      markdownEl.element_id = options.bodyElementId;
+    } else if (options?.streamingMode) {
+      markdownEl.element_id = "body_md";
+    }
+    elements.push(markdownEl);
+  }
+
+  if (card.collapsibleSections && card.collapsibleSections.length > 0) {
+    for (const section of card.collapsibleSections) {
+      const sectionBody = sanitizeFeishuCardMarkdown(section.body);
+      elements.push({
+        tag: "collapsible_panel",
+        expanded: Boolean(section.expanded),
+        header: {
+          title: {
+            tag: "plain_text",
+            content: section.title,
+          },
+        },
+        elements: [
+          {
+            tag: "markdown",
+            content: sectionBody.length > 0 ? sectionBody : "…",
+          },
+        ],
+      });
+    }
   }
 
   if (card.images && card.images.length > 0) {
@@ -1093,17 +1330,31 @@ export function formatFeishuInteractiveCard(
 
   if (card.actions && card.actions.length > 0) {
     elements.push({
-      tag: "action",
-      actions: card.actions.map((action) => ({
-        tag: "button",
-        text: {
-          tag: "plain_text",
-          content: action.label,
-        },
-        value: {
-          id: action.id,
-          command: action.command,
-        },
+      tag: "column_set",
+      flex_mode: "none",
+      horizontal_spacing: "small",
+      columns: card.actions.map((action) => ({
+        tag: "column",
+        width: "auto",
+        elements: [
+          {
+            tag: "button",
+            text: {
+              tag: "plain_text",
+              content: action.label,
+            },
+            type: "default",
+            behaviors: [
+              {
+                type: "callback",
+                value: {
+                  id: action.id,
+                  command: action.command,
+                },
+              },
+            ],
+          },
+        ],
       })),
     });
   }
@@ -1112,27 +1363,31 @@ export function formatFeishuInteractiveCard(
     const footer = formatTelemetryFooter(card.telemetry, card.taskId);
     if (footer.length > 0) {
       elements.push({
-        tag: "note",
-        elements: [
-          {
-            tag: "plain_text",
-            content: footer,
-          },
-        ],
+        tag: "markdown",
+        content: `<font color='grey'>${footer}</font>`,
+        text_size: "notation",
       });
     }
   }
 
   if (elements.length === 0) {
-    elements.push({
+    const fallbackEl: Record<string, unknown> = {
       tag: "markdown",
       content: card.title.trim() || "…",
-    });
+    };
+    if (options?.bodyElementId) {
+      fallbackEl.element_id = options.bodyElementId;
+    } else if (options?.streamingMode) {
+      fallbackEl.element_id = "body_md";
+    }
+    elements.push(fallbackEl);
   }
 
   return {
+    schema: "2.0",
     config: {
       wide_screen_mode: true,
+      ...(options?.streamingMode ? { streaming_mode: true } : {}),
     },
     header: {
       template: FEISHU_HEADER_TEMPLATES[card.kind],
@@ -1141,7 +1396,9 @@ export function formatFeishuInteractiveCard(
         content: titleText,
       },
     },
-    elements,
+    body: {
+      elements,
+    },
   };
 }
 
@@ -1160,6 +1417,11 @@ export class FeishuAdapter implements ChannelAdapter {
   private readonly defaultReceiveId?: string;
   private readonly receiveIdType: FeishuReceiveIdType;
   private readonly apiBaseUrl: string;
+  private readonly geminiApiBaseUrl: string;
+  private readonly geminiApiKey?: string | null;
+  private readonly geminiAudioModel: string;
+  private readonly localWhisperCommand?: string | null;
+  private readonly audioTranscriber?: FeishuAudioTranscriber;
   private readonly mediaDir: string;
   private readonly outboundImages: boolean;
   private readonly dialogueCardMode?: boolean;
@@ -1173,6 +1435,8 @@ export class FeishuAdapter implements ChannelAdapter {
   private readonly seenMessageIds = new Set<string>();
   private readonly seenActionEventIds = new Set<string>();
   private readonly uploadedImageCache = new Map<string, string>();
+  private readonly messageToCardKitId = new Map<string, string>();
+  private readonly cardKitSequences = new Map<string, number>();
 
   private cachedToken: string | null = null;
   private tokenExpiresAtMs = 0;
@@ -1198,6 +1462,15 @@ export class FeishuAdapter implements ChannelAdapter {
     this.defaultReceiveId = options.defaultReceiveId;
     this.receiveIdType = options.receiveIdType ?? "chat_id";
     this.apiBaseUrl = (options.apiBaseUrl ?? DEFAULT_FEISHU_API_BASE_URL).replace(/\/+$/, "");
+    this.geminiApiBaseUrl = (options.geminiApiBaseUrl ?? DEFAULT_GEMINI_API_BASE_URL).replace(
+      /\/+$/,
+      "",
+    );
+    this.geminiApiKey = options.geminiApiKey;
+    this.geminiAudioModel =
+      options.geminiAudioModel ?? process.env.PA_GEMINI_AUDIO_MODEL ?? DEFAULT_GEMINI_AUDIO_MODEL;
+    this.localWhisperCommand = options.localWhisperCommand;
+    this.audioTranscriber = options.audioTranscriber;
     this.mediaDir = options.mediaDir ?? DEFAULT_FEISHU_MEDIA_DIR;
     this.outboundImages = options.outboundImages ?? process.env.PA_FEISHU_OUTBOUND_IMAGES !== "0";
     this.dialogueCardMode = options.dialogueCardMode;
@@ -1825,6 +2098,90 @@ export class FeishuAdapter implements ChannelAdapter {
     await this.sendCardWithId(card, receiveId, replyOpts);
   }
 
+  registerCardKitId(messageId: string, cardId: string): void {
+    const trimmedMsg = messageId.trim();
+    const trimmedCard = cardId.trim();
+    if (!trimmedMsg || !trimmedCard) {
+      return;
+    }
+    this.messageToCardKitId.set(trimmedMsg, trimmedCard);
+    while (this.messageToCardKitId.size > MAX_CARDKIT_TRACKED_SIZE) {
+      const oldest = this.messageToCardKitId.keys().next().value;
+      if (oldest === undefined) break;
+      this.messageToCardKitId.delete(oldest);
+    }
+  }
+
+  private nextCardKitSequence(cardId: string): number {
+    const next = (this.cardKitSequences.get(cardId) ?? 0) + 1;
+    this.cardKitSequences.set(cardId, next);
+    while (this.cardKitSequences.size > MAX_CARDKIT_TRACKED_SIZE) {
+      const oldest = this.cardKitSequences.keys().next().value;
+      if (oldest === undefined) break;
+      this.cardKitSequences.delete(oldest);
+    }
+    return next;
+  }
+
+  async updateCardElement(
+    params: FeishuUpdateCardElementParams,
+  ): Promise<{ method: "cardkit" | "patch" }> {
+    const elementId = params.elementId?.trim() || "body_md";
+    const cardId = params.cardId.trim();
+    if (!cardId) {
+      throw new Error("FeishuAdapter.updateCardElement requires a cardId");
+    }
+
+    try {
+      const token = await this.getTenantAccessToken();
+      const sequence = this.nextCardKitSequence(cardId);
+      const url = `${this.apiBaseUrl}/open-apis/cardkit/v1/cards/${encodeURIComponent(cardId)}/elements/${encodeURIComponent(elementId)}/content`;
+      const response = await this.fetchImpl(url, {
+        method: "PUT",
+        headers: {
+          authorization: `Bearer ${token}`,
+          "content-type": "application/json; charset=utf-8",
+        },
+        body: JSON.stringify({
+          content: params.content,
+          sequence,
+        }),
+      });
+      if (!response.ok) {
+        throw await this.formatHttpError("Feishu CardKit updateCardElement", response);
+      }
+      let rawJson: unknown;
+      try {
+        rawJson = await response.json();
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        throw new Error(
+          `Feishu CardKit updateCardElement invalid JSON: ${this.redactSecret(message)}`,
+        );
+      }
+      const parsed = FeishuApiResponseSchema.safeParse(rawJson);
+      if (!parsed.success || parsed.data.code !== 0) {
+        const reason = parsed.success
+          ? (parsed.data.msg ?? `code ${parsed.data.code}`)
+          : "invalid body";
+        throw new Error(`Feishu CardKit updateCardElement failed: ${this.redactSecret(reason)}`);
+      }
+      return { method: "cardkit" };
+    } catch (err) {
+      const reason = this.redactSecret(err instanceof Error ? err.message : String(err));
+      if (params.fallbackMessageId && params.fallbackCard) {
+        this.logInfo(
+          `[feishu] CardKit element update failed for cardId=${cardId}, falling back to PATCH message=${params.fallbackMessageId}: ${reason}`,
+        );
+        await this.patchCardMessage(params.fallbackMessageId, params.fallbackCard);
+        return { method: "patch" };
+      }
+      throw err instanceof Error
+        ? new Error(reason)
+        : new Error(`Feishu CardKit updateCardElement failed: ${reason}`);
+    }
+  }
+
   async sendCardWithId(
     card: LayeredCard,
     receiveId?: string,
@@ -1841,6 +2198,7 @@ export class FeishuAdapter implements ChannelAdapter {
     const hasRichCardContent =
       Boolean(card.actions && card.actions.length > 0) ||
       Boolean(card.images && card.images.length > 0) ||
+      Boolean(card.collapsibleSections && card.collapsibleSections.length > 0) ||
       Boolean(card.telemetry);
     const sendAsPlainText =
       card.kind === "dialogue" && !hasRichCardContent && this.dialogueCardMode !== true;
@@ -1879,6 +2237,7 @@ export class FeishuAdapter implements ChannelAdapter {
         body: chunkBody,
         images: isLast ? resolvedCard.images : undefined,
         actions: isLast ? resolvedCard.actions : undefined,
+        collapsibleSections: isLast ? resolvedCard.collapsibleSections : undefined,
         telemetry: isLast ? resolvedCard.telemetry : undefined,
       };
       const payloadContent = formatFeishuInteractiveCard(chunkCard, {
@@ -1919,11 +2278,29 @@ export class FeishuAdapter implements ChannelAdapter {
     return lastMessageId;
   }
 
-  async updateCard(messageId: string, card: LayeredCard): Promise<void> {
+  async updateCard(
+    messageId: string,
+    card: LayeredCard,
+    options?: FeishuUpdateCardOptions,
+  ): Promise<void> {
     if (!messageId) {
       throw new Error("FeishuAdapter.updateCard requires a messageId");
     }
+    const cardId = options?.cardId?.trim() || this.messageToCardKitId.get(messageId);
+    if (cardId) {
+      await this.updateCardElement({
+        cardId,
+        elementId: options?.elementId,
+        content: sanitizeFeishuCardMarkdown(card.body),
+        fallbackMessageId: messageId,
+        fallbackCard: card,
+      });
+      return;
+    }
+    await this.patchCardMessage(messageId, card);
+  }
 
+  private async patchCardMessage(messageId: string, card: LayeredCard): Promise<void> {
     const { resolvedCard, imageNotes } = await this.resolveCardImages(card);
     const token = await this.getTenantAccessToken();
     const url = `${this.apiBaseUrl}/open-apis/im/v1/messages/${encodeURIComponent(messageId)}`;
@@ -2037,6 +2414,7 @@ export class FeishuAdapter implements ChannelAdapter {
           actionValue: event.action.value,
           actionTag: event.action.tag,
           actionOption: event.action.option,
+          actionBehaviors: event.action.behaviors,
         },
         { asyncDispatch: asyncAck },
       );
@@ -2106,6 +2484,7 @@ export class FeishuAdapter implements ChannelAdapter {
         actionValue: event.action.value,
         actionTag: event.action.tag,
         actionOption: event.action.option,
+        actionBehaviors: event.action.behaviors,
       });
       return;
     }
@@ -2132,6 +2511,7 @@ export class FeishuAdapter implements ChannelAdapter {
       actionValue: data.action.value,
       actionTag: data.action.tag ?? undefined,
       actionOption: data.action.option ?? undefined,
+      actionBehaviors: data.action.behaviors ?? undefined,
     });
   }
 
@@ -2176,7 +2556,9 @@ export class FeishuAdapter implements ChannelAdapter {
       message.message_type !== "text" &&
       message.message_type !== "post" &&
       message.message_type !== "image" &&
-      message.message_type !== "file"
+      message.message_type !== "file" &&
+      message.message_type !== "audio" &&
+      message.message_type !== "merge_forward"
     ) {
       this.logInfo(
         `[feishu] ignoring non-text message type=${message.message_type} id=${message.message_id}`,
@@ -2202,6 +2584,8 @@ export class FeishuAdapter implements ChannelAdapter {
     let imageKeys: string[] = [];
     const images: RouterImageAttachment[] = [];
     let fileMetadata: Record<string, unknown> | undefined;
+    let audioMetadata: Record<string, unknown> | undefined;
+    let mergeForwardMetadata: Record<string, unknown> | undefined;
     let failedCount = 0;
 
     if (message.message_type === "text") {
@@ -2232,6 +2616,61 @@ export class FeishuAdapter implements ChannelAdapter {
         const note = `(注: 有 ${failedCount} 张图片下载失败，可能缺少飞书 im:resource 权限)`;
         cleanedText = cleanedText.length > 0 ? `${cleanedText}\n${note}` : note;
       }
+    } else if (message.message_type === "audio") {
+      const parsed = parseFeishuAudioContent(rawContent);
+      if (!parsed.fileKey) {
+        return false;
+      }
+      const downloadedAudio = await this.downloadMessageAudio(message.message_id, parsed.fileKey);
+      if (!downloadedAudio) {
+        if (candidateReceiveId) {
+          await this.sendPlainNotice(
+            candidateReceiveId,
+            "已收到语音消息，但语音下载失败（可能超过 10MB 限制或缺少 im:resource 权限）。请改用文字发送～",
+          );
+        }
+        return false;
+      }
+      const transcript = await this.transcribeAudio({
+        localPath: downloadedAudio.localPath,
+        bytes: downloadedAudio.bytes,
+        mimeType: downloadedAudio.mimeType,
+        messageId: message.message_id,
+        fileKey: parsed.fileKey,
+      });
+      if (!transcript) {
+        if (candidateReceiveId) {
+          await this.sendPlainNotice(
+            candidateReceiveId,
+            "已收到语音消息，但当前未配置可用的语音转写服务（如 mlx_whisper/whisper 或 GEMINI_API_KEY）。请改用文字发送～",
+          );
+        }
+        return false;
+      }
+      cleanedText = `[语音转写] ${transcript}`;
+      audioMetadata = {
+        fileKey: parsed.fileKey,
+        sizeBytes: downloadedAudio.bytes.byteLength,
+        localPath: downloadedAudio.localPath,
+        mimeType: downloadedAudio.mimeType,
+        ...(parsed.duration !== undefined ? { duration: parsed.duration } : {}),
+      };
+    } else if (message.message_type === "merge_forward") {
+      const fetched = await this.fetchMergeForwardText(message.message_id);
+      if (!fetched) {
+        if (candidateReceiveId) {
+          await this.sendPlainNotice(
+            candidateReceiveId,
+            "已收到合并转发消息，但暂时无法获取转发的子消息内容（可能缺少飞书消息读取权限或超时）。",
+          );
+        }
+        return false;
+      }
+      cleanedText = fetched.text;
+      mergeForwardMetadata = {
+        itemCount: fetched.itemCount,
+        truncated: fetched.truncated,
+      };
     } else if (message.message_type === "file") {
       const parsed = parseFeishuFileContent(rawContent);
       if (parsed.fileKey) {
@@ -2292,7 +2731,9 @@ export class FeishuAdapter implements ChannelAdapter {
       cleanedText.length === 0 &&
       images.length === 0 &&
       imageKeys.length === 0 &&
-      !fileMetadata
+      !fileMetadata &&
+      !audioMetadata &&
+      !mergeForwardMetadata
     ) {
       return false;
     }
@@ -2322,6 +2763,8 @@ export class FeishuAdapter implements ChannelAdapter {
         ...(message.thread_id ? { threadId: message.thread_id } : {}),
         ...(images.length > 0 ? { images } : {}),
         ...(fileMetadata ? { file: fileMetadata } : {}),
+        ...(audioMetadata ? { audio: audioMetadata } : {}),
+        ...(mergeForwardMetadata ? { mergeForward: mergeForwardMetadata } : {}),
       },
       receivedAt: parseFeishuTimestamp(message.create_time),
     };
@@ -2346,6 +2789,7 @@ export class FeishuAdapter implements ChannelAdapter {
       actionValue: unknown;
       actionTag?: string;
       actionOption?: string;
+      actionBehaviors?: unknown;
     },
     opts?: { asyncDispatch?: boolean },
   ): Promise<void> {
@@ -2359,10 +2803,11 @@ export class FeishuAdapter implements ChannelAdapter {
       actionValue,
       actionTag,
       actionOption,
+      actionBehaviors,
     } = params;
     const dedupKey = eventId
       ? eventId
-      : `fp:${computeCardActionFingerprint(token, senderId, actionValue)}`;
+      : `fp:${computeCardActionFingerprint(token, senderId, actionValue ?? actionBehaviors)}`;
     if (!this.markSeen(this.seenActionEventIds, dedupKey)) {
       return;
     }
@@ -2375,7 +2820,7 @@ export class FeishuAdapter implements ChannelAdapter {
       id: `feishu-action-${eventId ?? messageId ?? Date.now()}`,
       channel: this.channelName,
       senderId,
-      text: extractActionText(actionValue, actionOption),
+      text: extractActionText(actionValue, actionOption, actionBehaviors),
       ...(chatId ? { sessionId: `feishu:${chatId}` } : {}),
       metadata: {
         ...(eventType ? { eventType } : {}),
@@ -2435,11 +2880,14 @@ export class FeishuAdapter implements ChannelAdapter {
   }
 
   private redactSecret(text: string): string {
+    const resolvedGeminiKey =
+      this.geminiApiKey !== undefined ? this.geminiApiKey : process.env.GEMINI_API_KEY;
     const secrets = [
       this.config.appSecret,
       this.config.verificationToken,
       this.config.encryptKey,
       this.cachedToken,
+      resolvedGeminiKey ?? undefined,
     ];
     let redacted = text;
     for (const secret of secrets) {
@@ -2700,13 +3148,287 @@ export class FeishuAdapter implements ChannelAdapter {
     }
   }
 
-  private async sendUnsupportedMessageNotice(
-    receiveId: string,
-    messageType: string,
-  ): Promise<void> {
+  private async downloadMessageAudio(
+    messageId: string,
+    fileKey: string,
+  ): Promise<{ bytes: Buffer; mimeType: string; localPath: string } | null> {
     try {
-      const label = UNSUPPORTED_MESSAGE_LABELS[messageType] ?? `「${messageType}」`;
-      const text = `暂不支持${label}消息，目前支持文字、富文本、图片和常见文件（如 .txt/.md/.json/.pdf 等）。请改用文字或文件发送～`;
+      const token = await this.getTenantAccessToken();
+      const url = `${this.apiBaseUrl}/open-apis/im/v1/messages/${encodeURIComponent(messageId)}/resources/${encodeURIComponent(fileKey)}?type=file`;
+      const response = await this.fetchImpl(url, {
+        method: "GET",
+        headers: {
+          authorization: `Bearer ${token}`,
+        },
+      });
+      if (!response.ok) {
+        this.logInfo(
+          `[feishu] audio download failed message=${messageId} key=${fileKey} status=${response.status}`,
+        );
+        return null;
+      }
+
+      const contentLengthRaw = response.headers.get("content-length");
+      if (contentLengthRaw) {
+        const contentLength = Number(contentLengthRaw);
+        if (Number.isFinite(contentLength) && contentLength > MAX_FEISHU_AUDIO_BYTES) {
+          this.logInfo(
+            `[feishu] audio too large message=${messageId} key=${fileKey} contentLength=${contentLength}`,
+          );
+          return null;
+        }
+      }
+
+      const bytes = Buffer.from(await response.arrayBuffer());
+      if (bytes.byteLength === 0 || bytes.byteLength > MAX_FEISHU_AUDIO_BYTES) {
+        this.logInfo(
+          `[feishu] audio rejected message=${messageId} key=${fileKey} bytes=${bytes.byteLength}`,
+        );
+        return null;
+      }
+
+      const { mimeType, ext } = deriveAudioMimeAndExt(response.headers.get("content-type"));
+      const safeMsgId = sanitizeMediaIdPart(messageId);
+      const safeKey = sanitizeMediaIdPart(fileKey);
+      fs.mkdirSync(this.mediaDir, { recursive: true });
+      const localPath = path.join(this.mediaDir, `${safeMsgId}-${safeKey}.${ext}`);
+      fs.writeFileSync(localPath, bytes);
+      return { bytes, mimeType, localPath };
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      this.logInfo(`[feishu] audio download error message=${messageId} key=${fileKey}: ${message}`);
+      return null;
+    }
+  }
+
+  private async transcribeAudio(input: FeishuAudioTranscribeInput): Promise<string | undefined> {
+    if (this.audioTranscriber) {
+      try {
+        const custom = await this.audioTranscriber(input);
+        const trimmed = custom?.trim();
+        return trimmed && trimmed.length > 0 ? trimmed : undefined;
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        this.logInfo(`[feishu] custom audioTranscriber error: ${message}`);
+        return undefined;
+      }
+    }
+
+    const localTranscript = await this.transcribeAudioWithLocalWhisper(input.localPath);
+    if (localTranscript) {
+      return localTranscript;
+    }
+
+    const geminiTranscript = await this.transcribeAudioWithGemini(input.bytes, input.mimeType);
+    if (geminiTranscript) {
+      return geminiTranscript;
+    }
+
+    return undefined;
+  }
+
+  private async transcribeAudioWithLocalWhisper(localPath: string): Promise<string | undefined> {
+    if (this.localWhisperCommand === null) {
+      return undefined;
+    }
+    const candidates = this.localWhisperCommand
+      ? [this.localWhisperCommand]
+      : ["mlx_whisper", "whisper"];
+    let executable: string | null = null;
+    let isMlxWhisper = false;
+    for (const candidate of candidates) {
+      const found = findExecutableOnPath(candidate);
+      if (found) {
+        executable = found;
+        isMlxWhisper = path.basename(found).includes("mlx_whisper");
+        break;
+      }
+    }
+    if (!executable) {
+      return undefined;
+    }
+
+    const outDir = fs.mkdtempSync(path.join(os.tmpdir(), "pa-whisper-"));
+    try {
+      const args = isMlxWhisper
+        ? [localPath, "--output-format", "txt", "--output-dir", outDir]
+        : [localPath, "--output_format", "txt", "--output_dir", outDir, "--fp16", "False"];
+      await execFileAsync(executable, args, {
+        timeout: FEISHU_LOCAL_WHISPER_TIMEOUT_MS,
+        maxBuffer: 2 * 1024 * 1024,
+      });
+      const stem = path.basename(localPath, path.extname(localPath));
+      const txtPath = path.join(outDir, `${stem}.txt`);
+      if (!fs.existsSync(txtPath)) {
+        return undefined;
+      }
+      const text = fs.readFileSync(txtPath, "utf8").trim();
+      return text.length > 0 ? text : undefined;
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      this.logInfo(`[feishu] local whisper transcription failed: ${message}`);
+      return undefined;
+    } finally {
+      try {
+        fs.rmSync(outDir, { recursive: true, force: true });
+      } catch {
+        // best-effort temp cleanup
+      }
+    }
+  }
+
+  private async transcribeAudioWithGemini(
+    bytes: Buffer,
+    mimeType: string,
+  ): Promise<string | undefined> {
+    const apiKey = this.geminiApiKey !== undefined ? this.geminiApiKey : process.env.GEMINI_API_KEY;
+    if (!apiKey || apiKey.trim().length === 0) {
+      return undefined;
+    }
+
+    const controller = new AbortController();
+    const timeoutHandle = setTimeout(() => controller.abort(), FEISHU_GEMINI_AUDIO_TIMEOUT_MS);
+    if (typeof timeoutHandle.unref === "function") {
+      timeoutHandle.unref();
+    }
+
+    try {
+      const url = `${this.geminiApiBaseUrl}/v1beta/models/${encodeURIComponent(this.geminiAudioModel)}:generateContent`;
+      const response = await this.fetchImpl(url, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json; charset=utf-8",
+          "x-goog-api-key": apiKey.trim(),
+        },
+        body: JSON.stringify({
+          contents: [
+            {
+              parts: [
+                {
+                  text: "Transcribe the spoken audio accurately in its original language. Return only the transcript text.",
+                },
+                {
+                  inlineData: {
+                    mimeType,
+                    data: bytes.toString("base64"),
+                  },
+                },
+              ],
+            },
+          ],
+        }),
+        signal: controller.signal,
+      });
+      if (!response.ok) {
+        this.logInfo(`[feishu] Gemini audio transcription HTTP ${response.status}`);
+        return undefined;
+      }
+      const rawJson: unknown = await response.json();
+      const parsed = FeishuGeminiGenerateResponseSchema.safeParse(rawJson);
+      if (!parsed.success) {
+        return undefined;
+      }
+      const parts = parsed.data.candidates?.[0]?.content?.parts ?? [];
+      const text = parts
+        .map((part) => part.text ?? "")
+        .join("")
+        .trim();
+      return text.length > 0 ? text : undefined;
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      this.logInfo(`[feishu] Gemini audio transcription failed: ${message}`);
+      return undefined;
+    } finally {
+      clearTimeout(timeoutHandle);
+    }
+  }
+
+  private async fetchMergeForwardText(
+    messageId: string,
+  ): Promise<{ text: string; itemCount: number; truncated: boolean } | null> {
+    const controller = new AbortController();
+    const timeoutHandle = setTimeout(() => controller.abort(), FEISHU_MERGE_FORWARD_TIMEOUT_MS);
+    if (typeof timeoutHandle.unref === "function") {
+      timeoutHandle.unref();
+    }
+
+    try {
+      const token = await this.getTenantAccessToken();
+      const url = `${this.apiBaseUrl}/open-apis/im/v1/messages/${encodeURIComponent(messageId)}`;
+      const response = await this.fetchImpl(url, {
+        method: "GET",
+        headers: {
+          authorization: `Bearer ${token}`,
+        },
+        signal: controller.signal,
+      });
+      if (!response.ok) {
+        this.logInfo(
+          `[feishu] merge_forward fetch failed message=${messageId} status=${response.status}`,
+        );
+        return null;
+      }
+      const rawJson: unknown = await response.json();
+      const parsed = FeishuMergeForwardResponseSchema.safeParse(rawJson);
+      if (!parsed.success || (parsed.data.code !== undefined && parsed.data.code !== 0)) {
+        return null;
+      }
+      const allItems = parsed.data.data?.items ?? [];
+      const childItems = allItems.filter((item) => {
+        const msgType = item.msg_type ?? item.message_type ?? "";
+        return !(msgType === "merge_forward" && item.message_id === messageId);
+      });
+      if (childItems.length === 0) {
+        return null;
+      }
+
+      const messageTruncated = childItems.length > MAX_FEISHU_MERGE_FORWARD_MESSAGES;
+      const cappedItems = childItems.slice(0, MAX_FEISHU_MERGE_FORWARD_MESSAGES);
+      const lines: string[] = [];
+      for (const item of cappedItems) {
+        const msgType = item.msg_type ?? item.message_type ?? "";
+        const extracted = extractMergeForwardItemText(msgType, item.body?.content ?? "");
+        const sender =
+          item.sender?.name?.trim() ||
+          item.sender?.id?.trim() ||
+          item.sender?.sender_type?.trim() ||
+          "未知发送者";
+        const ts = formatMergeForwardTimestamp(item.create_time);
+        const prefix = ts ? `- [${ts}] ${sender}: ` : `- ${sender}: `;
+        lines.push(`${prefix}${extracted || "(空消息)"}`);
+      }
+
+      const header = "[合并转发记录]";
+      const countSuffix = messageTruncated
+        ? `\n...(仅保留前 ${MAX_FEISHU_MERGE_FORWARD_MESSAGES} 条)`
+        : "";
+      const fullBody = `${lines.join("\n")}${countSuffix}`;
+      const fullText = `${header}\n${fullBody}`;
+      const byteResult = truncateUtf8Buffer(
+        Buffer.from(fullText, "utf8"),
+        MAX_FEISHU_MERGE_FORWARD_BYTES,
+      );
+      const truncated = messageTruncated || byteResult.truncated;
+      const finalText = byteResult.truncated
+        ? `${truncateUtf8Buffer(Buffer.from(fullText, "utf8"), Math.max(0, MAX_FEISHU_MERGE_FORWARD_BYTES - Buffer.byteLength("\n...(已截断)", "utf8"))).text}\n...(已截断)`
+        : fullText;
+
+      return {
+        text: finalText,
+        itemCount: cappedItems.length,
+        truncated,
+      };
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      this.logInfo(`[feishu] merge_forward fetch error message=${messageId}: ${message}`);
+      return null;
+    } finally {
+      clearTimeout(timeoutHandle);
+    }
+  }
+
+  private async sendPlainNotice(receiveId: string, text: string): Promise<void> {
+    try {
       const token = await this.getTenantAccessToken();
       const receiveIdType = this.resolveTargetReceiveIdType(receiveId);
       const url = `${this.apiBaseUrl}/open-apis/im/v1/messages?receive_id_type=${encodeURIComponent(receiveIdType)}`;
@@ -2717,10 +3439,17 @@ export class FeishuAdapter implements ChannelAdapter {
       });
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
-      this.logInfo(
-        `[feishu] unsupported notice failed type=${messageType} target=${receiveId}: ${message}`,
-      );
+      this.logInfo(`[feishu] notice failed target=${receiveId}: ${message}`);
     }
+  }
+
+  private async sendUnsupportedMessageNotice(
+    receiveId: string,
+    messageType: string,
+  ): Promise<void> {
+    const label = UNSUPPORTED_MESSAGE_LABELS[messageType] ?? `「${messageType}」`;
+    const text = `暂不支持${label}消息，目前支持文字、富文本、图片、语音、合并转发和常见文件（如 .txt/.md/.json/.pdf 等）。请改用文字或文件发送～`;
+    await this.sendPlainNotice(receiveId, text);
   }
 
   private async dispatch(message: ChannelInboundMessage): Promise<void> {

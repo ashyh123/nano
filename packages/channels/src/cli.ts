@@ -12,6 +12,7 @@ import {
   type DreamPatchGenerator,
   DreamScheduler,
   MemoryStore,
+  type TelemetryLedgerSummary,
 } from "@pa/memory";
 import {
   type CardImage,
@@ -31,6 +32,7 @@ import {
   parseAgentRef,
   type ReceiptWorktreeSummary,
   type RouteOutcome,
+  type TelemetrySpan,
   type TelemetrySummary,
   type WaveStatus,
   type WaveWakeMode,
@@ -48,6 +50,8 @@ import {
   ENV_LLM_API_KEYS,
   formatCompletionReport,
   hasConfiguredLlmKey,
+  parseDailyBudgetUsd,
+  parseMaxToolCallsPerTurn,
   presentTaskProgress,
   type RouterModelBackend,
   type SupervisorExitOutcome,
@@ -654,6 +658,131 @@ export interface BuildDoctorCardOptions {
 /**
  * Builds a fast, read-only health self-check `[System]` card without leaking any secrets.
  */
+export type CostWindow = "today" | "7d" | "30d";
+
+export function parseCostWindow(rawArg: string): CostWindow | null {
+  const trimmed = rawArg.trim().toLowerCase();
+  if (!trimmed || trimmed === "today") {
+    return "today";
+  }
+  if (trimmed === "7d" || trimmed === "30d") {
+    return trimmed;
+  }
+  return null;
+}
+
+export function resolveCostWindowSinceIso(window: CostWindow, now: Date = new Date()): string {
+  if (window === "today") {
+    return new Date(now.getFullYear(), now.getMonth(), now.getDate()).toISOString();
+  }
+  const days = window === "7d" ? 7 : 30;
+  return new Date(now.getTime() - days * 24 * 60 * 60 * 1000).toISOString();
+}
+
+export interface FormatCostSummaryOptions {
+  window: CostWindow;
+  dailyBudgetUsd?: number;
+  todaySpendUsd?: number;
+}
+
+export function formatCostSummary(
+  summary: TelemetryLedgerSummary,
+  options: FormatCostSummaryOptions,
+): string {
+  const windowLabel =
+    options.window === "today"
+      ? "Today (local midnight → now)"
+      : options.window === "7d"
+        ? "Last 7d"
+        : "Last 30d";
+
+  const lines: string[] = [
+    `Window: ${windowLabel}`,
+    `Total Spend: $${summary.totalCostUsd.toFixed(4)}`,
+  ];
+
+  if (options.dailyBudgetUsd !== undefined && options.dailyBudgetUsd > 0) {
+    const spend = options.todaySpendUsd ?? (options.window === "today" ? summary.totalCostUsd : 0);
+    const ratio = spend / options.dailyBudgetUsd;
+    const pct = (ratio * 100).toFixed(1);
+    const status = ratio >= 1 ? "EXCEEDED" : ratio >= 0.8 ? "WARN" : "OK";
+    lines.push(
+      `Daily Budget: $${spend.toFixed(4)} / $${options.dailyBudgetUsd.toFixed(4)} (${pct}%, ${status})`,
+    );
+  }
+
+  if (summary.spanCount === 0) {
+    lines.push("Spans: 0");
+    lines.push("No telemetry spans recorded in this window.");
+    return lines.join("\n");
+  }
+
+  lines.push(`Spans: ${summary.spanCount}`);
+  lines.push(
+    `Tokens: input=${summary.inputTokens}, output=${summary.outputTokens}, cacheRead=${summary.cacheReadTokens}, cacheWrite=${summary.cacheWriteTokens}, thinking=${summary.thinkingTokens}`,
+  );
+  lines.push(
+    `KV-Cache: hitRate=${(summary.cacheHitRate * 100).toFixed(1)}% | estSavings=$${summary.estimatedCacheSavingsUsd.toFixed(4)}`,
+  );
+
+  const opEntries = Object.entries(summary.byOperation).sort(
+    (a, b) => b[1].costUsd - a[1].costUsd || b[1].spanCount - a[1].spanCount,
+  );
+  if (opEntries.length > 0) {
+    lines.push("By Operation:");
+    for (const [op, b] of opEntries) {
+      lines.push(
+        `- ${op}: $${b.costUsd.toFixed(4)} (${b.spanCount} spans, avg ${Math.round(b.avgLatencyMs)}ms)`,
+      );
+    }
+  }
+
+  const modelEntries = Object.entries(summary.byModel)
+    .sort((a, b) => b[1].costUsd - a[1].costUsd || b[1].spanCount - a[1].spanCount)
+    .slice(0, 5);
+  if (modelEntries.length > 0) {
+    lines.push("Top Models:");
+    for (const [model, b] of modelEntries) {
+      lines.push(
+        `- ${model}: $${b.costUsd.toFixed(4)} (${b.spanCount} spans, in=${b.inputTokens}, out=${b.outputTokens}, cacheRead=${b.cacheReadTokens})`,
+      );
+    }
+  }
+
+  return lines.join("\n");
+}
+
+export function formatTraceSpans(target: string, spans: readonly TelemetrySpan[]): string {
+  if (spans.length === 0) {
+    return `No telemetry spans found for "${target}".`;
+  }
+  const lines: string[] = [
+    `Trace ${target} (${spans.length} span${spans.length === 1 ? "" : "s"}):`,
+  ];
+  let totalCostUsd = 0;
+  for (const span of spans) {
+    totalCostUsd += span.costUsd;
+    const model = span.model ?? "unknown";
+    const tokenParts = [
+      `in=${span.inputTokens}`,
+      `out=${span.outputTokens}`,
+      `cr=${span.cacheReadTokens}`,
+      ...(span.cacheWriteTokens > 0 ? [`cw=${span.cacheWriteTokens}`] : []),
+      ...(span.thinkingTokens > 0 ? [`th=${span.thinkingTokens}`] : []),
+    ];
+    const prefix = span.promptPrefixSha256
+      ? ` | prefix=${span.promptPrefixSha256.slice(0, 8)}`
+      : "";
+    lines.push(
+      `- [${span.status}] ${span.operation} | ${model} | ${Math.round(span.latencyMs)}ms | ${tokenParts.join(" ")} | $${span.costUsd.toFixed(4)}${prefix}`,
+    );
+  }
+  if (spans.length > 1) {
+    lines.push(`Total Cost: $${totalCostUsd.toFixed(4)}`);
+  }
+  return lines.join("\n");
+}
+
 export function buildHelpCard(): LayeredCard {
   return makeSystemCard(
     "Nano 常用指令 (/help)",
@@ -663,6 +792,8 @@ export function buildHelpCard(): LayeredCard {
       "- `/new` — 重置当前话题会话上下文",
       "- `/compact` — 压缩当前会话并写入 L2 摘要与 L3 归档",
       "- `/prompt-budget` — 查看 16KB 三区 System Prompt 预算占用",
+      "- `/cost [today|7d|30d]` — 查看 LLM Token 用量、费用、KV-Cache 命中率与预算状态",
+      "- `/trace <id>` — 按 traceId 或 sessionId 查看调用链 Span 明细",
       "",
       "**记忆与 Dreaming**",
       "- `/slots` — 查看 L1 State Slots 当前权威状态",
@@ -1547,7 +1678,14 @@ export async function createCliRuntime(options: CliChannelOptions = {}): Promise
     );
   }
 
-  const calmGuard = options.calmGuard ?? new CalmGuard();
+  const dailyBudgetUsd = parseDailyBudgetUsd(process.env);
+  const maxToolCallsPerTurn = parseMaxToolCallsPerTurn(process.env);
+  const calmGuard =
+    options.calmGuard ??
+    new CalmGuard({
+      ...(dailyBudgetUsd !== undefined ? { dailyBudgetUsd } : {}),
+      maxToolCallsPerTurn,
+    });
   let dreamScheduler!: DreamScheduler;
   let suppressRawExitDepth = 0;
   const forwardedRouterCardIds = new Set<string>();
@@ -1644,6 +1782,8 @@ export async function createCliRuntime(options: CliChannelOptions = {}): Promise
     sessionDir: routerSessionDir,
     persistSession: true,
     calmGuard,
+    ...(dailyBudgetUsd !== undefined ? { dailyBudgetUsd } : {}),
+    maxToolCallsPerTurn,
     channel: "cli",
     onActivity: () => {
       dreamScheduler?.recordUserActivity();
@@ -2637,6 +2777,41 @@ export async function createCliRuntime(options: CliChannelOptions = {}): Promise
       return true;
     }
 
+    if (line === "/cost" || line.startsWith("/cost ")) {
+      const costWindow = parseCostWindow(line.slice("/cost".length));
+      if (!costWindow) {
+        await channel.sendCard(makeSystemCard("Usage", "/cost [today|7d|30d]"));
+        return true;
+      }
+      const sinceIso = resolveCostWindowSinceIso(costWindow);
+      const summary = memory.telemetry.summarize({ sinceIso });
+      const configuredBudget = parseDailyBudgetUsd(process.env);
+      const todaySpendUsd =
+        configuredBudget !== undefined ? memory.telemetry.getTodaySpendUsd() : undefined;
+      await channel.sendCard(
+        makeSystemCard(
+          `LLM Cost (${costWindow})`,
+          formatCostSummary(summary, {
+            window: costWindow,
+            ...(configuredBudget !== undefined ? { dailyBudgetUsd: configuredBudget } : {}),
+            ...(todaySpendUsd !== undefined ? { todaySpendUsd } : {}),
+          }),
+        ),
+      );
+      return true;
+    }
+
+    if (line === "/trace" || line.startsWith("/trace ")) {
+      const target = line.slice("/trace".length).trim();
+      if (!target) {
+        await channel.sendCard(makeSystemCard("Usage", "/trace <traceId|sessionId>"));
+        return true;
+      }
+      const spans = memory.telemetry.getTrace(target);
+      await channel.sendCard(makeSystemCard(`Trace (${target})`, formatTraceSpans(target, spans)));
+      return true;
+    }
+
     if (line === "/obelisk" || line.startsWith("/obelisk ")) {
       const query = line.slice("/obelisk".length).trim();
       if (!query) {
@@ -2836,7 +3011,7 @@ export async function createCliRuntime(options: CliChannelOptions = {}): Promise
       await channel.sendCard(
         makeSystemCard(
           "No LLM API Key Configured",
-          "Set DEEPSEEK_API_KEY, ANTHROPIC_API_KEY, OPENAI_API_KEY, GEMINI_API_KEY, or OPENROUTER_API_KEY for natural-language Router triage.\nYou can still use /doctor, /slots, /recap, /tasks, /cancel-wave <waveId>, /worktrees [prune [--force]], /merge <taskId> [--strategy=squash|ff-only|merge], /discard <taskId>, /routes [limit], /dream, /cron, /remind <when> <msg>, /reminders [--all], /prompt-budget, /obelisk <query>, /resume <taskId> [answer...], /msg <id> <text>, /inspect <id>, /tern (/herdr), /sedna, /ledger <query>, /dispatch <pi|headless|ego|sedna|cua|herdr|dreaming> [auto|agy|codex|devin|gemini|pi|force] <goal>, and /quit.",
+          "Set DEEPSEEK_API_KEY, ANTHROPIC_API_KEY, OPENAI_API_KEY, GEMINI_API_KEY, or OPENROUTER_API_KEY for natural-language Router triage.\nYou can still use /doctor, /slots, /recap, /cost [today|7d|30d], /trace <id>, /tasks, /cancel-wave <waveId>, /worktrees [prune [--force]], /merge <taskId> [--strategy=squash|ff-only|merge], /discard <taskId>, /routes [limit], /dream, /cron, /remind <when> <msg>, /reminders [--all], /prompt-budget, /obelisk <query>, /resume <taskId> [answer...], /msg <id> <text>, /inspect <id>, /tern (/herdr), /sedna, /ledger <query>, /dispatch <pi|headless|ego|sedna|cua|herdr|dreaming> [auto|agy|codex|devin|gemini|pi|force] <goal>, and /quit.",
         ),
       );
       return true;
@@ -2892,14 +3067,14 @@ export async function runCli(options: CliChannelOptions = {}): Promise<void> {
     await runtime.channel.sendCard(
       makeSystemCard(
         "Personal Agent CLI (Offline Triage Mode)",
-        "No LLM API key detected (DEEPSEEK_API_KEY / ANTHROPIC_API_KEY / OPENAI_API_KEY / GEMINI_API_KEY / OPENROUTER_API_KEY).\nCommands available: /doctor, /slots, /recap, /tasks, /cancel-wave <waveId>, /worktrees [prune [--force]], /merge <taskId> [--strategy=squash|ff-only|merge], /discard <taskId>, /routes [limit], /new, /compact, /dream [status|diff|rollback|now|proposals|approve|reject], /cron [list|add|del], /remind <when> <msg>, /reminders [--all], /prompt-budget, /obelisk <query>, /approve <id>, /deny <id>, /resume <id> [answer...], /msg <id> <text>, /inspect <id>, /tern (/herdr), /sedna, /ledger <query>, /dispatch <pi|headless|ego|sedna|cua|herdr|dreaming> [auto|agy|codex|devin|gemini|pi|force] <goal>, /quit.",
+        "No LLM API key detected (DEEPSEEK_API_KEY / ANTHROPIC_API_KEY / OPENAI_API_KEY / GEMINI_API_KEY / OPENROUTER_API_KEY).\nCommands available: /doctor, /slots, /recap, /cost [today|7d|30d], /trace <id>, /tasks, /cancel-wave <waveId>, /worktrees [prune [--force]], /merge <taskId> [--strategy=squash|ff-only|merge], /discard <taskId>, /routes [limit], /new, /compact, /dream [status|diff|rollback|now|proposals|approve|reject], /cron [list|add|del], /remind <when> <msg>, /reminders [--all], /prompt-budget, /obelisk <query>, /approve <id>, /deny <id>, /resume <id> [answer...], /msg <id> <text>, /inspect <id>, /tern (/herdr), /sedna, /ledger <query>, /dispatch <pi|headless|ego|sedna|cua|herdr|dreaming> [auto|agy|codex|devin|gemini|pi|force] <goal>, /quit.",
       ),
     );
   } else {
     await runtime.channel.sendCard(
       makeSystemCard(
         "Personal Agent CLI Ready",
-        "Commands: /doctor, /slots, /recap, /tasks, /cancel-wave <waveId>, /worktrees [prune [--force]], /merge <taskId> [--strategy=squash|ff-only|merge], /discard <taskId>, /routes [limit], /new, /compact, /dream [status|diff|rollback|now|proposals|approve|reject], /cron [list|add|del], /remind <when> <msg>, /reminders [--all], /prompt-budget, /obelisk <query>, /approve <id>, /deny <id>, /resume <id> [answer...], /msg <id> <text>, /inspect <id>, /tern (/herdr), /sedna, /ledger <query>, /dispatch <pi|headless|ego|sedna|cua|herdr|dreaming> [auto|agy|codex|devin|gemini|pi|force] <goal>, /quit.",
+        "Commands: /doctor, /slots, /recap, /cost [today|7d|30d], /trace <id>, /tasks, /cancel-wave <waveId>, /worktrees [prune [--force]], /merge <taskId> [--strategy=squash|ff-only|merge], /discard <taskId>, /routes [limit], /new, /compact, /dream [status|diff|rollback|now|proposals|approve|reject], /cron [list|add|del], /remind <when> <msg>, /reminders [--all], /prompt-budget, /obelisk <query>, /approve <id>, /deny <id>, /resume <id> [answer...], /msg <id> <text>, /inspect <id>, /tern (/herdr), /sedna, /ledger <query>, /dispatch <pi|headless|ego|sedna|cua|herdr|dreaming> [auto|agy|codex|devin|gemini|pi|force] <goal>, /quit.",
       ),
     );
   }

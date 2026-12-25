@@ -1976,15 +1976,28 @@ describe("End-to-End Pipeline (CLI/Router -> T2 Socket -> SednaWorker -> handOff
         "https://feishu.stream.test/open-apis/im/v1/messages/om_stream_e2e",
       );
       const finalCard = JSON.parse(String(feishuPatches.at(-1)?.body.content)) as {
+        schema?: string;
         header?: { title?: { content?: string } };
-        elements?: Array<{ content?: string }>;
+        body?: {
+          elements?: Array<{
+            tag?: string;
+            content?: string;
+            expanded?: boolean;
+            elements?: Array<{ content?: string }>;
+          }>;
+        };
       };
+      expect(finalCard.schema).toBe("2.0");
       expect(finalCard.header?.title?.content).toContain("已完成 · 代码助手");
-      expect(finalCard.elements?.[0]?.content).toContain("**任务**\nRun daemon stream check");
-      expect(finalCard.elements?.[0]?.content).toContain("**💭 思路**\nAnalyzing repo");
-      expect(finalCard.elements?.[0]?.content).toContain("**⚙️ 正在做**\n- vitest run");
-      expect(finalCard.elements?.[0]?.content).toContain("**📤 现场进展**\n10 passed");
-      expect(finalCard.elements?.[0]?.content).toContain("用时 ");
+      const mainBody = finalCard.body?.elements?.[0]?.content ?? "";
+      expect(mainBody).toContain("**任务**\nRun daemon stream check");
+      expect(mainBody).toContain("用时 ");
+      const timelinePanel = finalCard.body?.elements?.find((el) => el.tag === "collapsible_panel");
+      expect(timelinePanel?.expanded).toBe(false);
+      const timelineBody = timelinePanel?.elements?.[0]?.content ?? "";
+      expect(timelineBody).toContain("**💭 思路**\nAnalyzing repo");
+      expect(timelineBody).toContain("**⚙️ 正在做**\n- vitest run");
+      expect(timelineBody).toContain("**📤 现场进展**\n10 passed");
 
       // No raw progress deltas, duplicate exit cards, or 已记录 provenance cards sent as separate POSTs
       expect(
@@ -2353,16 +2366,27 @@ describe("End-to-End Pipeline (CLI/Router -> T2 Socket -> SednaWorker -> handOff
 
       const lastPatch = feishuPatches.at(-1);
       const parsedCard = JSON.parse(String(lastPatch?.body.content ?? "{}")) as {
-        elements?: Array<{
-          tag?: string;
-          actions?: Array<{
-            text?: { content?: string };
-            value?: { command?: string };
+        schema?: string;
+        body?: {
+          elements?: Array<{
+            tag?: string;
+            columns?: Array<{
+              elements?: Array<{
+                text?: { content?: string };
+                behaviors?: Array<{ type?: string; value?: { command?: string } }>;
+              }>;
+            }>;
           }>;
-        }>;
+        };
       };
-      const actionEl = parsedCard.elements?.find((el) => el.tag === "action");
-      expect(actionEl?.actions?.map((a) => [a.text?.content, a.value?.command])).toEqual([
+      expect(parsedCard.schema).toBe("2.0");
+      const actionEl = parsedCard.body?.elements?.find((el) => el.tag === "column_set");
+      expect(
+        actionEl?.columns?.map((col) => {
+          const btn = col.elements?.[0];
+          return [btn?.text?.content, btn?.behaviors?.[0]?.value?.command];
+        }),
+      ).toEqual([
         ["合并到主分支", `/merge ${dispatchedTaskId}`],
         ["丢弃改动", `/discard ${dispatchedTaskId}`],
       ]);

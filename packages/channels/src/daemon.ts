@@ -34,6 +34,8 @@ import {
   CalmGuard,
   createDeepSeekDreamPatchGenerator,
   hasConfiguredLlmKey,
+  parseDailyBudgetUsd,
+  parseMaxToolCallsPerTurn,
   type RouterImageAttachment,
   type RouterModelBackend,
   ThinRouter,
@@ -63,6 +65,7 @@ import {
   createWorkerCompletionCoalescer,
   findDreamRunFromExit,
   formatCancelWaveCard,
+  formatCostSummary,
   formatCronJobsBody,
   formatDiscardResultCard,
   formatDreamDiffBody,
@@ -79,15 +82,18 @@ import {
   formatSlotsCard,
   formatTasksBody,
   formatTernStatusBody,
+  formatTraceSpans,
   formatWorktreesBody,
   loadDotEnv,
   mapExitEventToRouteOutcome,
   parseCancelWaveCommand,
+  parseCostWindow,
   parseCronAddArgs,
   parseDispatchArgs,
   parseMergeCommand,
   parseRoutesLimit,
   parseWorktreesCommand,
+  resolveCostWindowSinceIso,
   resolveSessionDirs,
 } from "./cli.js";
 import { CronScheduler } from "./cron-scheduler.js";
@@ -101,7 +107,21 @@ import {
 import { HeartbeatRunner } from "./heartbeat.js";
 import { extractMediaFromReceipt, TaskProgressTracker } from "./progress-tracker.js";
 import { type PopupRunner, ReminderService, runRemindCommand } from "./reminder-service.js";
-import { DEFAULT_SESSION_KEY, RouterSessionPool, resolveThreadSessionKey } from "./router-pool.js";
+import {
+  DEFAULT_SESSION_KEY,
+  isEphemeralSessionKey,
+  type RouterCreateMeta,
+  RouterSessionPool,
+  resolveThreadSessionKey,
+} from "./router-pool.js";
+
+export {
+  formatCostSummary,
+  formatTraceSpans,
+  parseCostWindow,
+  resolveCostWindowSinceIso,
+} from "./cli.js";
+
 import { TelegramAdapter } from "./telegram-adapter.js";
 import { DEFAULT_WEBHOOK_HOST, type IngestEvent, SednaWebhookServer } from "./webhook-server.js";
 
@@ -833,7 +853,14 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
     Boolean(options.enableWorkerCompletionCallback ?? true) &&
     (Boolean(options.routerBackend) || hasConfiguredLlmKey());
 
-  const calmGuard = options.calmGuard ?? new CalmGuard();
+  const dailyBudgetUsd = parseDailyBudgetUsd(process.env);
+  const maxToolCallsPerTurn = parseMaxToolCallsPerTurn(process.env);
+  const calmGuard =
+    options.calmGuard ??
+    new CalmGuard({
+      ...(dailyBudgetUsd !== undefined ? { dailyBudgetUsd } : {}),
+      maxToolCallsPerTurn,
+    });
   let dreamScheduler!: DreamScheduler;
 
   const cronScheduler = new CronScheduler({
@@ -910,7 +937,13 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
     return p;
   };
 
-  const createRouterForSession = (sessionKey: string, sessionDir?: string): ThinRouter => {
+  const createRouterForSession = (
+    sessionKey: string,
+    sessionDir?: string,
+    meta?: RouterCreateMeta,
+  ): ThinRouter => {
+    const ephemeral = meta?.ephemeral ?? isEphemeralSessionKey(sessionKey);
+    const persistSession = meta?.persistSession ?? !ephemeral;
     const epochRef: { router?: ThinRouter } = {};
     const routerOptions: ThinRouterOptionsWithWave = {
       memory,
@@ -918,13 +951,19 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
       reminders: reminderService,
       ...(options.routerBackend ? { backend: options.routerBackend } : {}),
       ...(sessionDir !== undefined ? { sessionDir } : {}),
-      persistSession: true,
+      persistSession,
       calmGuard,
+      ...(dailyBudgetUsd !== undefined ? { dailyBudgetUsd } : {}),
+      maxToolCallsPerTurn,
       alwaysSurfaceDreamCard: options.alwaysSurfaceDreamCard ?? false,
       channel: "daemon",
-      onActivity: () => {
-        dreamScheduler?.recordUserActivity();
-      },
+      ...(!ephemeral
+        ? {
+            onActivity: () => {
+              dreamScheduler?.recordUserActivity();
+            },
+          }
+        : {}),
       onWaveDispatched: (info) => {
         waveSessionKeys.set(info.waveId, sessionKey);
         const epoch = info.epoch ?? getRouterEpoch(epochRef.router);
@@ -1266,7 +1305,7 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
               "",
               checklist,
             ].join("\n");
-            const res = await routerPool.runOnSessionQueue(DEFAULT_SESSION_KEY, (r) =>
+            const res = await routerPool.runOnSessionQueue("system:heartbeat", (r) =>
               r.handleMessage(prompt),
             );
             return res.reply;
@@ -1327,10 +1366,11 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
         }
         return;
       }
-      router.refreshMemorySnapshotIfIdle();
-      const result = await runOnSessionQueue(DEFAULT_SESSION_KEY, null, (sessionRouter) =>
-        sessionRouter.handleMessage(payload.prompt),
-      );
+      const cronSessionKey = `system:cron:${job.id}`;
+      const result = await runOnSessionQueue(cronSessionKey, null, (sessionRouter) => {
+        sessionRouter.refreshMemorySnapshotIfIdle();
+        return sessionRouter.handleMessage(payload.prompt);
+      });
       const hasAttentionCard = result.cards.some(
         (card) => card.status === "failed" || card.status === "blocked",
       );
@@ -1671,6 +1711,41 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
         formatPromptBudgetBody(sessionRouter),
       );
       await sendReply(makeSystemCard("System Prompt Budget", budgetBody));
+      return;
+    }
+
+    if (line === "/cost" || line.startsWith("/cost ")) {
+      const costWindow = parseCostWindow(line.slice("/cost".length));
+      if (!costWindow) {
+        await sendReply(makeSystemCard("Usage", "/cost [today|7d|30d]"));
+        return;
+      }
+      const sinceIso = resolveCostWindowSinceIso(costWindow);
+      const summary = memory.telemetry.summarize({ sinceIso });
+      const configuredBudget = parseDailyBudgetUsd(process.env);
+      const todaySpendUsd =
+        configuredBudget !== undefined ? memory.telemetry.getTodaySpendUsd() : undefined;
+      await sendReply(
+        makeSystemCard(
+          `LLM Cost (${costWindow})`,
+          formatCostSummary(summary, {
+            window: costWindow,
+            ...(configuredBudget !== undefined ? { dailyBudgetUsd: configuredBudget } : {}),
+            ...(todaySpendUsd !== undefined ? { todaySpendUsd } : {}),
+          }),
+        ),
+      );
+      return;
+    }
+
+    if (line === "/trace" || line.startsWith("/trace ")) {
+      const target = line.slice("/trace".length).trim();
+      if (!target) {
+        await sendReply(makeSystemCard("Usage", "/trace <traceId|sessionId>"));
+        return;
+      }
+      const spans = memory.telemetry.getTrace(target);
+      await sendReply(makeSystemCard(`Trace (${target})`, formatTraceSpans(target, spans)));
       return;
     }
 
@@ -2136,7 +2211,7 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
       await sendReply(
         makeSystemCard(
           "No LLM API Key Configured",
-          "Set an LLM API key for natural-language Router triage. Available commands: /doctor, /slots, /recap, /new, /compact, /prompt-budget, /obelisk <query>, /approve <id>, /deny <id>, /resume <id> [answer...], /msg <id> <text>, /inspect <id>, /tasks, /cancel-wave <waveId>, /worktrees [prune [--force]], /merge <taskId> [--strategy=squash|ff-only|merge], /discard <taskId>, /routes [limit], /dream [status|diff|rollback|now|proposals|approve|reject], /cron [list|add|del], /remind <when> <msg>, /reminders [--all], /tern (/herdr), /dispatch <pi|headless|ego|sedna|cua|herdr|dreaming> [auto|agy|codex|devin|gemini|pi|force] <goal>.",
+          "Set an LLM API key for natural-language Router triage. Available commands: /doctor, /slots, /recap, /cost [today|7d|30d], /trace <id>, /new, /compact, /prompt-budget, /obelisk <query>, /approve <id>, /deny <id>, /resume <id> [answer...], /msg <id> <text>, /inspect <id>, /tasks, /cancel-wave <waveId>, /worktrees [prune [--force]], /merge <taskId> [--strategy=squash|ff-only|merge], /discard <taskId>, /routes [limit], /dream [status|diff|rollback|now|proposals|approve|reject], /cron [list|add|del], /remind <when> <msg>, /reminders [--all], /tern (/herdr), /dispatch <pi|headless|ego|sedna|cua|herdr|dreaming> [auto|agy|codex|devin|gemini|pi|force] <goal>.",
         ),
       );
       return;
