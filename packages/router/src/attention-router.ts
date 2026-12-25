@@ -203,6 +203,7 @@ export class AttentionRouter {
   private readonly nowFn: () => Date;
   private dailyImmediateCount = 0;
   private currentDayKey: string;
+  private muteUntilMs: number | null = null;
 
   constructor(options?: AttentionRouterOptions) {
     this.calmGuard = options?.calmGuard;
@@ -246,6 +247,28 @@ export class AttentionRouter {
     this.currentDayKey = formatLocalDayKey(this.nowFn());
   }
 
+  muteFor(durationMs: number, now?: Date): string {
+    const baseMs = (now ?? this.nowFn()).getTime();
+    const safeDuration = Number.isFinite(durationMs) && durationMs > 0 ? durationMs : 0;
+    this.muteUntilMs = safeDuration > 0 ? baseMs + safeDuration : null;
+    return new Date(baseMs + safeDuration).toISOString();
+  }
+
+  unmute(): void {
+    this.muteUntilMs = null;
+  }
+
+  getMuteUntil(): string | null {
+    return this.muteUntilMs === null ? null : new Date(this.muteUntilMs).toISOString();
+  }
+
+  isMuted(now?: Date): boolean {
+    if (this.muteUntilMs === null) {
+      return false;
+    }
+    return (now ?? this.nowFn()).getTime() < this.muteUntilMs;
+  }
+
   route(event: AttentionEvent): AttentionDecision {
     const now = this.nowFn();
     this.syncDay(now);
@@ -278,6 +301,9 @@ export class AttentionRouter {
     if (event.urgentBypass) {
       decision = "immediate";
       reason = "urgent_bypass";
+    } else if (this.isMuted(now)) {
+      decision = "digest";
+      reason = "muted";
     } else if (score >= IMMEDIATE_SCORE_THRESHOLD) {
       decision = "immediate";
       reason = "score_immediate";

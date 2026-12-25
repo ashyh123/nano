@@ -46,6 +46,7 @@ import {
   type MemoryProvenance,
   MemoryProvenanceSchema,
   type PopupReminderDelivery,
+  type ProceduralRecipe,
   parseAgentRef,
   type ReceiptWorktreeSummary,
   type ReminderRecord,
@@ -659,6 +660,51 @@ export interface VerifyReceiptWithReworkResult {
   reworkAttempt: number;
   reworkMessageSent: boolean;
   reworkTaskId?: string;
+}
+
+const LEARNED_RECIPE_MAX_BYTES = 800;
+
+function truncateUtf8Bytes(text: string, maxBytes: number): string {
+  if (Buffer.byteLength(text, "utf8") <= maxBytes) {
+    return text;
+  }
+  const ellipsis = "...";
+  const ellipsisBytes = Buffer.byteLength(ellipsis, "utf8");
+  const targetBytes = Math.max(0, maxBytes - ellipsisBytes);
+  let out = "";
+  let used = 0;
+  for (const ch of text) {
+    const chBytes = Buffer.byteLength(ch, "utf8");
+    if (used + chBytes > targetBytes) {
+      break;
+    }
+    out += ch;
+    used += chBytes;
+  }
+  return targetBytes > 0 ? `${out.trimEnd()}${ellipsis}` : "";
+}
+
+function formatLearnedRecipeBlock(
+  recipe: ProceduralRecipe,
+  maxBytes: number = LEARNED_RECIPE_MAX_BYTES,
+): string {
+  const lines: string[] = [
+    `[Learned Recipe: ${recipe.slug}]`,
+    `Trigger: ${recipe.triggerSignature.replace(/\s+/g, " ").trim()}`,
+  ];
+  if (recipe.steps.length > 0) {
+    lines.push("Steps:");
+    for (let i = 0; i < recipe.steps.length; i++) {
+      lines.push(`${i + 1}. ${recipe.steps[i]}`);
+    }
+  }
+  if (recipe.pitfalls.length > 0) {
+    lines.push("Pitfalls:");
+    for (const pitfall of recipe.pitfalls) {
+      lines.push(`- ${pitfall}`);
+    }
+  }
+  return truncateUtf8Bytes(lines.join("\n"), maxBytes);
 }
 
 const TERMINAL_TASK_STATUSES: ReadonlySet<string> = new Set([
@@ -3403,6 +3449,65 @@ export class ThinRouter {
       ],
     });
 
+    registry.registerNamespace({
+      namespace: "recipes",
+      description: "Procedural recipes learned from past tasks (read-only)",
+      methods: [
+        {
+          name: "match",
+          signature:
+            "match(query: string, opts?: { workerKind?: string; status?: 'candidate' | 'verified' | 'deprecated' | 'all'; limit?: number }): object[]",
+          description: "Match procedural recipes by query and optional worker kind or status",
+          handler: (query: unknown, opts?: unknown) => {
+            const q = typeof query === "string" ? query : "";
+            const optObj =
+              opts && typeof opts === "object" && !Array.isArray(opts)
+                ? (opts as { workerKind?: unknown; status?: unknown; limit?: unknown })
+                : undefined;
+            const rawStatus = optObj?.status;
+            let status: "candidate" | "verified" | "deprecated" | "all" | undefined;
+            if (rawStatus !== undefined) {
+              if (
+                rawStatus === "candidate" ||
+                rawStatus === "verified" ||
+                rawStatus === "deprecated" ||
+                rawStatus === "all"
+              ) {
+                status = rawStatus;
+              } else {
+                throw new Error(
+                  `Invalid recipe status "${String(rawStatus)}"; expected candidate, verified, deprecated, or all`,
+                );
+              }
+            }
+            return this.memory.recipes.matchRecipes(q, {
+              ...(typeof optObj?.workerKind === "string" ? { workerKind: optObj.workerKind } : {}),
+              ...(status !== undefined ? { status } : {}),
+              ...(typeof optObj?.limit === "number" && Number.isFinite(optObj.limit)
+                ? { limit: optObj.limit }
+                : {}),
+            });
+          },
+        },
+        {
+          name: "list",
+          signature: "list(status?: 'candidate' | 'verified' | 'deprecated'): object[]",
+          description: "List procedural recipes optionally filtered by status",
+          handler: (status?: unknown) => {
+            if (status === undefined || status === null || status === "") {
+              return this.memory.recipes.listRecipes();
+            }
+            if (status === "candidate" || status === "verified" || status === "deprecated") {
+              return this.memory.recipes.listRecipes({ status });
+            }
+            throw new Error(
+              `Invalid recipe status "${String(status)}"; expected candidate, verified, or deprecated`,
+            );
+          },
+        },
+      ],
+    });
+
     return registry;
   }
 
@@ -5013,9 +5118,30 @@ export class ThinRouter {
     });
     this.dispatchRecordIdByTaskId.set(spec.taskId, routingEntry.id);
 
+    let specToDispatch: WorkerTaskSpec = spec;
+    try {
+      const matched = this.memory.recipes.matchRecipes(spec.goal, {
+        workerKind: spec.workerKind,
+        status: "verified",
+        limit: 1,
+      });
+      const topRecipe = matched[0];
+      if (topRecipe) {
+        const recipeBlock = formatLearnedRecipeBlock(topRecipe, LEARNED_RECIPE_MAX_BYTES);
+        if (recipeBlock.length > 0) {
+          specToDispatch = {
+            ...spec,
+            instructions: `${recipeBlock}\n\n${spec.instructions}`,
+          };
+        }
+      }
+    } catch {
+      // Non-fatal: recipe lookup must never block task dispatch
+    }
+
     let record: TaskRecord;
     try {
-      record = await this.supervisor.dispatch(spec);
+      record = await this.supervisor.dispatch(specToDispatch);
     } catch (err) {
       this.memory.routing.updateOutcome(routingEntry.id, {
         outcome: "failed",
@@ -5024,8 +5150,8 @@ export class ThinRouter {
       this.dispatchRecordIdByTaskId.delete(spec.taskId);
       throw err;
     }
-    if (record.taskId !== spec.taskId) {
-      this.dispatchRecordIdByTaskId.delete(spec.taskId);
+    if (record.taskId !== specToDispatch.taskId) {
+      this.dispatchRecordIdByTaskId.delete(specToDispatch.taskId);
       this.dispatchRecordIdByTaskId.set(record.taskId, routingEntry.id);
       this.memory.routing.updateOutcome(routingEntry.id, {
         outcome: "pending",
@@ -5033,7 +5159,9 @@ export class ThinRouter {
       });
     }
     const dispatchedSpec =
-      record.taskId !== spec.taskId ? { ...spec, taskId: record.taskId } : spec;
+      record.taskId !== specToDispatch.taskId
+        ? { ...specToDispatch, taskId: record.taskId }
+        : specToDispatch;
     this.onTaskDispatched?.(record, dispatchedSpec, this.asyncDeliveryEpoch);
     return record;
   }
