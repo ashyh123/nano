@@ -20,7 +20,8 @@ Never introduce circular imports or reverse dependencies across packages.
 1. **Fixed 16KB 3-Zone Prompt Budget (`L0 <= 8KB` Frozen Prefix)**:
    - `data/l0/{identity,profile,rules}.md` are concatenated in fixed order and pinned at byte 0 of the Router's system prompt.
    - Zone A (`8KB` L0) + Zone B (`4KB` Dreamed snapshot, session-pinned) + Zone C (`4KB` Runtime Skeleton, no raw Pi boilerplate or daily date) MUST stay `<= 16,384` UTF-8 bytes.
-   - Exceeding the L0 `8192`-byte budget must fail fast. Never inject dynamic timestamps, task lists, or recalled memories into Zone A or Zone C; keep registered tool schemas frozen across user and worker-callback turns (`inWorkerCallback` enforced inside `execute()`) and inject zero-LLM `PredictivePrefetcher` hits into `modelUserMessage` to preserve KV cache hit rate.
+    - Exceeding the L0 `8192`-byte budget must fail fast. Never inject dynamic timestamps, task lists, or recalled memories into Zone A or Zone C; keep registered tool schemas frozen across user and worker-callback turns (`inWorkerCallback` enforced inside `execute()`) and inject zero-LLM `PredictivePrefetcher` (including lightweight `L1ContextGraph` hits) into `modelUserMessage` (`<= 1200B`) to preserve KV cache hit rate.
+   - **PTC 2.0**: Keeps top-level Router tools at 13 (`<= 9500B` schema) via persistent session QuickJS REPL (`globalThis.$state`) + `tools.discover()` / `tools.use()`.
 
 2. **Zero-Polling T2 Orchestration, Isolation & Fallback Execution**:
    - Task lifecycle events (`state`, `block`, `exit`, `wave_settled`) flow over a local Unix Domain Socket as NDJSON.
