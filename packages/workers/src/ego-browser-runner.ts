@@ -1,3 +1,5 @@
+import os from "node:os";
+import path from "node:path";
 import { defaultExec, type ExecFn, type ExecOptions } from "./sedna-runner.js";
 
 export interface EgoBrowserHandoffPayload {
@@ -44,7 +46,7 @@ export interface EgoBrowserRunnerOptions {
 }
 
 export const DEFAULT_EGO_BROWSER_BIN =
-  process.env.EGO_BROWSER_BIN ?? "/Users/ashyh666/.local/bin/ego-browser";
+  process.env.EGO_BROWSER_BIN ?? path.join(os.homedir(), ".local", "bin", "ego-browser");
 
 const FOOTER_LINE_RE = /^\[([^\]]+)\]$/;
 const FOOTER_ENTRY_RE = /^(\d+)\s+"([^"]*)"\s+(ready|finished|user_control|closed)(?::\s*(.*))?$/;

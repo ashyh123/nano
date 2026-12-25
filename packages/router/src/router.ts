@@ -818,6 +818,13 @@ export class PiRouterModelBackend implements RouterModelBackend {
   }
 
   /**
+   * Updates the pinned L0 snapshot after an explicit L0 reload (e.g. `/dream approve`).
+   */
+  setPinnedL0(l0: L0CoreResult): void {
+    this.pinnedL0 = l0;
+  }
+
+  /**
    * Updates the pinned Zone B snapshot on an idle/session boundary.
    */
   setPinnedZoneB(zoneB: RenderDreamedZoneBResult): void {
@@ -825,29 +832,16 @@ export class PiRouterModelBackend implements RouterModelBackend {
   }
 
   /**
-   * Assembles the model system prompt using the session-pinned Zone A + Zone B
-   * snapshot and bounds the runtime skeleton to <= 4KB (total <= 16,384B).
+   * Assembles the model system prompt using ONLY the session-pinned Zone A (L0),
+   * Zone B (Dreamed snapshot), and Zone C (DEFAULT_ROUTER_RUNTIME_SKELETON).
+   * Intentionally ignores Pi's raw runtime prompt so volatile fields (e.g. Current date)
+   * and coding-assistant boilerplate neither bloat Zone C nor bust the KV cache.
    */
-  buildPinnedSystemPrompt(rawRuntimePrompt: string): AssembleSystemPromptResult | null {
+  buildPinnedSystemPrompt(_rawRuntimePrompt?: string): AssembleSystemPromptResult | null {
     if (!this.pinnedL0 || !this.pinnedZoneB) {
       return null;
     }
-    const pinnedPrefix = [this.pinnedL0.text, this.pinnedZoneB.text]
-      .filter((section) => section.length > 0)
-      .join("\n\n");
-
-    let dynamicRuntime = rawRuntimePrompt;
-    if (dynamicRuntime.startsWith(pinnedPrefix)) {
-      dynamicRuntime = dynamicRuntime.slice(pinnedPrefix.length).trimStart();
-    } else if (dynamicRuntime.startsWith(this.pinnedL0.text)) {
-      dynamicRuntime = dynamicRuntime.slice(this.pinnedL0.text.length).trimStart();
-    }
-
-    const runtimeSkeleton = composeBoundedRuntimeSkeleton(
-      this.pinnedL0,
-      this.pinnedZoneB,
-      dynamicRuntime,
-    );
+    const runtimeSkeleton = composeBoundedRuntimeSkeleton(this.pinnedL0, this.pinnedZoneB);
     return assembleSystemPrompt({
       l0: this.pinnedL0,
       zoneB: this.pinnedZoneB,
@@ -873,8 +867,8 @@ export class PiRouterModelBackend implements RouterModelBackend {
     this.pinnedZoneB = ctx.zoneB ?? memoryStore.renderZoneB();
 
     const routerExtension: ExtensionFactory = (pi) => {
-      pi.on("before_agent_start", (event) => {
-        const assembled = this.buildPinnedSystemPrompt(event.systemPrompt);
+      pi.on("before_agent_start", () => {
+        const assembled = this.buildPinnedSystemPrompt();
         return assembled ? { systemPrompt: assembled.text } : undefined;
       });
 
@@ -2504,7 +2498,7 @@ export class ThinRouter {
   readonly calm: CalmGuard;
   private readonly backend: RouterModelBackend;
   private readonly reminders?: ReminderController;
-  private readonly l0Snapshot: L0CoreResult;
+  private l0Snapshot: L0CoreResult;
   private readonly onCard?: (card: LayeredCard) => void;
   private readonly onActivity?: () => void;
   private readonly onTaskDispatched?: (
@@ -2574,7 +2568,7 @@ export class ThinRouter {
     this.ptcOptions = options.ptcOptions;
     this.alwaysSurfaceDreamCard = options.alwaysSurfaceDreamCard ?? false;
     this.sessionId = options.sessionId ?? `router-${randomUUID().slice(0, 8)}`;
-    this.pinnedZoneB = options.memory.renderZoneB();
+    this.pinnedZoneB = options.memory.renderZoneB(undefined, { sessionId: this.sessionId });
     this.backend =
       options.backend ??
       new PiRouterModelBackend({
@@ -2639,13 +2633,24 @@ export class ThinRouter {
       await this.backend.resetSession();
     }
     this.asyncDeliveryEpoch += 1;
-    this.pinnedZoneB = this.memory.renderZoneB();
-    this.pendingMemoryRefresh = false;
     this.sessionId = `router-${randomUUID().slice(0, 8)}`;
+    this.pinnedZoneB = this.memory.renderZoneB(undefined, { sessionId: this.sessionId });
+    this.pendingMemoryRefresh = false;
   }
 
   hasPendingMemoryRefresh(): boolean {
     return this.pendingMemoryRefresh;
+  }
+
+  /**
+   * Refreshes the cached L0 static core snapshot from `this.memory.l0` and
+   * updates the active backend's pinned L0 prefix (e.g. after `/dream approve`).
+   */
+  refreshL0Snapshot(): void {
+    this.l0Snapshot = this.memory.l0;
+    if (this.backend instanceof PiRouterModelBackend) {
+      this.backend.setPinnedL0(this.l0Snapshot);
+    }
   }
 
   /**
@@ -2656,7 +2661,7 @@ export class ThinRouter {
     if (!this.pendingMemoryRefresh || this.activeTurnCount > 0) {
       return false;
     }
-    const nextZoneB = this.memory.renderZoneB();
+    const nextZoneB = this.memory.renderZoneB(undefined, { sessionId: this.sessionId });
     this.pinnedZoneB = nextZoneB;
     if (this.backend instanceof PiRouterModelBackend) {
       this.backend.setPinnedZoneB(nextZoneB);
@@ -2964,22 +2969,31 @@ export class ThinRouter {
             );
             return makeToolTextResult(slot);
           }
-          const entry = this.memory.l1.narratives.append(
+          const result = await this.memory.l1.appendNarrativeSmart(
             params.content as string,
             params.tags,
             params.importance,
           );
           this.writeBudgetTracker.consume(1);
-          void this.memory.l1.indexNarrative(entry).catch(() => {});
           this.turnProvenance.push(
             MemoryProvenanceSchema.parse({
               layer: "L1_NARRATIVE",
-              refId: entry.id,
-              label: entry.content.slice(0, 80),
-              timestamp: entry.createdAt,
+              refId: result.entry.id,
+              label: result.entry.content.slice(0, 80),
+              timestamp: result.entry.createdAt,
             }),
           );
-          return makeToolTextResult(entry);
+          return makeToolTextResult({
+            ...result.entry,
+            action: result.action,
+            ...(result.mergedFromId ? { mergedFromId: result.mergedFromId } : {}),
+            ...(result.similarity !== undefined
+              ? { similarity: Number(result.similarity.toFixed(4)) }
+              : {}),
+            ...(result.potentialConflicts.length > 0
+              ? { potentialConflicts: result.potentialConflicts }
+              : {}),
+          });
         } catch (err) {
           if (err instanceof MemoryWriteBoundError) {
             const payload = {
@@ -4892,7 +4906,7 @@ export class ThinRouter {
       transcriptJsonl: input.transcriptJsonl,
       recap: input.recap,
     });
-    this.pinnedZoneB = this.memory.renderZoneB();
+    this.pinnedZoneB = this.memory.renderZoneB(undefined, { sessionId: input.sessionId });
     return result;
   }
 

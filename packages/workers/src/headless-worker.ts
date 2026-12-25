@@ -13,6 +13,7 @@ import { createProgressBuffer, OUTPUT_FLUSH_CHARS } from "./progress.js";
 import { defaultExec, type ExecFn } from "./sedna-runner.js";
 
 const DEFAULT_TIMEOUT_MS = 120_000;
+const SIGKILL_GRACE_MS = 3_000;
 const EXEC_FILE_MAX_BUFFER_BYTES = 10 * 1024 * 1024;
 const EVIDENCE_MAX_CHARS = 16_000;
 
@@ -145,6 +146,7 @@ function runWithShellSpawn(
     let settled = false;
     let timedOut = false;
     let aborted = false;
+    let killTimer: ReturnType<typeof setTimeout> | undefined;
 
     const child = spawn(command, {
       cwd: options.cwd,
@@ -152,20 +154,41 @@ function runWithShellSpawn(
       stdio: ["ignore", "pipe", "pipe"],
     });
 
+    const clearKillTimer = (): void => {
+      if (killTimer) {
+        clearTimeout(killTimer);
+        killTimer = undefined;
+      }
+    };
+
+    const scheduleSigkill = (): void => {
+      if (killTimer || settled) return;
+      killTimer = setTimeout(() => {
+        killTimer = undefined;
+        if (!settled && child.exitCode === null && child.signalCode === null) {
+          child.kill("SIGKILL");
+        }
+      }, SIGKILL_GRACE_MS);
+      killTimer.unref();
+    };
+
     const onAbort = (): void => {
       aborted = true;
       child.kill("SIGTERM");
+      scheduleSigkill();
     };
 
     const timer = setTimeout(() => {
       timedOut = true;
       child.kill("SIGTERM");
+      scheduleSigkill();
     }, options.timeoutMs);
 
     const finalize = (result: CommandRunResult): void => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      clearKillTimer();
       options.signal.removeEventListener("abort", onAbort);
       resolve(result);
     };
@@ -176,6 +199,10 @@ function runWithShellSpawn(
     child.stderr.setEncoding("utf8");
     child.stdout.on("data", (chunk: string) => options.onChunk(chunk));
     child.stderr.on("data", (chunk: string) => options.onChunk(chunk));
+
+    child.on("exit", () => {
+      clearKillTimer();
+    });
 
     child.on("error", (err) => {
       options.onChunk(`${err.message}\n`);

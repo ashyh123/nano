@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -737,7 +738,9 @@ describe("ThinRouter", () => {
       memory,
       supervisor,
     });
-    const pinned = backend.buildPinnedSystemPrompt(`PI_RUNTIME ${"Z".repeat(10_000)}`);
+    const pinned = backend.buildPinnedSystemPrompt(
+      `You are an expert coding assistant operating inside pi.\nCurrent date: 2026-12-25\nPI_RUNTIME ${"Z".repeat(10_000)}`,
+    );
     if (!pinned) {
       throw new Error("Expected pinned system prompt to be assembled");
     }
@@ -746,6 +749,10 @@ describe("ThinRouter", () => {
       SYSTEM_PROMPT_TOTAL_MAX_BYTES,
     );
     expect(pinned.report.zoneCBytes).toBeLessThanOrEqual(ZONE_C_RUNTIME_MAX_BYTES);
+    expect(pinned.report.zoneCBytes).toBeLessThanOrEqual(1_500);
+    expect(pinned.text).not.toContain("PI_RUNTIME");
+    expect(pinned.text).not.toContain("You are an expert coding assistant operating inside pi");
+    expect(pinned.text).not.toContain("Current date:");
     expect(pinned.text).toContain("headless");
     expect(pinned.text).toContain("obelisk_search");
     expect(pinned.text).toContain("message_worker");
@@ -1568,6 +1575,25 @@ describe("ThinRouter", () => {
     expect(
       guard.shouldSurfaceBackgroundEvent({ kind: "cron", status: "failed", error: "boom" }).surface,
     ).toBe(true);
+    expect(guard.shouldSurfaceBackgroundEvent({ kind: "cron", status: "completed" })).toEqual({
+      surface: true,
+      reason: "cron_completed",
+    });
+    expect(
+      guard.shouldSurfaceBackgroundEvent({ kind: "cron", status: "completed", quiet: true })
+        .surface,
+    ).toBe(false);
+    expect(
+      guard.shouldSurfaceBackgroundEvent({
+        kind: "cron",
+        status: "completed",
+        quiet: true,
+        pendingL0Proposals: 1,
+      }).surface,
+    ).toBe(true);
+    expect(guard.shouldSurfaceBackgroundEvent({ kind: "cron", status: "skipped" }).surface).toBe(
+      false,
+    );
 
     // Circuit breaker opens after 3 failures within window
     const t0 = 10_000;
@@ -1929,6 +1955,8 @@ describe("ThinRouter", () => {
       latestRecap: null,
     });
     expect(emptyPrompt).not.toContain("## Recent Routing Records");
+    expect(emptyPrompt).not.toContain("DeepSeek-V4.1-Flash");
+    expect(emptyPrompt).toContain("<= 160 UTF-8 bytes (~50 CJK chars)");
 
     const routingRecords: RoutingRecord[] = [
       {
@@ -4521,5 +4549,67 @@ describe("ThinRouter reminder tools", () => {
     expect(emptyCard.title).toBe("Dreaming 记忆整理报告");
     expect(emptyCard.body).toContain("本次无新增或删减项。");
     expect(emptyCard.actions?.map((a) => a.command)).toEqual(["/dream diff"]);
+  });
+
+  it("refreshL0Snapshot updates cached L0 prefix on ThinRouter and active PiRouterModelBackend", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pa-router-l0-refresh-"));
+    const localMemory = new MemoryStore({
+      dbPath: path.join(tmpDir, "memory.db"),
+      l0Dir: path.join(tmpDir, "l0"),
+    });
+    try {
+      const backend = new PiRouterModelBackend({
+        memory: localMemory,
+        authStorage: AuthStorage.inMemory(),
+      });
+      const router = new ThinRouter({ memory: localMemory, supervisor, backend });
+      const originalL0 = router.getL0Metadata();
+
+      await backend.ensureSession({
+        userMessage: "init",
+        systemPrompt: router.buildSystemPrompt(),
+        systemPromptPrefix: router.buildSystemPromptPrefix(),
+        l0: originalL0,
+        zoneB: localMemory.renderZoneB(),
+        tools: router.createRouterTools(),
+        memory: localMemory,
+        supervisor,
+      });
+
+      const updatedText = `${originalL0.text}\n- Prefer concise Chinese replies.`;
+      const updatedL0 = {
+        ...originalL0,
+        text: updatedText,
+        bytes: Buffer.byteLength(updatedText, "utf8"),
+        sha256: createHash("sha256").update(updatedText, "utf8").digest("hex"),
+      };
+      Object.defineProperty(localMemory, "l0", {
+        value: updatedL0,
+        configurable: true,
+      });
+
+      // Still cached until explicit refreshL0Snapshot()
+      expect(router.getL0Metadata().sha256).toBe(originalL0.sha256);
+      expect(router.buildSystemPromptPrefix()).not.toContain("Prefer concise Chinese replies.");
+
+      router.refreshL0Snapshot();
+
+      expect(router.getL0Metadata().sha256).toBe(updatedL0.sha256);
+      expect(router.buildSystemPromptPrefix()).toContain("Prefer concise Chinese replies.");
+      expect(router.buildSystemPrompt()).toContain("Prefer concise Chinese replies.");
+      expect(backend.getPinnedSnapshot()?.l0.sha256).toBe(updatedL0.sha256);
+
+      const pinned = backend.buildPinnedSystemPrompt(
+        "You are an expert coding assistant operating inside pi.\nCurrent date: 2099-01-01",
+      );
+      expect(pinned?.text).toContain("Prefer concise Chinese replies.");
+      expect(pinned?.text).not.toContain("Current date:");
+      expect(pinned?.text).not.toContain("expert coding assistant");
+
+      await router.dispose();
+    } finally {
+      localMemory.close();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 });

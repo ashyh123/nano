@@ -17,6 +17,7 @@ export interface BackgroundEventInput {
   status?: string;
   pendingL0Proposals?: number;
   error?: string;
+  quiet?: boolean;
 }
 
 export interface BackgroundEventDecision {
@@ -139,6 +140,18 @@ export class CalmGuard {
           return {
             surface: true,
             reason: `cron produced ${pendingProposals} pending L0 proposal(s)`,
+          };
+        }
+        if (event.quiet) {
+          return {
+            surface: false,
+            reason: "routine cron completion (quiet)",
+          };
+        }
+        if (status === "completed") {
+          return {
+            surface: true,
+            reason: "cron_completed",
           };
         }
         return {

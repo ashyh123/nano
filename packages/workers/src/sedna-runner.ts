@@ -1,4 +1,6 @@
 import { execFile } from "node:child_process";
+import os from "node:os";
+import path from "node:path";
 
 export interface ExecOptions {
   cwd?: string;
@@ -73,7 +75,8 @@ export interface SednaRunnerOptions {
   defaultTimeoutMs?: number;
 }
 
-export const DEFAULT_SEDNA_BIN = process.env.SEDNA_BIN ?? "/Users/ashyh666/.local/bin/sedna";
+export const DEFAULT_SEDNA_BIN =
+  process.env.SEDNA_BIN ?? path.join(os.homedir(), ".local", "bin", "sedna");
 
 export function defaultExec(cmd: string, args: string[], opts?: ExecOptions): Promise<ExecResult> {
   return new Promise((resolve) => {

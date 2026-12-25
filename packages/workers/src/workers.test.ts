@@ -24,8 +24,10 @@ import {
   collectGitWorktreeSummary,
   createSessionTelemetryCollector,
   DEFAULT_CUA_GUIDANCE,
+  DEFAULT_EGO_BROWSER_BIN,
   DEFAULT_GOOGLE_HELIUM_MODEL_ID,
   DEFAULT_HERDR_WAIT_TIMEOUT_MS,
+  DEFAULT_SEDNA_BIN,
   DreamingWorker,
   defaultExec,
   defaultPiSessionRunner,
@@ -2429,6 +2431,61 @@ describe("HeadlessWorker", () => {
     expect(abortReceipt.status).toBe("failed");
     expect(abortReceipt.verification.passed).toBe(false);
     expect(abortReceipt.summary).toContain("aborted");
+  });
+
+  it("escalates SIGTERM to SIGKILL when a shell child ignores SIGTERM on timeout or abort", async () => {
+    const worker = new HeadlessWorker({
+      exec: async () => ({ exitCode: 0, stdout: "false\n", stderr: "" }),
+    });
+    const ignoreSigtermCmd =
+      "exec node -e \"process.on('SIGTERM', () => {}); setTimeout(() => console.log('escaped'), 30000);\"";
+
+    const timeoutCtx = makeCtx({ taskId: "hl-sigkill-timeout" });
+    const controller = new AbortController();
+    const abortCtx = makeCtx({ taskId: "hl-sigkill-abort", signal: controller.signal });
+
+    const startedAt = Date.now();
+    const timeoutPromise = worker.execute(
+      {
+        taskId: "hl-sigkill-timeout",
+        workerKind: "headless",
+        goal: "Stubborn timeout command",
+        instructions: ignoreSigtermCmd,
+        cwd: os.tmpdir(),
+        timeoutMs: 100,
+      },
+      timeoutCtx.ctx,
+    );
+    const abortPromise = worker.execute(
+      {
+        taskId: "hl-sigkill-abort",
+        workerKind: "headless",
+        goal: "Stubborn abort command",
+        instructions: ignoreSigtermCmd,
+        cwd: os.tmpdir(),
+      },
+      abortCtx.ctx,
+    );
+    setTimeout(() => controller.abort(), 100);
+
+    const [timeoutReceipt, abortReceipt] = await Promise.all([timeoutPromise, abortPromise]);
+    const elapsedMs = Date.now() - startedAt;
+
+    expect(elapsedMs).toBeGreaterThanOrEqual(2_900);
+    expect(elapsedMs).toBeLessThan(8_000);
+    expect(timeoutReceipt.status).toBe("failed");
+    expect(timeoutReceipt.summary).toContain("timed out");
+    expect(abortReceipt.status).toBe("failed");
+    expect(abortReceipt.summary).toContain("aborted");
+  }, 12_000);
+
+  it("derives default EgoBrowser and Sedna binary paths from os.homedir()", () => {
+    if (!process.env.EGO_BROWSER_BIN) {
+      expect(DEFAULT_EGO_BROWSER_BIN).toBe(path.join(os.homedir(), ".local", "bin", "ego-browser"));
+    }
+    if (!process.env.SEDNA_BIN) {
+      expect(DEFAULT_SEDNA_BIN).toBe(path.join(os.homedir(), ".local", "bin", "sedna"));
+    }
   });
 });
 
