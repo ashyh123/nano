@@ -17,7 +17,6 @@
   },
   "dependencies": {
     "@pa/memory": "workspace:*",
-    "@pa/protocol": "workspace:*",
-    "zod": "^3.24.2"
+    "@pa/protocol": "workspace:*"
   }
 }

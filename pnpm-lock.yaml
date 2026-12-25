@@ -99,9 +99,6 @@ importers:
       quickjs-emscripten:
         specifier: ^0.32.0
         version: 0.32.0
-      zod:
-        specifier: ^3.24.2
-        version: 3.25.76
 
   packages/supervisor:
     dependencies:
@@ -111,9 +108,6 @@ importers:
       '@pa/protocol':
         specifier: workspace:*
         version: link:../protocol
-      zod:
-        specifier: ^3.24.2
-        version: 3.25.76
 
   packages/workers:
     dependencies:

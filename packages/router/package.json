@@ -23,7 +23,6 @@
     "@pa/protocol": "workspace:*",
     "@pa/supervisor": "workspace:*",
     "@pa/workers": "workspace:*",
-    "quickjs-emscripten": "^0.32.0",
-    "zod": "^3.24.2"
+    "quickjs-emscripten": "^0.32.0"
   }
 }
