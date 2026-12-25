@@ -80,7 +80,12 @@ import {
   truncateMiddle,
 } from "@pa/workers";
 import { CalmGuard } from "./calm-guard.js";
-import { type PtcSandboxOptions, type PtcToolBindings, runPtcCode } from "./ptc-sandbox.js";
+import { PtcNamespaceRegistry } from "./ptc-registry.js";
+import {
+  PersistentPtcSessionManager,
+  type PtcSandboxOptions,
+  type PtcToolBindings,
+} from "./ptc-sandbox.js";
 
 export { DEFAULT_GOOGLE_HELIUM_MODEL_ID, GOOGLE_GEMINI_HELIUM_MODEL, registerGoogleGeminiModels };
 
@@ -2644,6 +2649,9 @@ export class ThinRouter {
   private readonly completionReport: CompletionReportConfig;
   private readonly enablePtc: boolean;
   private readonly ptcOptions?: PtcSandboxOptions;
+  private readonly ptcSessions: PersistentPtcSessionManager;
+  private readonly ptcRegistry: PtcNamespaceRegistry;
+  private ptcProvenanceSink?: (items: readonly MemoryProvenance[]) => void;
   private readonly alwaysSurfaceDreamCard: boolean;
   private sessionId: string;
   private asyncDeliveryEpoch = 0;
@@ -2700,6 +2708,8 @@ export class ThinRouter {
     this.completionReport = options.completionReport ?? {};
     this.enablePtc = options.enablePtc ?? true;
     this.ptcOptions = options.ptcOptions;
+    this.ptcSessions = new PersistentPtcSessionManager(options.ptcOptions);
+    this.ptcRegistry = this.createPtcNamespaceRegistry();
     this.alwaysSurfaceDreamCard = options.alwaysSurfaceDreamCard ?? false;
     this.sessionId = options.sessionId ?? `router-${randomUUID().slice(0, 8)}`;
     this.pinnedZoneB = options.memory.renderZoneB(undefined, { sessionId: this.sessionId });
@@ -2764,6 +2774,7 @@ export class ThinRouter {
   }
 
   async resetSession(): Promise<void> {
+    this.ptcSessions.disposeSession(this.sessionId);
     if (this.backend instanceof PiRouterModelBackend) {
       await this.backend.resetSession();
     }
@@ -2961,6 +2972,7 @@ export class ThinRouter {
   }
 
   async dispose(): Promise<void> {
+    this.ptcSessions.disposeAll();
     if (this.backend instanceof PiRouterModelBackend) {
       await this.backend.dispose();
     }
@@ -3076,6 +3088,362 @@ export class ThinRouter {
   /**
    * Creates the lean Router toolset registered with Pi `createAgentSession`.
    */
+  private createPtcReadBindings() {
+    const pushProv = (items: readonly MemoryProvenance[]): void => {
+      this.ptcProvenanceSink?.(items);
+    };
+    return {
+      memory_recall: async (query: unknown, opts?: unknown) => {
+        this.turnUsedMemoryRecall = true;
+        const q = typeof query === "string" ? query : "";
+        const optObj =
+          opts && typeof opts === "object"
+            ? (opts as { limit?: unknown; slotPrefix?: unknown })
+            : undefined;
+        const result = await this.memory.l1.recallHybrid(q, {
+          limit: typeof optObj?.limit === "number" ? optObj.limit : undefined,
+          slotPrefix: typeof optObj?.slotPrefix === "string" ? optObj.slotPrefix : undefined,
+        });
+        pushProv(result.provenance);
+        return {
+          slots: result.slots,
+          topics: result.topics,
+          narratives: result.narratives,
+          provenance: result.provenance,
+        };
+      },
+      graph_query: (nameOrId: unknown, opts?: unknown) => {
+        const key = typeof nameOrId === "string" ? nameOrId : "";
+        const optObj =
+          opts && typeof opts === "object"
+            ? (opts as { asOf?: unknown; hops?: unknown })
+            : undefined;
+        const hops = optObj?.hops === 2 ? 2 : optObj?.hops === 1 ? 1 : undefined;
+        const result = this.memory.graph.queryEntity(key, {
+          asOf: typeof optObj?.asOf === "string" ? optObj.asOf : undefined,
+          hops,
+        });
+        if (result) {
+          pushProv([
+            MemoryProvenanceSchema.parse({
+              layer: "L1_GRAPH",
+              refId: result.entity.id,
+              label: result.entity.name,
+              timestamp: result.entity.updatedAt,
+            }),
+          ]);
+        }
+        return result;
+      },
+      obelisk_search: async (query: unknown, opts?: unknown) => {
+        const q = typeof query === "string" ? query : "";
+        const limit =
+          typeof opts === "number"
+            ? opts
+            : opts &&
+                typeof opts === "object" &&
+                typeof (opts as { limit?: unknown }).limit === "number"
+              ? (opts as { limit: number }).limit
+              : undefined;
+        const result = await this.memory.obelisk.search(q, limit);
+        pushProv(result.provenance);
+        return result;
+      },
+      ledger_search: (query: unknown, limit?: unknown) => {
+        const q = typeof query === "string" ? query : "";
+        const safeLimit = typeof limit === "number" ? limit : undefined;
+        const sessions = this.memory.l3.searchSessions(q, safeLimit);
+        pushProv(
+          sessions.map((s) =>
+            MemoryProvenanceSchema.parse({
+              layer: "L3_LEDGER",
+              refId: s.id,
+              label: s.summary ?? s.id,
+              timestamp: s.createdAt,
+            }),
+          ),
+        );
+        return sessions;
+      },
+      ledger_drilldown: (sessionId: unknown) => {
+        if (typeof sessionId !== "string" || sessionId.length === 0) {
+          return null;
+        }
+        const session = this.memory.l3.drilldown(sessionId);
+        if (session) {
+          pushProv([
+            MemoryProvenanceSchema.parse({
+              layer: "L3_LEDGER",
+              refId: session.id,
+              label: session.summary ?? session.id,
+              timestamp: session.createdAt,
+            }),
+          ]);
+        }
+        return session;
+      },
+      ledger_failures: (query?: unknown, limit?: unknown) =>
+        this.memory.l3.searchFailures(String(query ?? ""), typeof limit === "number" ? limit : 20),
+      ledger_file_trails: (filter?: unknown) =>
+        this.memory.l3.listFileTrails(
+          typeof filter === "object" && filter !== null && !Array.isArray(filter)
+            ? (filter as {
+                path?: string;
+                taskId?: string;
+                sessionId?: string;
+                limit?: number;
+              })
+            : undefined,
+        ),
+      tasks_list: () => {
+        if (!this.supervisor) {
+          return [];
+        }
+        return this.supervisor.listTasks();
+      },
+      tasks_inspect: async (taskId: unknown, opts?: unknown) => {
+        if (!this.supervisor) {
+          return { error: "TaskSupervisor is not configured on ThinRouter" };
+        }
+        if (typeof taskId !== "string" || taskId.trim().length === 0) {
+          return { error: "taskId must be a non-empty string" };
+        }
+        try {
+          const parsedId = parseAgentRef(taskId);
+          let arg: number | WorkerInspectQuery = 30;
+          if (typeof opts === "number" && Number.isFinite(opts)) {
+            arg = opts;
+          } else if (opts && typeof opts === "object") {
+            arg = buildInspectDrilldownQuery(
+              opts as {
+                tailLines?: number;
+                head?: number;
+                range?: { startLine: number; endLine: number };
+                grep?: string;
+              },
+            ).arg;
+          }
+          return await this.supervisor.inspectTask(parsedId, arg);
+        } catch (err) {
+          return { error: err instanceof Error ? err.message : String(err) };
+        }
+      },
+      worktrees_list: async (repoRoot?: unknown) => {
+        if (!this.supervisor) {
+          return [];
+        }
+        const safeRepoRoot = typeof repoRoot === "string" ? repoRoot : undefined;
+        const all = await this.supervisor.listWorktrees(safeRepoRoot);
+        return all.map((wt) => ({
+          ...(wt.taskId ? { taskId: wt.taskId } : {}),
+          repoRoot: wt.repoRoot,
+          worktreePath: wt.worktreePath,
+          ...(wt.branch ? { branch: wt.branch } : {}),
+          state: wt.state,
+          dirty: wt.dirty,
+          aheadCount: wt.aheadCount,
+          changedFilesCount: wt.changedFilesCount,
+        }));
+      },
+      reminders_list: (opts?: unknown) => {
+        if (!this.reminders) {
+          return [];
+        }
+        const includeDisabled =
+          opts &&
+          typeof opts === "object" &&
+          typeof (opts as { includeDisabled?: unknown }).includeDisabled === "boolean"
+            ? (opts as { includeDisabled: boolean }).includeDisabled
+            : undefined;
+        return this.reminders.listReminders({ includeDisabled });
+      },
+    };
+  }
+
+  private createPtcNamespaceRegistry(): PtcNamespaceRegistry {
+    const flat = this.createPtcReadBindings();
+    const pushProv = (items: readonly MemoryProvenance[]): void => {
+      this.ptcProvenanceSink?.(items);
+    };
+    const registry = new PtcNamespaceRegistry();
+
+    registry.registerNamespace({
+      namespace: "memory",
+      description: "L1 hybrid memory recall & Obelisk archive search (read-only)",
+      methods: [
+        {
+          name: "recall",
+          signature:
+            "recall(query: string, opts?: { limit?: number; slotPrefix?: string }): Promise<object>",
+          description: "Recall L1 slots, topics, narratives, and provenance",
+          handler: flat.memory_recall,
+        },
+        {
+          name: "obelisk_search",
+          signature:
+            "obelisk_search(query: string, opts?: number | { limit?: number }): Promise<object>",
+          description: "Search Obelisk L3 archive",
+          handler: flat.obelisk_search,
+        },
+      ],
+    });
+
+    registry.registerNamespace({
+      namespace: "graph",
+      description: "Bi-temporal L1 context graph with PPR retrieval (read-only)",
+      methods: [
+        {
+          name: "query",
+          signature:
+            "query(nameOrId: string, opts?: { asOf?: string; hops?: 1 | 2 }): object | null",
+          description: "Query entity and adjacent fact edges",
+          handler: flat.graph_query,
+        },
+        {
+          name: "search",
+          signature:
+            "search(queryText: string, opts?: { limit?: number; asOf?: string }): object[]",
+          description: "Personalized PageRank search over valid fact edges",
+          handler: (queryText: unknown, opts?: unknown) => {
+            const q = typeof queryText === "string" ? queryText : "";
+            const optObj =
+              opts && typeof opts === "object"
+                ? (opts as { limit?: unknown; asOf?: unknown })
+                : undefined;
+            const hits = this.memory.graph.searchPpr(q, {
+              limit: typeof optObj?.limit === "number" ? optObj.limit : undefined,
+              asOf: typeof optObj?.asOf === "string" ? optObj.asOf : undefined,
+            });
+            pushProv(hits.map((h) => h.provenance));
+            return hits;
+          },
+        },
+        {
+          name: "history",
+          signature: "history(nameOrId: string): object | null",
+          description: "List full bi-temporal edge history for an entity",
+          handler: (nameOrId: unknown) => {
+            const key = typeof nameOrId === "string" ? nameOrId : "";
+            const result = this.memory.graph.listHistoryForEntity(key);
+            if (result) {
+              pushProv([
+                MemoryProvenanceSchema.parse({
+                  layer: "L1_GRAPH",
+                  refId: result.entity.id,
+                  label: result.entity.name,
+                  timestamp: result.entity.updatedAt,
+                }),
+              ]);
+            }
+            return result;
+          },
+        },
+      ],
+    });
+
+    registry.registerNamespace({
+      namespace: "ledger",
+      description: "L3 lossless ledger sessions, failures & file trails (read-only)",
+      methods: [
+        {
+          name: "search",
+          signature: "search(query: string, limit?: number): object[]",
+          handler: flat.ledger_search,
+        },
+        {
+          name: "drilldown",
+          signature: "drilldown(sessionId: string): object | null",
+          handler: flat.ledger_drilldown,
+        },
+        {
+          name: "failures",
+          signature: "failures(query?: string, limit?: number): object[]",
+          handler: flat.ledger_failures,
+        },
+        {
+          name: "file_trails",
+          signature:
+            "file_trails(filter?: { path?: string; taskId?: string; sessionId?: string; limit?: number }): object[]",
+          handler: flat.ledger_file_trails,
+        },
+      ],
+    });
+
+    registry.registerNamespace({
+      namespace: "tasks",
+      description: "Supervisor tasks & git worktrees (read-only)",
+      methods: [
+        {
+          name: "list",
+          signature: "list(): object[]",
+          handler: flat.tasks_list,
+        },
+        {
+          name: "inspect",
+          signature: "inspect(taskId: string, opts?: number | object): Promise<object>",
+          handler: flat.tasks_inspect,
+        },
+        {
+          name: "worktrees",
+          signature: "worktrees(repoRoot?: string): Promise<object[]>",
+          handler: flat.worktrees_list,
+        },
+      ],
+    });
+
+    registry.registerNamespace({
+      namespace: "reminders",
+      description: "Scheduled reminders (read-only)",
+      methods: [
+        {
+          name: "list",
+          signature: "list(opts?: { includeDisabled?: boolean }): object[]",
+          handler: flat.reminders_list,
+        },
+      ],
+    });
+
+    return registry;
+  }
+
+  private async runCodeToolExecute(code: string) {
+    const maxProvenancePerCall = 20;
+    let addedProvenance = 0;
+    const seenProvenance = new Set<string>();
+    const pushBoundedProvenance = (items: readonly MemoryProvenance[]): void => {
+      for (const item of items) {
+        if (addedProvenance >= maxProvenancePerCall) {
+          return;
+        }
+        const key = `${item.layer}:${item.refId}`;
+        if (seenProvenance.has(key)) {
+          continue;
+        }
+        seenProvenance.add(key);
+        this.turnProvenance.push(item);
+        addedProvenance += 1;
+      }
+    };
+
+    const bindings: PtcToolBindings = {
+      ...this.createPtcReadBindings(),
+      discover: (query?: unknown) =>
+        this.ptcRegistry.discover(typeof query === "string" ? query : undefined),
+    };
+
+    const prevSink = this.ptcProvenanceSink;
+    this.ptcProvenanceSink = pushBoundedProvenance;
+    try {
+      const result = await this.ptcSessions.runInSession(this.sessionId, code, bindings, {
+        ...this.ptcOptions,
+        namespaceRegistry: this.ptcRegistry,
+      });
+      return makeCompactToolJsonResult(result);
+    } finally {
+      this.ptcProvenanceSink = prevSink;
+    }
+  }
+
   createRouterTools(): ToolDefinition[] {
     const memoryRecallTool = defineTool({
       name: "memory_recall",
@@ -3800,193 +4168,16 @@ export class ThinRouter {
         name: "run_code",
         label: "Run Code (PTC Sandbox)",
         description: [
-          "Run JS in QuickJS WASM sandbox for multi-step read-only lookups/filtering (returns JSON <=4KB). APIs:",
-          '- tools.memory_recall(query, opts?) -> { slots, topics, narratives, provenance } ("*" recent; opts: { limit?, slotPrefix? })',
-          "- tools.obelisk_search(query, opts?) -> archive hits (opts: number | { limit? })",
-          '- tools.ledger_search(query, limit?) -> L3Session[] (""/"*" recent; id, summary, transcriptJsonl, createdAt)',
-          "- tools.ledger_drilldown(sessionId) -> L3Session | null",
-          "- tools.ledger_failures(q?, n?) -> L3FailureEntry[]",
-          "- tools.ledger_file_trails({path?,taskId?,sessionId?,limit?}?) -> L3FileTrail[]",
-          "- tools.tasks_list() -> supervisor tasks",
-          "- tools.tasks_inspect(taskId, opts?) -> snapshot/logs (opts: number | { tailLines?, head?, range?, grep? })",
-          "- tools.worktrees_list(repoRoot?) -> worktree summaries",
-          "- tools.reminders_list(opts?) -> ReminderRecord[] (opts: { includeDisabled? })",
-          "Parse JSONL lines by type field when counting.",
+          "Run persistent JS in QuickJS WASM sandbox (globalThis.$state persists; JSON <=4KB).",
+          "Flat: memory_recall, graph_query(name,{asOf?,hops?}), obelisk_search, ledger_search/drilldown/failures/file_trails, tasks_list/inspect, worktrees_list, reminders_list.",
+          "Progressive: discover(query?) -> .d.ts; use(ns) -> memory|graph|ledger|tasks|reminders.",
         ].join("\n"),
         parameters: Type.Object({
           code: Type.String({
             description: "Async JS body using await tools.<name>(...) returning JSON summary.",
           }),
         }),
-        execute: async (_toolCallId, params) => {
-          const maxProvenancePerCall = 20;
-          let addedProvenance = 0;
-          const seenProvenance = new Set<string>();
-          const pushBoundedProvenance = (items: readonly MemoryProvenance[]): void => {
-            for (const item of items) {
-              if (addedProvenance >= maxProvenancePerCall) {
-                return;
-              }
-              const key = `${item.layer}:${item.refId}`;
-              if (seenProvenance.has(key)) {
-                continue;
-              }
-              seenProvenance.add(key);
-              this.turnProvenance.push(item);
-              addedProvenance += 1;
-            }
-          };
-
-          const bindings: PtcToolBindings = {
-            memory_recall: async (query: unknown, opts?: unknown) => {
-              this.turnUsedMemoryRecall = true;
-              const q = typeof query === "string" ? query : "";
-              const optObj =
-                opts && typeof opts === "object"
-                  ? (opts as { limit?: unknown; slotPrefix?: unknown })
-                  : undefined;
-              const result = await this.memory.l1.recallHybrid(q, {
-                limit: typeof optObj?.limit === "number" ? optObj.limit : undefined,
-                slotPrefix: typeof optObj?.slotPrefix === "string" ? optObj.slotPrefix : undefined,
-              });
-              pushBoundedProvenance(result.provenance);
-              return {
-                slots: result.slots,
-                topics: result.topics,
-                narratives: result.narratives,
-                provenance: result.provenance,
-              };
-            },
-            obelisk_search: async (query: unknown, opts?: unknown) => {
-              const q = typeof query === "string" ? query : "";
-              const limit =
-                typeof opts === "number"
-                  ? opts
-                  : opts &&
-                      typeof opts === "object" &&
-                      typeof (opts as { limit?: unknown }).limit === "number"
-                    ? (opts as { limit: number }).limit
-                    : undefined;
-              const result = await this.memory.obelisk.search(q, limit);
-              pushBoundedProvenance(result.provenance);
-              return result;
-            },
-            ledger_search: (query: unknown, limit?: unknown) => {
-              const q = typeof query === "string" ? query : "";
-              const safeLimit = typeof limit === "number" ? limit : undefined;
-              const sessions = this.memory.l3.searchSessions(q, safeLimit);
-              pushBoundedProvenance(
-                sessions.map((s) =>
-                  MemoryProvenanceSchema.parse({
-                    layer: "L3_LEDGER",
-                    refId: s.id,
-                    label: s.summary ?? s.id,
-                    timestamp: s.createdAt,
-                  }),
-                ),
-              );
-              return sessions;
-            },
-            ledger_drilldown: (sessionId: unknown) => {
-              if (typeof sessionId !== "string" || sessionId.length === 0) {
-                return null;
-              }
-              const session = this.memory.l3.drilldown(sessionId);
-              if (session) {
-                pushBoundedProvenance([
-                  MemoryProvenanceSchema.parse({
-                    layer: "L3_LEDGER",
-                    refId: session.id,
-                    label: session.summary ?? session.id,
-                    timestamp: session.createdAt,
-                  }),
-                ]);
-              }
-              return session;
-            },
-            ledger_failures: (query?: unknown, limit?: unknown) =>
-              this.memory.l3.searchFailures(
-                String(query ?? ""),
-                typeof limit === "number" ? limit : 20,
-              ),
-            ledger_file_trails: (filter?: unknown) =>
-              this.memory.l3.listFileTrails(
-                typeof filter === "object" && filter !== null && !Array.isArray(filter)
-                  ? (filter as {
-                      path?: string;
-                      taskId?: string;
-                      sessionId?: string;
-                      limit?: number;
-                    })
-                  : undefined,
-              ),
-            tasks_list: () => {
-              if (!this.supervisor) {
-                return [];
-              }
-              return this.supervisor.listTasks();
-            },
-            tasks_inspect: async (taskId: unknown, opts?: unknown) => {
-              if (!this.supervisor) {
-                return { error: "TaskSupervisor is not configured on ThinRouter" };
-              }
-              if (typeof taskId !== "string" || taskId.trim().length === 0) {
-                return { error: "taskId must be a non-empty string" };
-              }
-              try {
-                const parsedId = parseAgentRef(taskId);
-                let arg: number | WorkerInspectQuery = 30;
-                if (typeof opts === "number" && Number.isFinite(opts)) {
-                  arg = opts;
-                } else if (opts && typeof opts === "object") {
-                  arg = buildInspectDrilldownQuery(
-                    opts as {
-                      tailLines?: number;
-                      head?: number;
-                      range?: { startLine: number; endLine: number };
-                      grep?: string;
-                    },
-                  ).arg;
-                }
-                return await this.supervisor.inspectTask(parsedId, arg);
-              } catch (err) {
-                return { error: err instanceof Error ? err.message : String(err) };
-              }
-            },
-            worktrees_list: async (repoRoot?: unknown) => {
-              if (!this.supervisor) {
-                return [];
-              }
-              const safeRepoRoot = typeof repoRoot === "string" ? repoRoot : undefined;
-              const all = await this.supervisor.listWorktrees(safeRepoRoot);
-              return all.map((wt) => ({
-                ...(wt.taskId ? { taskId: wt.taskId } : {}),
-                repoRoot: wt.repoRoot,
-                worktreePath: wt.worktreePath,
-                ...(wt.branch ? { branch: wt.branch } : {}),
-                state: wt.state,
-                dirty: wt.dirty,
-                aheadCount: wt.aheadCount,
-                changedFilesCount: wt.changedFilesCount,
-              }));
-            },
-            reminders_list: (opts?: unknown) => {
-              if (!this.reminders) {
-                return [];
-              }
-              const includeDisabled =
-                opts &&
-                typeof opts === "object" &&
-                typeof (opts as { includeDisabled?: unknown }).includeDisabled === "boolean"
-                  ? (opts as { includeDisabled: boolean }).includeDisabled
-                  : undefined;
-              return this.reminders.listReminders({ includeDisabled });
-            },
-          };
-
-          const result = await runPtcCode(params.code, bindings, this.ptcOptions);
-          return makeCompactToolJsonResult(result);
-        },
+        execute: async (_toolCallId, params) => this.runCodeToolExecute(params.code),
       });
       tools.push(runCodeTool);
     }
@@ -4243,6 +4434,20 @@ export class ThinRouter {
         }
       } catch (err) {
         console.warn(`[router] Predictive prefetch failed: ${formatSafeErrorReason(err)}`);
+      }
+      try {
+        const detection = this.memory.evals.detectImplicitCorrection(userMessage);
+        if (detection.matched) {
+          this.memory.evals.recordFeedbackSignal({
+            category: "triage",
+            signalType: "implicit_reask",
+            sourceSessionId: this.sessionId,
+            input: userMessage.trim(),
+            antiPattern: detection.pattern,
+          });
+        }
+      } catch (err) {
+        console.warn(`[router] Implicit correction hook failed: ${formatSafeErrorReason(err)}`);
       }
     }
 

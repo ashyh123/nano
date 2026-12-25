@@ -4194,6 +4194,8 @@ describe("ThinRouter reminder tools", () => {
     expect(keysPayload.ok).toBe(true);
     const toolKeys = keysPayload.value as string[];
     expect(toolKeys).toEqual([
+      "discover",
+      "graph_query",
       "ledger_drilldown",
       "ledger_failures",
       "ledger_file_trails",
@@ -4203,6 +4205,7 @@ describe("ThinRouter reminder tools", () => {
       "reminders_list",
       "tasks_inspect",
       "tasks_list",
+      "use",
       "worktrees_list",
     ]);
     const forbidden = /(write|dispatch|cancel|merge|discard|set|log|create|delete|resume|message)/i;
