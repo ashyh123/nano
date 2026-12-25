@@ -1,6 +1,6 @@
 # Personal Agent (`personal-agent`) — Repository Guidelines
 
-This repository implements **Nano** (Lightweight Routing & Orchestration × Dual-Track Four-Layer Memory) on top of `@mariozechner/pi-coding-agent`, `ego-browser` / `sedna`, `tern` / `herdr`, and `sqlite-vec`.
+This repository implements **Nano** (Lightweight Routing & Orchestration × Dual-Track Four-Layer Memory) on top of `@mariozechner/pi-coding-agent`, `ego-browser` / `sedna`, `tern` / `herdr`, Node 22 built-in `node:sqlite`, and a zero-dependency native Feishu WS client.
 
 ## Dependency DAG (Strict One-Way)
 
