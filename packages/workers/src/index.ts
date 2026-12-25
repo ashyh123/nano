@@ -13,6 +13,7 @@ export * from "./pi-worker.js";
 export * from "./sedna-pi-extension.js";
 export * from "./sedna-runner.js";
 export * from "./sedna-worker.js";
+export * from "./shadow-display.js";
 export * from "./telemetry.js";
 export * from "./tern-agent-worker.js";
 export * from "./worker-sandbox.js";
