@@ -37,6 +37,7 @@ import {
   type CardImage,
   type CompletionReport,
   type DreamRunRecord,
+  type ExecutionModePreset,
   formatAgentRef,
   type HerdrAgentKind,
   type HerdrAgentSelection,
@@ -46,6 +47,7 @@ import {
   type MemoryProvenance,
   MemoryProvenanceSchema,
   type PopupReminderDelivery,
+  type PrivacyTier,
   type ProceduralRecipe,
   type ProjectItem,
   type ProjectItemStatus,
@@ -85,6 +87,7 @@ import {
   truncateMiddle,
 } from "@pa/workers";
 import { CalmGuard } from "./calm-guard.js";
+import type { CascadeDecision, CascadeRouter } from "./cascade-router.js";
 import { PtcNamespaceRegistry } from "./ptc-registry.js";
 import {
   PersistentPtcSessionManager,
@@ -500,6 +503,7 @@ export interface RouterTurnResult {
   systemPrompt: string;
   l0Sha256: string;
   dispatchedTaskIds: string[];
+  cascadeDecision?: CascadeDecision;
 }
 
 export interface CreateReminderInput {
@@ -542,6 +546,8 @@ export interface ThinRouterOptions {
   calmGuard?: CalmGuard;
   /** Optional daily USD spend cap passed to default CalmGuard (falls back to PA_DAILY_BUDGET_USD). */
   dailyBudgetUsd?: number;
+  /** Optional adaptive 4-tier CascadeRouter synced with persisted execution mode. */
+  cascadeRouter?: CascadeRouter;
   /** Optional per-turn tool call cap passed to default CalmGuard (falls back to PA_MAX_TOOL_CALLS_PER_TURN or 20). */
   maxToolCallsPerTurn?: number;
   maxOnlineWritesPerTurn?: number;
@@ -664,12 +670,41 @@ export interface VerifyReceiptWithReworkOptions {
   originalSpec?: WorkerTaskSpec;
 }
 
+export interface WorkerReceiptReviewSummary {
+  accepted: boolean;
+  reason: string;
+  status: "completed" | "failed";
+  deliveredCount: number;
+}
+
 export interface VerifyReceiptWithReworkResult {
   cards: LayeredCard[];
+  review?: WorkerReceiptReviewSummary;
   needsRework: boolean;
   reworkAttempt: number;
   reworkMessageSent: boolean;
   reworkTaskId?: string;
+}
+
+const LOCAL_ONLY_BLOCKED_REPLY =
+  "该请求涉及仅限本地处理的敏感内容，当前本地模型不可用，已按隐私保护策略拦截，未发送到云端模型。请先启动或恢复本地模型后重试。";
+
+function evaluateWorkerReceipt(receipt: WorkerDoneReceipt): {
+  accepted: boolean;
+  reason: string;
+  status: "completed" | "failed";
+} {
+  const summary = receipt.summary.trim();
+  const accepted =
+    receipt.status === "completed" && receipt.verification.passed && summary.length > 0;
+  const reason = accepted
+    ? `Approved: ${summary.slice(0, 160)}`
+    : receipt.status !== "completed"
+      ? `Rejected: receipt status="${receipt.status}"`
+      : !receipt.verification.passed
+        ? `Rejected: verification failed (${receipt.verification.evidence.slice(0, 100)})`
+        : "Rejected: empty receipt summary";
+  return { accepted, reason, status: accepted ? "completed" : "failed" };
 }
 
 const LEARNED_RECIPE_MAX_BYTES = 800;
@@ -2709,6 +2744,7 @@ export class ThinRouter {
   readonly memory: MemoryStore;
   readonly supervisor?: TaskSupervisor;
   readonly calm: CalmGuard;
+  readonly cascadeRouter?: CascadeRouter;
   private readonly backend: RouterModelBackend;
   private readonly reminders?: ReminderController;
   private l0Snapshot: L0CoreResult;
@@ -2774,6 +2810,7 @@ export class ThinRouter {
     this.memory = options.memory;
     this.supervisor = options.supervisor;
     this.reminders = options.reminders;
+    this.cascadeRouter = options.cascadeRouter;
     this.calm =
       options.calmGuard ??
       new CalmGuard({
@@ -4640,16 +4677,73 @@ export class ThinRouter {
   }
 
   /**
+   * Syncs the attached CascadeRouter's execution mode preset from persisted ProjectItemStore state.
+   */
+  syncExecutionMode(): ExecutionModePreset | null {
+    if (!this.cascadeRouter || typeof this.memory.items?.getExecutionMode !== "function") {
+      return null;
+    }
+    const mode = this.memory.items.getExecutionMode();
+    this.cascadeRouter.setMode(mode);
+    return mode;
+  }
+
+  /**
+   * Evaluates adaptive cascade routing after syncing persisted execution mode.
+   */
+  async evaluateCascadeRoute(
+    userMessage: string,
+    opts?: {
+      taintedByLocalOnly?: boolean;
+      hasImages?: boolean;
+      isHeartbeat?: boolean;
+      isRework?: boolean;
+      previousToolCalls?: number;
+      retrievedTiers?: PrivacyTier[];
+    },
+  ): Promise<CascadeDecision | null> {
+    if (!this.cascadeRouter) {
+      return null;
+    }
+    const mode = this.syncExecutionMode();
+    const retrievedTiers: PrivacyTier[] = [...(opts?.retrievedTiers ?? [])];
+    if (opts?.taintedByLocalOnly && !retrievedTiers.includes("local_only_sensitive")) {
+      retrievedTiers.push("local_only_sensitive");
+    }
+    return this.cascadeRouter.decide({
+      userMessage,
+      ...(mode ? { mode } : {}),
+      ...(opts?.hasImages ? { hasImages: true } : {}),
+      ...(opts?.isHeartbeat ? { isHeartbeat: true } : {}),
+      ...(opts?.isRework ? { isRework: true } : {}),
+      ...(opts?.previousToolCalls !== undefined
+        ? { previousToolCalls: opts.previousToolCalls }
+        : {}),
+      ...(retrievedTiers.length > 0 ? { retrievedTiers } : {}),
+    });
+  }
+
+  /**
    * Handles a user message via Fast Triage or worker dispatch.
    * Serializes overlapping turns so per-turn state is never clobbered.
    */
   handleMessage(
     userMessage: string,
-    options?: { images?: RouterImageAttachment[] },
+    options?: {
+      images?: RouterImageAttachment[];
+      taintedByLocalOnly?: boolean;
+      retrievedTiers?: PrivacyTier[];
+    },
   ): Promise<RouterTurnResult> {
-    const next = this.turnQueue.then(() =>
-      this.runSerializedTurn(userMessage, options?.images ? { images: options.images } : undefined),
-    );
+    const turnOpts =
+      options?.images || options?.taintedByLocalOnly || options?.retrievedTiers
+        ? {
+            ...(options.images ? { images: options.images } : {}),
+            ...(options.taintedByLocalOnly ? { taintedByLocalOnly: true } : {}),
+            ...(options.retrievedTiers ? { retrievedTiers: options.retrievedTiers } : {}),
+          }
+        : undefined;
+    const next = this.turnQueue.then(() => this.runSerializedTurn(userMessage, turnOpts));
     this.turnQueue = next.catch(() => {});
     return next;
   }
@@ -4757,6 +4851,8 @@ export class ThinRouter {
       promptSummary?: string;
       images?: RouterImageAttachment[];
       workerUpdates?: WorkerCompletionUpdate[];
+      taintedByLocalOnly?: boolean;
+      retrievedTiers?: PrivacyTier[];
     },
   ): Promise<RouterTurnResult> {
     const mode = options?.mode ?? "user";
@@ -4871,21 +4967,155 @@ export class ThinRouter {
 
     const modelUserMessage = messageSections.join("\n");
 
+    const cascadeMode = this.cascadeRouter ? this.syncExecutionMode() : null;
+    const cascadeDecision = this.cascadeRouter
+      ? await this.evaluateCascadeRoute(userMessage, {
+          taintedByLocalOnly: options?.taintedByLocalOnly,
+          hasImages: Boolean(images && images.length > 0),
+          isHeartbeat: operation === "heartbeat",
+          retrievedTiers: options?.retrievedTiers,
+        })
+      : null;
+    const cascadeModeLabel = cascadeMode ?? this.cascadeRouter?.getMode() ?? "balanced";
+    const cascadeReasonSuffix = cascadeDecision
+      ? `|cascade=${cascadeDecision.tier},mode=${cascadeModeLabel}`
+      : "";
+
+    const buildBlockedTurnResult = (
+      decision: CascadeDecision,
+      reasonDetail: string,
+    ): RouterTurnResult => {
+      const blockedAt = new Date().toISOString();
+      const blockedLatencyMs = Date.now() - startedAt;
+      const blockedCard = LayeredCardSchema.parse({
+        id: randomUUID(),
+        kind: "dialogue",
+        title: "Router Reply",
+        body: LOCAL_ONLY_BLOCKED_REPLY,
+        provenance: [],
+        createdAt: blockedAt,
+      });
+      this.emitCard(blockedCard);
+      this.recordTurnTelemetrySpan({
+        traceId,
+        operation,
+        status: "ok",
+        latencyMs: blockedLatencyMs,
+        promptPrefixSha256,
+        createdAt: blockedAt,
+        meta: {
+          mode,
+          cascadeTier: decision.tier,
+          executionMode: cascadeModeLabel,
+          privacyBlocked: true,
+        },
+      });
+      this.memory.routing.record({
+        sessionId: this.sessionId,
+        channel: this.channel,
+        promptSummary: options?.promptSummary ?? userMessage,
+        routeType: "fast_triage",
+        ...(isWorkerCallback ? { taskId: options?.primaryTaskId } : {}),
+        reason: reasonDetail,
+        outcome: "blocked",
+        latencyMs: blockedLatencyMs,
+      });
+      return {
+        reply: LOCAL_ONLY_BLOCKED_REPLY,
+        cards: [blockedCard],
+        systemPromptPrefix,
+        systemPrompt,
+        l0Sha256: this.l0Snapshot.sha256,
+        dispatchedTaskIds: [],
+        cascadeDecision: decision,
+      };
+    };
+
+    if (cascadeDecision?.tier === "blocked_local_unavailable") {
+      try {
+        return buildBlockedTurnResult(
+          cascadeDecision,
+          `privacy_blocked${cascadeReasonSuffix}:${cascadeDecision.reasons.join(",")}`,
+        );
+      } finally {
+        if (isWorkerCallback && options?.consumedTaskIds && options.consumedTaskIds.length > 0) {
+          this.consumePendingWorkerUpdates(options.consumedTaskIds);
+        }
+        this.activeTurnCount -= 1;
+      }
+    }
+
     let response: RouterModelResponse;
+    let cascadeLocalFallback = false;
     try {
       this.inWorkerCallback = isWorkerCallback;
-      response = await this.backend.runTurn({
-        userMessage: modelUserMessage,
-        systemPrompt,
-        systemPromptPrefix,
-        l0: this.l0Snapshot,
-        zoneB,
-        tools,
-        ...(isWorkerCallback ? { registeredTools: allTools } : {}),
-        ...(images ? { images } : {}),
-        memory: this.memory,
-        supervisor: this.supervisor,
-      });
+      const localProvider = this.cascadeRouter?.localProvider ?? null;
+      if (!isWorkerCallback && cascadeDecision?.tier === "local_mlx" && localProvider) {
+        try {
+          const localResult = await localProvider.completeText({
+            system: systemPrompt,
+            prompt: modelUserMessage,
+          });
+          response = {
+            text: localResult.text,
+            provider: "local_mlx",
+            telemetry: {
+              durationMs: localResult.latencyMs,
+              model: localResult.model,
+              ...(localResult.inputTokens !== undefined
+                ? { inputTokens: localResult.inputTokens }
+                : {}),
+              ...(localResult.outputTokens !== undefined
+                ? { outputTokens: localResult.outputTokens }
+                : {}),
+              promptPrefixSha256,
+              costUsd: 0,
+            },
+          };
+        } catch (localErr) {
+          if (cascadeDecision.reasons.includes("local_only_memory_taint")) {
+            return buildBlockedTurnResult(
+              {
+                ...cascadeDecision,
+                tier: "blocked_local_unavailable",
+                modelId: "",
+                localAvailable: false,
+                blocked: true,
+                reasons: [...cascadeDecision.reasons, "local_execution_failed_blocked"],
+              },
+              `privacy_blocked|cascade=blocked_local_unavailable,mode=${cascadeModeLabel}:local_error`,
+            );
+          }
+          console.warn(
+            `[router] Local MLX turn failed, falling back to cloud backend: ${formatSafeErrorReason(localErr)}`,
+          );
+          cascadeLocalFallback = true;
+          response = await this.backend.runTurn({
+            userMessage: modelUserMessage,
+            systemPrompt,
+            systemPromptPrefix,
+            l0: this.l0Snapshot,
+            zoneB,
+            tools,
+            ...(images ? { images } : {}),
+            memory: this.memory,
+            supervisor: this.supervisor,
+          });
+        }
+      } else {
+        response = await this.backend.runTurn({
+          userMessage: modelUserMessage,
+          systemPrompt,
+          systemPromptPrefix,
+          l0: this.l0Snapshot,
+          zoneB,
+          tools,
+          ...(isWorkerCallback ? { registeredTools: allTools } : {}),
+          ...(images ? { images } : {}),
+          memory: this.memory,
+          supervisor: this.supervisor,
+        });
+      }
     } catch (err) {
       const turnLatencyMs = Date.now() - startedAt;
       this.recordTurnTelemetrySpan({
@@ -4986,7 +5216,7 @@ export class ThinRouter {
     this.recordTurnTelemetrySpan({
       traceId,
       operation,
-      status: budgetBlocked ? "budget_blocked" : "ok",
+      status: budgetBlocked ? "budget_blocked" : cascadeLocalFallback ? "fallback" : "ok",
       latencyMs,
       promptPrefixSha256,
       provider: response.provider,
@@ -4995,6 +5225,9 @@ export class ThinRouter {
       meta: {
         mode,
         toolCalls: this.turnToolCalls,
+        ...(cascadeDecision
+          ? { cascadeTier: cascadeDecision.tier, executionMode: cascadeModeLabel }
+          : {}),
         ...(isWorkerCallback && options?.primaryTaskId ? { taskId: options.primaryTaskId } : {}),
         ...(prefetchedProvenance.length > 0 ? { prefetchedRefs: prefetchedProvenance.length } : {}),
       },
@@ -5049,7 +5282,7 @@ export class ThinRouter {
           promptSummary: options?.promptSummary ?? userMessage,
           routeType: "fast_triage",
           taskId: options?.primaryTaskId,
-          reason: "worker_completion_callback",
+          reason: `worker_completion_callback${cascadeReasonSuffix}`,
           outcome: "completed",
           latencyMs,
         });
@@ -5060,18 +5293,19 @@ export class ThinRouter {
             : this.turnUsedMemoryRecall
               ? "memory_recall"
               : "fast_triage";
+        const baseReason =
+          routeType === "worker_dispatch"
+            ? "worker_dispatch_turn"
+            : routeType === "memory_recall"
+              ? "memory_recall_turn"
+              : "fast_triage_reply";
         this.memory.routing.record({
           sessionId: this.sessionId,
           channel: this.channel,
           promptSummary: userMessage,
           routeType,
           taskId: dispatchedTaskIds[0],
-          reason:
-            routeType === "worker_dispatch"
-              ? "worker_dispatch_turn"
-              : routeType === "memory_recall"
-                ? "memory_recall_turn"
-                : "fast_triage_reply",
+          reason: `${baseReason}${cascadeReasonSuffix}${cascadeLocalFallback ? ",local_fallback" : ""}`,
           outcome: "completed",
           latencyMs,
         });
@@ -5083,6 +5317,7 @@ export class ThinRouter {
           this.memory.routing.updateOutcome(recId, {
             outcome: existing.outcome,
             latencyMs,
+            ...(cascadeReasonSuffix ? { reason: `${existing.reason}${cascadeReasonSuffix}` } : {}),
           });
         }
       }
@@ -5095,6 +5330,7 @@ export class ThinRouter {
       systemPrompt,
       l0Sha256: this.l0Snapshot.sha256,
       dispatchedTaskIds,
+      ...(cascadeDecision ? { cascadeDecision } : {}),
     };
   }
 
@@ -5509,19 +5745,10 @@ export class ThinRouter {
     goal: string,
     receipt: WorkerDoneReceipt,
     itemSlug?: string,
-  ): { accepted: boolean; reason: string; status: "completed" | "failed"; deliveredCount: number } {
+  ): WorkerReceiptReviewSummary {
     this.supervisor?.markTaskReviewing?.(taskId, `Reviewing receipt for: ${goal.slice(0, 80)}`);
 
-    const summary = receipt.summary.trim();
-    const accepted =
-      receipt.status === "completed" && receipt.verification.passed && summary.length > 0;
-    const reason = accepted
-      ? `Approved: ${summary.slice(0, 160)}`
-      : receipt.status !== "completed"
-        ? `Rejected: receipt status="${receipt.status}"`
-        : !receipt.verification.passed
-          ? `Rejected: verification failed (${receipt.verification.evidence.slice(0, 100)})`
-          : "Rejected: empty receipt summary";
+    const { accepted, reason, status: finalStatus } = evaluateWorkerReceipt(receipt);
 
     let deliveredCount = 0;
     if (accepted && itemSlug) {
@@ -5536,12 +5763,11 @@ export class ThinRouter {
           deliveredCount += 1;
         }
         const dateTag = new Date().toISOString().slice(0, 10);
-        const note = `- [${dateTag}] (${taskId}) ${summary.replace(/\s+/g, " ").slice(0, 180)}`;
+        const note = `- [${dateTag}] (${taskId}) ${receipt.summary.trim().replace(/\s+/g, " ").slice(0, 180)}`;
         this.memory.items.updateContext(item.slug, note, { append: true });
       }
     }
 
-    const finalStatus: "completed" | "failed" = accepted ? "completed" : "failed";
     this.supervisor?.finishTaskReview?.(taskId, finalStatus, reason);
     return { accepted, reason, status: finalStatus, deliveredCount };
   }
@@ -5722,8 +5948,32 @@ export class ThinRouter {
     const cards = this.verifyReceipt(receipt);
     const rootTaskId = this.reworkRootByTaskId.get(receipt.taskId) ?? receipt.taskId;
     const previous = this.reworkAttempts.get(rootTaskId) ?? 0;
+    const nextAttempt = previous + 1;
+    const itemSlug =
+      opts?.originalSpec?.itemSlug ??
+      (typeof opts?.originalSpec?.metadata?.itemSlug === "string"
+        ? opts.originalSpec.metadata.itemSlug.trim() || undefined
+        : undefined);
+    const reviewGoal = opts?.originalSpec?.goal ?? receipt.summary;
+    const taskBeforeReview = this.supervisor?.getTask?.(receipt.taskId);
+    const isTerminal =
+      taskBeforeReview !== undefined && TERMINAL_TASK_STATUSES.has(taskBeforeReview.status);
+    const isLiveTask = taskBeforeReview !== undefined && !isTerminal;
+    const preview = evaluateWorkerReceipt(receipt);
+    const willSteerLiveTask =
+      !preview.accepted && isLiveTask && nextAttempt <= maxAutoReworks && Boolean(this.supervisor);
 
-    if (receipt.verification.passed) {
+    let review: WorkerReceiptReviewSummary;
+    if (willSteerLiveTask) {
+      // Defer markTaskReviewing/finishTaskReview while steering a live task:
+      // TaskSupervisor.sendMessage only dispatches steeringHandler for running/queued/blocked
+      // and rejects terminal statuses like "failed".
+      review = { ...preview, deliveredCount: 0 };
+    } else {
+      review = this.reviewWorkerReceipt(receipt.taskId, reviewGoal, receipt, itemSlug);
+    }
+
+    if (review.accepted) {
       this.memory.routing.updateByTaskId(receipt.taskId, {
         outcome: "completed",
         workerKind: receipt.workerKind,
@@ -5737,19 +5987,19 @@ export class ThinRouter {
       this.calm.recordWorkerOutcome(circuitKey, "completed", undefined, receipt.taskId);
       return {
         cards,
+        review,
         needsRework: false,
         reworkAttempt: previous,
         reworkMessageSent: false,
       };
     }
 
-    const nextAttempt = previous + 1;
     if (nextAttempt <= maxAutoReworks && this.supervisor) {
       this.reworkAttempts.set(rootTaskId, nextAttempt);
       this.memory.routing.updateByTaskId(receipt.taskId, {
         outcome: "reworked",
         workerKind: receipt.workerKind,
-        reason: `Rework attempt ${nextAttempt}/${maxAutoReworks}: ${receipt.verification.evidence.slice(0, 80)}`,
+        reason: `Rework attempt ${nextAttempt}/${maxAutoReworks}: ${(receipt.verification.evidence || review.reason).slice(0, 80)}`,
       });
       const goalLine = opts?.originalSpec?.goal ? `\nGoal: ${opts.originalSpec.goal}` : "";
       const nextLine =
@@ -5757,12 +6007,8 @@ export class ThinRouter {
       const reworkMessage = [
         `Rework required for task ${receipt.taskId} (attempt ${nextAttempt}/${maxAutoReworks}).`,
         `Summary: ${receipt.summary}`,
-        `Failed verification: ${receipt.verification.evidence}${goalLine}${nextLine}`,
+        `Failed verification: ${receipt.verification.evidence || review.reason}${goalLine}${nextLine}`,
       ].join("\n");
-
-      const currentTask = this.supervisor.getTask(receipt.taskId);
-      const isTerminal =
-        currentTask !== undefined && TERMINAL_TASK_STATUSES.has(currentTask.status);
 
       let reworkMessageSent = false;
       let reworkTaskId: string | undefined;
@@ -5794,6 +6040,7 @@ export class ThinRouter {
             ...originalSpec,
             taskId: nextTaskId,
             instructions: `${originalSpec.instructions}\n\n${reworkMessage}`,
+            ...(itemSlug !== undefined ? { itemSlug } : {}),
             ...(rawTopLevelKey !== undefined
               ? { idempotencyKey: `${rawTopLevelKey}:rework:${nextAttempt}` }
               : {}),
@@ -5848,6 +6095,7 @@ export class ThinRouter {
 
       return {
         cards,
+        review,
         needsRework: true,
         reworkAttempt: nextAttempt,
         reworkMessageSent,
@@ -5858,7 +6106,7 @@ export class ThinRouter {
     this.memory.routing.updateByTaskId(receipt.taskId, {
       outcome: "failed",
       workerKind: receipt.workerKind,
-      reason: receipt.verification.evidence.slice(0, 120),
+      reason: (receipt.verification.evidence || review.reason).slice(0, 120),
     });
     const circuitKey = this.resolveHerdrCircuitKey(
       receipt.workerKind,
@@ -5870,6 +6118,7 @@ export class ThinRouter {
 
     return {
       cards,
+      review,
       needsRework: false,
       reworkAttempt: previous,
       reworkMessageSent: false,

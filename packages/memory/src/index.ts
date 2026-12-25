@@ -139,16 +139,24 @@ export class MemoryStore {
       localEmbeddingProvider: inferredLocalProvider,
     });
     this.routing = new RoutingRecordStore(this.db);
-    this.dream = new DreamConsolidator(this.db, this.l1, this.l2, this.l3, this.routing);
+    const itemsDir =
+      options.itemsDir ??
+      (options.dbPath !== ":memory:" ? join(dirname(options.dbPath), "items") : undefined);
+    this.items = new ProjectItemStore(this.db, { itemsDir });
+    this.dream = new DreamConsolidator(
+      this.db,
+      this.l1,
+      this.l2,
+      this.l3,
+      this.routing,
+      this.items,
+      this.vault,
+    );
     this.obelisk = new ObeliskAdapter(this.l3, options.obelisk);
     this.graph = new L1ContextGraph(this.db);
     this.evals = new EvalFlywheel(this.db);
     this.digestQueue = new DigestQueue(this.db);
     this.recipes = new ProceduralRecipeStore(this.db);
-    const itemsDir =
-      options.itemsDir ??
-      (options.dbPath !== ":memory:" ? join(dirname(options.dbPath), "items") : undefined);
-    this.items = new ProjectItemStore(this.db, { itemsDir });
     this.skills = new CrystallizedSkillStore(this.db);
     this.drafts = new StagedDraftStore(this.db);
     this.activity = new ActivityLedger(this.db);

@@ -16,6 +16,7 @@ export interface CascadeInput {
   isRework?: boolean;
   previousToolCalls?: number;
   retrievedTiers?: PrivacyTier[];
+  hasImages?: boolean;
   mode?: ExecutionModePreset;
 }
 
@@ -213,13 +214,17 @@ export class CascadeRouter {
     const effectiveThreshold =
       input.mode !== undefined ? EXECUTION_MODE_THRESHOLDS[input.mode] : this.escalateThreshold;
 
+    if (input.hasImages) {
+      reasons.push("has_images");
+    }
+
     const isShortPiiTurn =
       scored.hasPii &&
       !input.isRework &&
       scored.score < effectiveThreshold &&
       (input.userMessage ?? "").trim().length <= PII_SHORT_MAX_CHARS;
 
-    if (input.isHeartbeat || isShortPiiTurn) {
+    if (!input.hasImages && (input.isHeartbeat || isShortPiiTurn)) {
       if (localAvailable) {
         return {
           tier: "local_mlx",

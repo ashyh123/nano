@@ -4,6 +4,8 @@ import type { AddressInfo } from "node:net";
 import {
   type AutonomyLevel,
   AutonomyLevelSchema,
+  type ExecutionModePreset,
+  ExecutionModePresetSchema,
   type PrivacyTier,
   PrivacyTierSchema,
   type QqWebhookPayload,
@@ -61,6 +63,10 @@ const MissionAutonomyBodySchema = z.object({
 
 const MissionMuteBodySchema = z.object({
   minutes: z.number().finite().min(0).max(MAX_MUTE_MINUTES),
+});
+
+const MissionModeBodySchema = z.object({
+  mode: ExecutionModePresetSchema,
 });
 
 export function isLoopbackAddress(remoteAddress: string | undefined): boolean {
@@ -158,6 +164,7 @@ export interface SednaWebhookServerOptions {
   missionToken?: string;
   getMissionSnapshot?: () => Promise<Record<string, unknown>> | Record<string, unknown>;
   onSetAutonomy?: (capability: string, level: AutonomyLevel) => Promise<void> | void;
+  onSetExecutionMode?: (mode: ExecutionModePreset) => Promise<void> | void;
   onSetMute?: (
     minutes: number,
   ) => Promise<{ muteUntil: string | null }> | { muteUntil: string | null };
@@ -259,6 +266,7 @@ export class SednaWebhookServer {
   private readonly missionToken?: string;
   private readonly getMissionSnapshot?: SednaWebhookServerOptions["getMissionSnapshot"];
   private readonly onSetAutonomy?: SednaWebhookServerOptions["onSetAutonomy"];
+  private readonly onSetExecutionMode?: SednaWebhookServerOptions["onSetExecutionMode"];
   private readonly onSetMute?: SednaWebhookServerOptions["onSetMute"];
   private readonly onQuickCapture?: SednaWebhookServerOptions["onQuickCapture"];
   private readonly missionSubscribe?: SednaWebhookServerOptions["missionSubscribe"];
@@ -287,6 +295,7 @@ export class SednaWebhookServer {
     this.missionToken = rawMissionToken?.trim() ? rawMissionToken.trim() : undefined;
     this.getMissionSnapshot = options.getMissionSnapshot;
     this.onSetAutonomy = options.onSetAutonomy;
+    this.onSetExecutionMode = options.onSetExecutionMode;
     this.onSetMute = options.onSetMute;
     this.onQuickCapture = options.onQuickCapture;
     this.missionSubscribe = options.missionSubscribe;
@@ -361,6 +370,11 @@ export class SednaWebhookServer {
 
         if (method === "POST" && pathname === `${MISSION_API_PREFIX}/autonomy`) {
           await this.handleMissionAutonomy(req, res);
+          return;
+        }
+
+        if (method === "POST" && pathname === `${MISSION_API_PREFIX}/mode`) {
+          await this.handleMissionMode(req, res);
           return;
         }
 
@@ -543,6 +557,34 @@ export class SednaWebhookServer {
     }
 
     sendJson(res, 200, { ok: true, capability, level });
+  }
+
+  private async handleMissionMode(
+    req: http.IncomingMessage,
+    res: http.ServerResponse,
+  ): Promise<void> {
+    const rawBody = await readRawBody(req, this.maxBodyBytes);
+    const parsedJson = parseJsonBody(rawBody);
+    if (!parsedJson.ok) {
+      sendJson(res, 400, { error: "Malformed JSON" });
+      return;
+    }
+
+    const bodyResult = MissionModeBodySchema.safeParse(parsedJson.value);
+    if (!bodyResult.success) {
+      sendJson(res, 400, {
+        error: "Invalid execution mode payload",
+        issues: bodyResult.error.issues,
+      });
+      return;
+    }
+
+    const { mode } = bodyResult.data;
+    if (this.onSetExecutionMode) {
+      await this.onSetExecutionMode(mode);
+    }
+
+    sendJson(res, 200, { ok: true, mode });
   }
 
   private async handleMissionMute(

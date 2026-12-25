@@ -43,6 +43,15 @@ export interface VaultSearchResult {
   usedFallbackLike: boolean;
 }
 
+export interface VaultItemHighlight {
+  id: string;
+  domain: VaultDomain;
+  title: string;
+  excerpt: string;
+  privacyTier: PrivacyTier;
+  occurredAt: string;
+}
+
 export type VaultReadResult =
   | {
       found: true;
@@ -865,6 +874,63 @@ export class L3PersonalVault {
       totalBytes: fullBuf.byteLength,
       truncated: offset + maxBytes < fullBuf.byteLength,
     };
+  }
+
+  /**
+   * Lists recent non-deleted, non-expired items strictly bounded by `maxPrivacyTier`
+   * (defaults to `personal_cloud_ok`, excluding `local_only_sensitive` and `never_ingest`).
+   */
+  listRecentHighlights(options?: {
+    maxPrivacyTier?: PrivacyTier;
+    limit?: number;
+    excerptMaxBytes?: number;
+    now?: Date;
+  }): VaultItemHighlight[] {
+    const maxTier: PrivacyTier = options?.maxPrivacyTier ?? "personal_cloud_ok";
+    const limit = Math.min(50, Math.max(1, options?.limit ?? 10));
+    const excerptMaxBytes = Math.min(1000, Math.max(32, options?.excerptMaxBytes ?? 300));
+    const nowIso = (options?.now ?? new Date()).toISOString();
+    const allowedTiers = allowedTiersUpTo(maxTier);
+    if (allowedTiers.length === 0) {
+      return [];
+    }
+
+    const tierPlaceholders = allowedTiers.map(() => "?").join(", ");
+    const rows = this.db
+      .prepare(
+        `SELECT id, domain, title, raw_text, privacy_tier, occurred_at
+         FROM l3_vault_items
+         WHERE deleted_at IS NULL
+           AND (expires_at IS NULL OR expires_at > ?)
+           AND privacy_tier IN (${tierPlaceholders})
+         ORDER BY occurred_at DESC, ingested_at DESC, id ASC
+         LIMIT ?`,
+      )
+      .all(nowIso, ...allowedTiers, limit) as Array<{
+      id: string;
+      domain: string;
+      title: string;
+      raw_text: string;
+      privacy_tier: string;
+      occurred_at: string;
+    }>;
+
+    const highlights: VaultItemHighlight[] = [];
+    for (const row of rows) {
+      const tier = row.privacy_tier as PrivacyTier;
+      if (!isPrivacyTierAllowed(tier, maxTier) || tier === "never_ingest") {
+        continue;
+      }
+      highlights.push({
+        id: row.id,
+        domain: row.domain as VaultDomain,
+        title: row.title,
+        excerpt: truncateUtf8(row.raw_text.replace(/\s+/g, " ").trim(), excerptMaxBytes),
+        privacyTier: tier,
+        occurredAt: row.occurred_at,
+      });
+    }
+    return highlights;
   }
 
   getStats(): VaultStats {

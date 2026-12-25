@@ -15,6 +15,7 @@ import {
 } from "@pa/protocol";
 import { ZodError } from "zod";
 import type { Database } from "./db.js";
+import { evaluateDreamPatchShadow } from "./dream-eval.js";
 import {
   type L1RightBrain,
   MemoryWriteBoundError,
@@ -23,6 +24,8 @@ import {
 } from "./l1-right-brain.js";
 import type { L2Compaction } from "./l2-compaction.js";
 import type { L3Ledger, L3Session } from "./l3-ledger.js";
+import type { L3PersonalVault } from "./l3-vault.js";
+import type { ProjectItemStore } from "./project-items.js";
 import { RoutingRecordStore } from "./routing-records.js";
 import {
   assertSafeDreamPatch,
@@ -59,6 +62,20 @@ export function formatLocalDate(date: Date): string {
   return `${year}-${month}-${day}`;
 }
 
+export interface DreamProjectItemSummary {
+  slug: string;
+  title: string;
+  status: string;
+  contextExcerpt: string;
+}
+
+export interface DreamVaultHighlight {
+  domain: string;
+  title: string;
+  excerpt: string;
+  privacyTier: "public" | "personal_cloud_ok";
+}
+
 export interface DreamInputBundle {
   runDate: string;
   sessions: L3Session[];
@@ -67,6 +84,8 @@ export interface DreamInputBundle {
   currentTopics: TopicEntry[];
   latestRecap: L2RollingRecap | null;
   routingRecords?: RoutingRecord[];
+  projectItems?: DreamProjectItemSummary[];
+  vaultHighlights?: DreamVaultHighlight[];
 }
 
 export type DreamPatchGenerator = (input: DreamInputBundle) => Promise<DreamPatch>;
@@ -77,6 +96,10 @@ export interface DreamRunOptions {
   now?: Date;
   runDateOverride?: string;
   externalSessions?: L3Session[];
+  shadowEval?: {
+    enabled?: boolean;
+    maxAllowedRegressions?: number;
+  };
   generator: DreamPatchGenerator;
 }
 
@@ -224,8 +247,61 @@ export class DreamConsolidator {
     private readonly l2: L2Compaction,
     _l3?: L3Ledger,
     routing?: RoutingRecordStore,
+    private readonly items?: ProjectItemStore,
+    private readonly vault?: L3PersonalVault,
   ) {
     this.routing = routing ?? new RoutingRecordStore(db);
+  }
+
+  private collectActiveProjectItems(): DreamProjectItemSummary[] {
+    if (!this.items) {
+      return [];
+    }
+    const inProgress = this.items.listItems({ status: "in_progress", limit: 10 });
+    const todo = this.items.listItems({ status: "todo", limit: 10 });
+    const merged = [...inProgress, ...todo]
+      .sort((a, b) => {
+        if (a.updatedAt !== b.updatedAt) {
+          return a.updatedAt > b.updatedAt ? -1 : 1;
+        }
+        return a.slug < b.slug ? -1 : a.slug > b.slug ? 1 : 0;
+      })
+      .slice(0, 10);
+    return merged.map((item) => ({
+      slug: item.slug,
+      title: item.title,
+      status: item.status,
+      contextExcerpt: truncateUtf8(item.contextMd.trim(), 400),
+    }));
+  }
+
+  private collectSafeVaultHighlights(now: Date): DreamVaultHighlight[] {
+    if (!this.vault) {
+      return [];
+    }
+    const raw = this.vault.listRecentHighlights({
+      maxPrivacyTier: "personal_cloud_ok",
+      limit: 10,
+      excerptMaxBytes: 300,
+      now,
+    });
+    const safe: DreamVaultHighlight[] = [];
+    for (const item of raw) {
+      // Defensive hard boundary: never forward local_only_sensitive or never_ingest into DreamInputBundle.
+      if (item.privacyTier !== "public" && item.privacyTier !== "personal_cloud_ok") {
+        continue;
+      }
+      safe.push({
+        domain: item.domain,
+        title: item.title,
+        excerpt: truncateUtf8(item.excerpt, 300),
+        privacyTier: item.privacyTier,
+      });
+      if (safe.length >= 10) {
+        break;
+      }
+    }
+    return safe;
   }
 
   private getLastCompletedFinishedAt(): string | null {
@@ -474,6 +550,8 @@ export class DreamConsolidator {
     const routingRecords = lastFinishedAt
       ? this.routing.listSince(lastFinishedAt, 50)
       : this.routing.listRecent(50);
+    const projectItems = this.items ? this.collectActiveProjectItems() : undefined;
+    const vaultHighlights = this.vault ? this.collectSafeVaultHighlights(now) : undefined;
 
     const finishedAt = options.now ? options.now.toISOString() : new Date().toISOString();
     let validatedPatch: DreamPatch;
@@ -486,6 +564,8 @@ export class DreamConsolidator {
         currentTopics,
         latestRecap,
         routingRecords,
+        ...(projectItems !== undefined ? { projectItems } : {}),
+        ...(vaultHighlights !== undefined ? { vaultHighlights } : {}),
       });
       const parsedPatch = DreamPatchSchema.parse(rawPatch);
       const slotValueMaxBytes = Math.min(
@@ -516,6 +596,25 @@ export class DreamConsolidator {
         startedAt,
         finishedAt,
       });
+    }
+
+    if (options.shadowEval?.enabled !== false) {
+      const evalResult = evaluateDreamPatchShadow(this.db, this.l1, validatedPatch, {
+        maxAllowedRegressions: options.shadowEval?.maxAllowedRegressions ?? 0,
+      });
+      if (!evalResult.passed) {
+        return this.recordTerminalRun({
+          id: runId,
+          runDate,
+          triggerMode: options.triggerMode,
+          status: "rejected",
+          watermarkSessionId: prevSessionId,
+          watermarkNarrativeAt: prevNarrativeAt,
+          error: `shadow_eval_regression: ${evalResult.reason} (${evalResult.regressionCount} regressions)`,
+          startedAt,
+          finishedAt,
+        });
+      }
     }
 
     let nextLocalSession: L3Session | undefined;

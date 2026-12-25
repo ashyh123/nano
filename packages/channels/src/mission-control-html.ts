@@ -450,6 +450,123 @@ export function renderMissionControlHtml(): string {
       color: var(--green);
     }
 
+    .dial-btn[aria-pressed="true"].mode-fast {
+      background: var(--accent-soft);
+      color: var(--accent);
+    }
+
+    .dial-btn[aria-pressed="true"].mode-balanced {
+      background: var(--amber-soft);
+      color: var(--amber);
+    }
+
+    .dial-btn[aria-pressed="true"].mode-ultimate {
+      background: var(--green-soft);
+      color: var(--green);
+    }
+
+    .mode-switcher {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .mode-label {
+      color: var(--text-muted);
+      font-size: 11.5px;
+      font-weight: 550;
+    }
+
+    .badge.todo {
+      color: var(--text-muted);
+      background: rgba(139, 152, 173, 0.14);
+    }
+
+    .badge.in_progress {
+      color: var(--accent);
+      background: var(--accent-soft);
+      border-color: rgba(56, 189, 248, 0.35);
+    }
+
+    .badge.archived {
+      color: var(--text-muted);
+      background: rgba(139, 152, 173, 0.08);
+    }
+
+    .badge.fail-closed {
+      color: var(--rose);
+      background: var(--rose-soft);
+      border-color: rgba(251, 113, 133, 0.42);
+    }
+
+    .badge.cloud-ok {
+      color: var(--green);
+      background: var(--green-soft);
+      border-color: rgba(52, 211, 153, 0.35);
+    }
+
+    .chip-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      align-items: center;
+    }
+
+    .metric-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+      align-items: center;
+      color: var(--text-muted);
+      font-size: 12px;
+      font-variant-numeric: tabular-nums;
+    }
+
+    .section-subhead {
+      font-size: 11px;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      color: var(--text-muted);
+      margin-top: 4px;
+    }
+
+    .artifact-list {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      margin-top: 2px;
+    }
+
+    .artifact-line {
+      font-size: 12px;
+      color: #cbd5e1;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 4px 8px;
+      overflow-wrap: anywhere;
+    }
+
+    .meter-track {
+      width: 100%;
+      height: 5px;
+      border-radius: 999px;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      overflow: hidden;
+    }
+
+    .meter-fill {
+      height: 100%;
+      background: var(--accent);
+      border-radius: 999px;
+    }
+
+    .meter-fill.warn {
+      background: var(--amber);
+    }
+
     .empty {
       color: var(--text-muted);
       font-size: 13px;
@@ -485,6 +602,14 @@ export function renderMissionControlHtml(): string {
         </div>
       </div>
       <div class="topbar-controls">
+        <div class="mode-switcher">
+          <span class="mode-label">Mode</span>
+          <div id="mode-group" class="dial-group" role="group" aria-label="Execution mode">
+            <button type="button" class="dial-btn mode-fast" data-mode="fast" aria-pressed="false">fast</button>
+            <button type="button" class="dial-btn mode-balanced" data-mode="balanced" aria-pressed="false">balanced</button>
+            <button type="button" class="dial-btn mode-ultimate" data-mode="ultimate" aria-pressed="false">ultimate</button>
+          </div>
+        </div>
         <span id="conn-pill" class="pill">
           <span class="pill-dot" aria-hidden="true"></span>
           <span id="conn-label">Connecting…</span>
@@ -549,6 +674,40 @@ export function renderMissionControlHtml(): string {
         </div>
       </section>
 
+      <section class="panel" aria-labelledby="items-heading">
+        <div class="panel-header">
+          <h2 id="items-heading" class="panel-title">Project Items</h2>
+          <span id="items-count" class="panel-meta">0 items</span>
+        </div>
+        <div class="panel-body">
+          <div id="items-list" class="list">
+            <div class="empty">No project items yet.</div>
+          </div>
+        </div>
+      </section>
+
+      <section class="panel" aria-labelledby="vault-heading">
+        <div class="panel-header">
+          <h2 id="vault-heading" class="panel-title">Personal Vault (Local-First)</h2>
+          <span id="vault-summary" class="panel-meta">0 items · 0 chunks · 0 B</span>
+        </div>
+        <div class="panel-body">
+          <div class="section-subhead">Privacy Tiers</div>
+          <div id="vault-tiers" class="chip-row">
+            <span class="badge fail-closed">local_only_sensitive: 0 (fail-closed)</span>
+            <span class="badge cloud-ok">personal_cloud_ok: 0</span>
+          </div>
+          <div class="section-subhead">By Domain</div>
+          <div id="vault-domains" class="chip-row">
+            <div class="empty" style="width:100%">No vault domains indexed yet.</div>
+          </div>
+          <div class="section-subhead">Sources (aggregate-only metadata)</div>
+          <div id="vault-sources" class="list">
+            <div class="empty">No vault sources synced yet.</div>
+          </div>
+        </div>
+      </section>
+
       <section class="panel" aria-labelledby="autonomy-heading">
         <div class="panel-header">
           <h2 id="autonomy-heading" class="panel-title">Autonomy Dials</h2>
@@ -585,6 +744,8 @@ export function renderMissionControlHtml(): string {
       "use strict";
 
       const LEVELS = ["watch", "assist", "autonomous"];
+      const MODES = ["fast", "balanced", "ultimate"];
+      const MAX_ITEM_CONTEXT_BYTES = 2048;
       const FALLBACK_POLL_MS = 10000;
 
       let latestSnapshot = null;
@@ -594,6 +755,7 @@ export function renderMissionControlHtml(): string {
       const els = {
         connPill: document.getElementById("conn-pill"),
         connLabel: document.getElementById("conn-label"),
+        modeGroup: document.getElementById("mode-group"),
         muteStatus: document.getElementById("mute-status"),
         muteBtn: document.getElementById("mute-btn"),
         refreshBtn: document.getElementById("refresh-btn"),
@@ -608,6 +770,12 @@ export function renderMissionControlHtml(): string {
         tasksList: document.getElementById("tasks-list"),
         draftsCount: document.getElementById("drafts-count"),
         draftsList: document.getElementById("drafts-list"),
+        itemsCount: document.getElementById("items-count"),
+        itemsList: document.getElementById("items-list"),
+        vaultSummary: document.getElementById("vault-summary"),
+        vaultTiers: document.getElementById("vault-tiers"),
+        vaultDomains: document.getElementById("vault-domains"),
+        vaultSources: document.getElementById("vault-sources"),
         autonomyList: document.getElementById("autonomy-list"),
         activityCount: document.getElementById("activity-count"),
         activityList: document.getElementById("activity-list"),
@@ -671,6 +839,22 @@ export function renderMissionControlHtml(): string {
         if (rate === null) return "—";
         const pct = rate <= 1 ? rate * 100 : rate;
         return pct.toFixed(1) + "%";
+      }
+
+      function formatBytes(bytes) {
+        if (typeof bytes !== "number" || !Number.isFinite(bytes) || bytes < 0) return "0 B";
+        if (bytes < 1024) return Math.round(bytes) + " B";
+        if (bytes < 1024 * 1024) return (bytes / 1024).toFixed(1) + " KB";
+        return (bytes / (1024 * 1024)).toFixed(2) + " MB";
+      }
+
+      function renderExecutionMode(mode) {
+        if (!els.modeGroup) return;
+        const active = typeof mode === "string" && MODES.includes(mode) ? mode : "balanced";
+        const buttons = Array.from(els.modeGroup.querySelectorAll("button[data-mode]"));
+        for (const btn of buttons) {
+          btn.setAttribute("aria-pressed", btn.dataset.mode === active ? "true" : "false");
+        }
       }
 
       function getMuteUntil(snapshot) {
@@ -802,6 +986,146 @@ export function renderMissionControlHtml(): string {
         }
       }
 
+      function renderItems(items) {
+        els.itemsList.replaceChildren();
+        els.itemsCount.textContent = items.length + (items.length === 1 ? " item" : " items");
+
+        if (items.length === 0) {
+          els.itemsList.appendChild(el("div", "empty", "No project items recorded yet."));
+          return;
+        }
+
+        for (const item of items) {
+          if (!item || typeof item !== "object") continue;
+          const card = el("div", "item");
+          const top = el("div", "item-top");
+          top.appendChild(el("span", "item-title", item.title || item.slug || "Project item"));
+
+          const status = String(item.status || "in_progress").toLowerCase();
+          top.appendChild(el("span", "badge " + status, status));
+          card.appendChild(top);
+
+          const metaParts = [];
+          if (item.slug) metaParts.push(item.slug);
+          if (item.updatedAt) metaParts.push("updated " + formatTime(item.updatedAt));
+          if (metaParts.length > 0) {
+            card.appendChild(el("div", "item-sub mono", metaParts.join(" · ")));
+          }
+
+          const ctxBytes =
+            typeof item.contextBytes === "number" && Number.isFinite(item.contextBytes)
+              ? Math.max(0, Math.round(item.contextBytes))
+              : 0;
+          const matCount =
+            typeof item.materialsCount === "number" && Number.isFinite(item.materialsCount)
+              ? item.materialsCount
+              : Array.isArray(item.materials)
+                ? item.materials.length
+                : 0;
+          const delCount =
+            typeof item.deliveriesCount === "number" && Number.isFinite(item.deliveriesCount)
+              ? item.deliveriesCount
+              : Array.isArray(item.deliveries)
+                ? item.deliveries.length
+                : 0;
+
+          const statsRow = el("div", "metric-row mono");
+          statsRow.appendChild(
+            el("span", "", "context.md: " + ctxBytes + " / " + MAX_ITEM_CONTEXT_BYTES + " B (<= 2KB)"),
+          );
+          statsRow.appendChild(el("span", "", "Materials: " + matCount));
+          statsRow.appendChild(el("span", "", "Deliveries: " + delCount));
+          card.appendChild(statsRow);
+
+          const track = el("div", "meter-track");
+          const pct = Math.min(100, Math.round((ctxBytes / MAX_ITEM_CONTEXT_BYTES) * 100));
+          const fill = el("div", pct >= 90 ? "meter-fill warn" : "meter-fill");
+          fill.style.width = pct + "%";
+          track.appendChild(fill);
+          card.appendChild(track);
+
+          const deliveries = Array.isArray(item.deliveries) ? item.deliveries : [];
+          if (deliveries.length > 0) {
+            card.appendChild(el("div", "section-subhead", "Recent Deliveries"));
+            const artList = el("div", "artifact-list");
+            for (const art of deliveries) {
+              if (!art || typeof art !== "object") continue;
+              const desc = String(art.description || "artifact");
+              const loc = art.location ? " · " + String(art.location) : "";
+              artList.appendChild(el("div", "artifact-line mono", desc + loc));
+            }
+            card.appendChild(artList);
+          }
+
+          els.itemsList.appendChild(card);
+        }
+      }
+
+      function renderVault(vault) {
+        els.vaultTiers.replaceChildren();
+        els.vaultDomains.replaceChildren();
+        els.vaultSources.replaceChildren();
+
+        const data = vault && typeof vault === "object" ? vault : {};
+        const totalItems = typeof data.totalItems === "number" ? data.totalItems : 0;
+        const totalChunks = typeof data.totalChunks === "number" ? data.totalChunks : 0;
+        const totalBytes = typeof data.totalBytes === "number" ? data.totalBytes : 0;
+        els.vaultSummary.textContent =
+          totalItems + " items · " + totalChunks + " chunks · " + formatBytes(totalBytes);
+
+        const byTier = data.byPrivacyTier && typeof data.byPrivacyTier === "object" ? data.byPrivacyTier : {};
+        const localOnlyCount = typeof byTier.local_only_sensitive === "number" ? byTier.local_only_sensitive : 0;
+        const cloudOkCount = typeof byTier.personal_cloud_ok === "number" ? byTier.personal_cloud_ok : 0;
+        els.vaultTiers.appendChild(
+          el("span", "badge fail-closed", "local_only_sensitive: " + localOnlyCount + " (fail-closed)"),
+        );
+        els.vaultTiers.appendChild(
+          el("span", "badge cloud-ok", "personal_cloud_ok: " + cloudOkCount),
+        );
+        for (const [tier, count] of Object.entries(byTier)) {
+          if (tier === "local_only_sensitive" || tier === "personal_cloud_ok") continue;
+          els.vaultTiers.appendChild(el("span", "badge", tier + ": " + String(count)));
+        }
+
+        const byDomain = data.byDomain && typeof data.byDomain === "object" ? data.byDomain : {};
+        const domainEntries = Object.entries(byDomain);
+        if (domainEntries.length === 0) {
+          els.vaultDomains.appendChild(el("div", "empty", "No vault domains indexed yet."));
+        } else {
+          for (const [domain, count] of domainEntries.sort((a, b) => Number(b[1]) - Number(a[1]))) {
+            els.vaultDomains.appendChild(el("span", "badge", domain + ": " + String(count)));
+          }
+        }
+
+        const sources = Array.isArray(data.sources) ? data.sources : [];
+        if (sources.length === 0) {
+          els.vaultSources.appendChild(el("div", "empty", "No vault sources synced yet."));
+          return;
+        }
+
+        for (const src of sources) {
+          if (!src || typeof src !== "object") continue;
+          const card = el("div", "item");
+          const top = el("div", "item-top");
+          const label = src.displayName || src.sourceId || src.id || "source";
+          top.appendChild(el("span", "item-title mono", label));
+
+          const tier = String(src.privacyTier || "local_only_sensitive");
+          const tierClass = tier === "personal_cloud_ok" ? "cloud-ok" : "fail-closed";
+          const tierText = tier === "personal_cloud_ok" ? tier : tier + " · fail-closed";
+          top.appendChild(el("span", "badge " + tierClass, tierText));
+          card.appendChild(top);
+
+          const metaParts = [];
+          if (src.domain) metaParts.push("domain: " + src.domain);
+          if (typeof src.itemCount === "number") metaParts.push("items: " + src.itemCount);
+          if (typeof src.bytes === "number") metaParts.push(formatBytes(src.bytes));
+          metaParts.push("lastSyncedAt: " + (src.lastSyncedAt ? formatTime(src.lastSyncedAt) : "never"));
+          card.appendChild(el("div", "item-sub mono", metaParts.join(" · ")));
+          els.vaultSources.appendChild(card);
+        }
+      }
+
       function renderAutonomy(snapshot) {
         els.autonomyList.replaceChildren();
         const reported = normalizeAutonomyPolicies(snapshot);
@@ -921,9 +1245,12 @@ export function renderMissionControlHtml(): string {
         els.kpiSpend.textContent = formatUsd(spend);
         els.kpiCache.textContent = formatHitRate(hitRate);
 
+        renderExecutionMode(snapshot.executionMode);
         renderMute(snapshot);
         renderTasks(tasks);
         renderDrafts(drafts);
+        renderItems(Array.isArray(snapshot.items) ? snapshot.items : []);
+        renderVault(snapshot.vault);
         renderAutonomy(snapshot);
         renderActivity(activity);
 
@@ -961,6 +1288,30 @@ export function renderMissionControlHtml(): string {
           await fetchSnapshot();
         } catch (err) {
           showError(err instanceof Error ? err.message : "Failed to update autonomy");
+        } finally {
+          for (const b of buttons) b.disabled = false;
+        }
+      }
+
+      async function updateExecutionMode(mode) {
+        const buttons = els.modeGroup ? Array.from(els.modeGroup.querySelectorAll("button")) : [];
+        for (const b of buttons) b.disabled = true;
+        try {
+          const res = await fetch("/api/mission/mode", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ mode }),
+          });
+          if (!res.ok) {
+            const body = await res.json().catch(() => ({}));
+            throw new Error(body.error || "Failed to update execution mode (" + res.status + ")");
+          }
+          const data = await res.json();
+          clearError();
+          renderExecutionMode(data.mode || mode);
+          await fetchSnapshot();
+        } catch (err) {
+          showError(err instanceof Error ? err.message : "Failed to update execution mode");
         } finally {
           for (const b of buttons) b.disabled = false;
         }
@@ -1038,7 +1389,7 @@ export function renderMissionControlHtml(): string {
           }
         });
 
-        for (const eventName of ["update", "task", "draft", "activity", "autonomy", "mute"]) {
+        for (const eventName of ["mission", "update", "task", "draft", "activity", "autonomy", "execution_mode", "mute"]) {
           eventSource.addEventListener(eventName, () => {
             void fetchSnapshot();
           });
@@ -1054,6 +1405,16 @@ export function renderMissionControlHtml(): string {
       els.refreshBtn.addEventListener("click", () => {
         void fetchSnapshot();
       });
+      if (els.modeGroup) {
+        for (const btn of Array.from(els.modeGroup.querySelectorAll("button[data-mode]"))) {
+          btn.addEventListener("click", () => {
+            const mode = btn.dataset.mode;
+            if (mode && MODES.includes(mode)) {
+              void updateExecutionMode(mode);
+            }
+          });
+        }
+      }
       els.muteBtn.addEventListener("click", () => {
         void toggleMute();
       });
