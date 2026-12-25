@@ -86,6 +86,7 @@ import {
   PersistentPtcSessionManager,
   type PtcSandboxOptions,
   type PtcToolBindings,
+  runPtcCode,
 } from "./ptc-sandbox.js";
 
 export { DEFAULT_GOOGLE_HELIUM_MODEL_ID, GOOGLE_GEMINI_HELIUM_MODEL, registerGoogleGeminiModels };
@@ -3503,6 +3504,79 @@ export class ThinRouter {
             throw new Error(
               `Invalid recipe status "${String(status)}"; expected candidate, verified, or deprecated`,
             );
+          },
+        },
+      ],
+    });
+
+    registry.registerNamespace({
+      namespace: "skills",
+      description: "Active crystallized QuickJS micro-skills (isolated sandbox)",
+      methods: [
+        {
+          name: "list",
+          signature:
+            "list(): Array<{ slug: string; description: string; inputSchemaJson: string; usageCount: number }>",
+          description: "List active crystallized skills",
+          handler: () =>
+            this.memory.skills.listSkills({ status: "active" }).map((skill) => ({
+              slug: skill.slug,
+              description: skill.description,
+              inputSchemaJson: skill.inputSchemaJson,
+              usageCount: skill.usageCount,
+            })),
+        },
+        {
+          name: "run",
+          signature:
+            "run(slug: string, input?: unknown): Promise<{ ok?: boolean; slug: string; output?: unknown; error?: string }>",
+          description: "Execute an active crystallized skill in an isolated QuickJS sandbox",
+          handler: async (slug: unknown, input?: unknown) => {
+            const slugStr = String(slug);
+            const skill = this.memory.skills.getSkill(slugStr);
+            if (skill?.status !== "active") {
+              return { error: "skill_not_active", slug: slugStr };
+            }
+
+            let serializedInput: string;
+            try {
+              const rawJson = input === undefined ? "undefined" : JSON.stringify(input);
+              serializedInput =
+                rawJson === undefined
+                  ? "undefined"
+                  : rawJson.replace(/\u2028/g, "\\u2028").replace(/\u2029/g, "\\u2029");
+            } catch (err) {
+              return {
+                ok: false,
+                slug: skill.slug,
+                output: undefined,
+                error: err instanceof Error ? err.message : "Failed to serialize skill input",
+              };
+            }
+
+            const res = await runPtcCode(
+              `const input = ${serializedInput};\n${skill.jsCode}`,
+              {},
+              {
+                timeoutMs: 5_000,
+                memoryLimitBytes: 32 * 1024 * 1024,
+              },
+            );
+
+            if (res.ok) {
+              try {
+                this.memory.skills.recordUsage(skill.slug);
+              } catch {
+                // Non-fatal: usage tracking must never break skill execution
+              }
+            }
+
+            return {
+              ok: res.ok,
+              slug: skill.slug,
+              output: res.value,
+              ...(res.error !== undefined ? { error: res.error } : {}),
+            };
           },
         },
       ],
