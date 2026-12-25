@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { type L2RollingRecap, L2RollingRecapSchema } from "@pa/protocol";
-import type Database from "better-sqlite3";
+import type { Database } from "./db.js";
 import { MemoryWriteBoundError } from "./l1-right-brain.js";
 import { containsForbiddenPromptMarker } from "./system-prompt-budget.js";
 

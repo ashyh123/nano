@@ -7,7 +7,7 @@ import {
   type StagedDraftStatus,
   StagedDraftStatusSchema,
 } from "@pa/protocol";
-import type Database from "better-sqlite3";
+import type { Database } from "./db.js";
 
 export interface CreateStagedDraftInput {
   id?: string;

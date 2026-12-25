@@ -1,6 +1,6 @@
 import { randomBytes } from "node:crypto";
 import { type DreamEvalResult, DreamEvalResultSchema, type DreamPatch } from "@pa/protocol";
-import type Database from "better-sqlite3";
+import type { Database } from "./db.js";
 import type { L1RightBrain } from "./l1-right-brain.js";
 
 export interface DreamEvalOptions {

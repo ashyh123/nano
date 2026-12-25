@@ -99,7 +99,7 @@ describe("L1 local-first hybrid vector search", () => {
     rmSync(tempDir, { recursive: true, force: true });
   });
 
-  it("loads sqlite-vec (vec0Available === true) and runs native KNN search", async () => {
+  it("runs pure-TS cosine KNN search with zero native extensions (vec0Available === false)", async () => {
     const provider = new MockEmbeddingProvider();
     const store = new MemoryStore({
       dbPath: join(tempDir, "memory.db"),
@@ -107,7 +107,7 @@ describe("L1 local-first hybrid vector search", () => {
       embeddingProvider: provider,
     });
 
-    expect(store.l1.vectors.vec0Available).toBe(true);
+    expect(store.l1.vectors.vec0Available).toBe(false);
 
     const n1 = store.l1.narratives.append("用户早上喜欢喝冰拿铁");
     const n2 = store.l1.narratives.append("下周二需要确认机场接送时间");
@@ -115,7 +115,7 @@ describe("L1 local-first hybrid vector search", () => {
     await store.l1.indexNarrative(n2);
 
     const stats = store.l1.vectors.stats();
-    expect(stats.vec0Available).toBe(true);
+    expect(stats.vec0Available).toBe(false);
     expect(stats.providerModel).toBe("mock-embed-1024");
     expect(stats.dims).toBe(1024);
     expect(stats.indexedCount).toBe(2);

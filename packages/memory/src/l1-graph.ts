@@ -7,7 +7,7 @@ import {
   type MemoryProvenance,
   MemoryProvenanceSchema,
 } from "@pa/protocol";
-import type Database from "better-sqlite3";
+import type { Database } from "./db.js";
 import { buildFtsQueryCandidates } from "./db.js";
 
 export interface UpsertGraphEntityInput {

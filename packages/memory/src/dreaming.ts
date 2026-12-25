@@ -13,8 +13,8 @@ import {
   type RoutingRecord,
   type TopicEntry,
 } from "@pa/protocol";
-import type Database from "better-sqlite3";
 import { ZodError } from "zod";
+import type { Database } from "./db.js";
 import {
   type L1RightBrain,
   MemoryWriteBoundError,

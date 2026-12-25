@@ -1,5 +1,5 @@
 import { type TelemetrySpan, TelemetrySpanSchema } from "@pa/protocol";
-import type Database from "better-sqlite3";
+import type { Database } from "./db.js";
 
 /**
  * Conservative default per-1M token rates used when caller does not supply a model rate map.

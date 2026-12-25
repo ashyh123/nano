@@ -4,7 +4,7 @@ import {
   type CrystallizedSkillStatus,
   CrystallizedSkillStatusSchema,
 } from "@pa/protocol";
-import type Database from "better-sqlite3";
+import type { Database } from "./db.js";
 import {
   containsForbiddenPromptMarker,
   SystemPromptIntegrityError,

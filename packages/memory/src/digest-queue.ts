@@ -5,7 +5,7 @@ import {
   type DigestUrgency,
   DigestUrgencySchema,
 } from "@pa/protocol";
-import type Database from "better-sqlite3";
+import type { Database } from "./db.js";
 
 export const ATTENTION_WEIGHT_DEFAULT = 1.0;
 export const ATTENTION_WEIGHT_MIN = 0.2;

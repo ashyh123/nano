@@ -8,7 +8,7 @@ import {
   RoutingRecordSchema,
   type WorkerKind,
 } from "@pa/protocol";
-import type Database from "better-sqlite3";
+import type { Database } from "./db.js";
 import { truncateUtf8 } from "./system-prompt-budget.js";
 
 export const DEFAULT_ROUTING_MAX_RECORDS = 1000;

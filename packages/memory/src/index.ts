@@ -1,10 +1,9 @@
 import { readFileSync, writeFileSync } from "node:fs";
 import { join, resolve, sep } from "node:path";
 import type { L0Proposal, MemoryWriteBudgetConfig } from "@pa/protocol";
-import type Database from "better-sqlite3";
 import { ActivityLedger } from "./activity-ledger.js";
 import { CrystallizedSkillStore } from "./crystallized-skills.js";
-import { openMemoryDb } from "./db.js";
+import { type Database, openMemoryDb } from "./db.js";
 import { DigestQueue } from "./digest-queue.js";
 import { DreamConsolidator } from "./dreaming.js";
 import { EvalFlywheel } from "./eval-flywheel.js";

@@ -8,7 +8,7 @@ import {
   TopicEntrySchema,
   type TopicStatus,
 } from "@pa/protocol";
-import type Database from "better-sqlite3";
+import type { Database } from "./db.js";
 import { buildFtsQueryCandidates } from "./db.js";
 import { fuseRrf, L1VectorStore, type VectorSearchHit } from "./l1-vector.js";
 import { containsForbiddenPromptMarker } from "./system-prompt-budget.js";

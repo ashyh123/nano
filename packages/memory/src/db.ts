@@ -1,9 +1,188 @@
 import { mkdirSync } from "node:fs";
-import { createRequire } from "node:module";
 import { dirname } from "node:path";
-import Database from "better-sqlite3";
+import { DatabaseSync, type SQLInputValue, type StatementSync } from "node:sqlite";
 
-const require = createRequire(import.meta.url);
+export interface SqliteRunResult {
+  changes: number;
+  lastInsertRowid: number | bigint;
+}
+
+export interface SqlitePragmaOptions {
+  simple?: boolean;
+}
+
+export interface SqliteStatement {
+  run(...params: unknown[]): SqliteRunResult;
+  get(...params: unknown[]): unknown;
+  all(...params: unknown[]): unknown[];
+}
+
+function isPlainParamObject(value: unknown): value is Record<string, SQLInputValue> {
+  if (value === null || typeof value !== "object") {
+    return false;
+  }
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+function toPlainRow(row: unknown): unknown {
+  if (row === undefined) {
+    return undefined;
+  }
+  if (row !== null && typeof row === "object") {
+    return { ...row };
+  }
+  return row;
+}
+
+function executeStatement<T>(
+  params: unknown[],
+  invokeNamed: (named: Record<string, SQLInputValue>) => T,
+  invokePositional: (...args: SQLInputValue[]) => T,
+): T {
+  if (params.length === 1 && isPlainParamObject(params[0])) {
+    return invokeNamed(params[0]);
+  }
+  if (params.length === 1 && Array.isArray(params[0])) {
+    return invokePositional(...(params[0] as SQLInputValue[]));
+  }
+  return invokePositional(...(params as SQLInputValue[]));
+}
+
+function wrapStatement(stmt: StatementSync): SqliteStatement {
+  return {
+    run(...params: unknown[]): SqliteRunResult {
+      const res = executeStatement(
+        params,
+        (named) => stmt.run(named),
+        (...args) => stmt.run(...args),
+      );
+      return {
+        changes: Number(res.changes),
+        lastInsertRowid: res.lastInsertRowid,
+      };
+    },
+    get(...params: unknown[]): unknown {
+      const row = executeStatement(
+        params,
+        (named) => stmt.get(named),
+        (...args) => stmt.get(...args),
+      );
+      return toPlainRow(row);
+    },
+    all(...params: unknown[]): unknown[] {
+      const rows = executeStatement(
+        params,
+        (named) => stmt.all(named),
+        (...args) => stmt.all(...args),
+      );
+      return rows.map((row) => toPlainRow(row));
+    },
+  };
+}
+
+/**
+ * Lightweight `better-sqlite3`-compatible wrapper backed by Node 22's built-in `node:sqlite`.
+ */
+export class SqliteDatabase {
+  private readonly raw: DatabaseSync;
+  private _open = true;
+  private txDepth = 0;
+  private savepointSeq = 0;
+
+  constructor(dbPath: string, options?: { readonly?: boolean }) {
+    this.raw = new DatabaseSync(dbPath, {
+      readOnly: Boolean(options?.readonly),
+      allowBareNamedParameters: true,
+    });
+  }
+
+  get open(): boolean {
+    return this._open;
+  }
+
+  prepare(sql: string): SqliteStatement {
+    return wrapStatement(this.raw.prepare(sql));
+  }
+
+  exec(sql: string): this {
+    this.raw.exec(sql);
+    return this;
+  }
+
+  pragma(pragmaStr: string, options?: SqlitePragmaOptions): unknown {
+    const rows = this.raw.prepare(`PRAGMA ${pragmaStr}`).all() as Array<Record<string, unknown>>;
+    if (options?.simple) {
+      const first = rows[0];
+      if (!first) {
+        return undefined;
+      }
+      const firstKey = Object.keys(first)[0];
+      return firstKey === undefined ? undefined : first[firstKey];
+    }
+    return rows.map((row) => ({ ...row }));
+  }
+
+  transaction<T extends (...args: unknown[]) => unknown>(fn: T): T {
+    const wrapped = (...args: Parameters<T>): ReturnType<T> => {
+      // Check `raw.isTransaction` in addition to `txDepth` so callers that open a raw
+      // SAVEPOINT or BEGIN via `db.exec()` (e.g. shadow eval) nest safely instead of
+      // failing with "cannot start a transaction within a transaction".
+      if (this.txDepth === 0 && !this.raw.isTransaction) {
+        this.raw.exec("BEGIN");
+        this.txDepth = 1;
+        try {
+          const result = fn(...args);
+          this.raw.exec("COMMIT");
+          return result as ReturnType<T>;
+        } catch (err) {
+          try {
+            this.raw.exec("ROLLBACK");
+          } catch {
+            // Preserve the original error if SQLite already rolled back.
+          }
+          throw err;
+        } finally {
+          this.txDepth = 0;
+        }
+      }
+
+      const savepoint = `pa_tx_${++this.savepointSeq}`;
+      this.raw.exec(`SAVEPOINT ${savepoint}`);
+      this.txDepth += 1;
+      try {
+        const result = fn(...args);
+        this.raw.exec(`RELEASE SAVEPOINT ${savepoint}`);
+        return result as ReturnType<T>;
+      } catch (err) {
+        try {
+          this.raw.exec(`ROLLBACK TO SAVEPOINT ${savepoint}`);
+          this.raw.exec(`RELEASE SAVEPOINT ${savepoint}`);
+        } catch {
+          // Preserve the original error if savepoint rollback fails.
+        }
+        throw err;
+      } finally {
+        this.txDepth -= 1;
+      }
+    };
+
+    return wrapped as T;
+  }
+
+  close(): void {
+    if (!this._open) {
+      return;
+    }
+    this.raw.close();
+    this._open = false;
+  }
+}
+
+export type Database = SqliteDatabase;
+export namespace Database {
+  export type Database = SqliteDatabase;
+}
 
 const SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS l1_state_slots (
@@ -503,31 +682,6 @@ CREATE INDEX IF NOT EXISTS idx_crystallized_skills_status_updated
   ON crystallized_skills(status, updated_at DESC);
 `;
 
-const L1_VEC_TABLE_SQL = `
-CREATE VIRTUAL TABLE IF NOT EXISTS l1_semantic_vec USING vec0(
-  entity_key TEXT PRIMARY KEY,
-  embedding float[1024] distance_metric=cosine
-);
-`;
-
-/**
- * Best-effort load of the native `sqlite-vec` extension and creation of `l1_semantic_vec`.
- * Returns `false` when the extension cannot be loaded so SQLite callers keep working.
- */
-export function tryLoadSqliteVec(db: Database.Database): boolean {
-  try {
-    const sqliteVec = require("sqlite-vec") as { load?: (target: Database.Database) => void };
-    if (typeof sqliteVec?.load !== "function") {
-      return false;
-    }
-    sqliteVec.load(db);
-    db.exec(L1_VEC_TABLE_SQL);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
 /**
  * Open a general-purpose SQLite database with WAL mode and foreign keys enabled.
  * Creates parent directories when `dbPath` is not `":memory:"`, and executes `schemaSql` if provided.
@@ -536,13 +690,13 @@ export function openSqliteDb(
   dbPath: string,
   schemaSql?: string,
   options?: { readonly?: boolean },
-): Database.Database {
+): SqliteDatabase {
   const readonly = options?.readonly ?? false;
   if (!readonly && dbPath !== ":memory:") {
     mkdirSync(dirname(dbPath), { recursive: true });
   }
 
-  const db = new Database(dbPath, { readonly });
+  const db = new SqliteDatabase(dbPath, { readonly });
   db.pragma("busy_timeout = 5000");
   if (!readonly) {
     db.pragma("journal_mode = WAL");
@@ -556,7 +710,7 @@ export function openSqliteDb(
   return db;
 }
 
-function migrateMemoryDb(db: Database.Database): void {
+function migrateMemoryDb(db: SqliteDatabase): void {
   const columns = db.prepare("PRAGMA table_info(routing_records)").all() as Array<{ name: string }>;
   const hasUpdatedAt = columns.some((col) => col.name === "updated_at");
   if (!hasUpdatedAt) {
@@ -586,11 +740,10 @@ function migrateMemoryDb(db: Database.Database): void {
  * Open and initialize the SQLite memory database with WAL mode, foreign keys,
  * and all L1/L2/L3 tables + FTS5 indexes.
  */
-export function openMemoryDb(dbPath: string, options?: { readonly?: boolean }): Database.Database {
+export function openMemoryDb(dbPath: string, options?: { readonly?: boolean }): SqliteDatabase {
   const db = openSqliteDb(dbPath, SCHEMA_SQL, options);
   if (!options?.readonly) {
     migrateMemoryDb(db);
-    tryLoadSqliteVec(db);
   }
   return db;
 }

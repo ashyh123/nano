@@ -9,7 +9,7 @@ import {
   type EvalRun,
   EvalRunSchema,
 } from "@pa/protocol";
-import type Database from "better-sqlite3";
+import type { Database } from "./db.js";
 
 const IMPLICIT_CORRECTION_REGEX =
   /不对|重来|不是这个|你记错了|记错了|错了|搞错了|不是这样|重新做|再查一遍|再做一遍|\bre-?do\b|\bthat's wrong\b|\bthats wrong\b|\byou remembered wrong\b|\bnot this one\b|\btry again\b|\byou got it wrong\b|\bwrong answer\b/i;

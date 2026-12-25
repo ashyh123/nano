@@ -2,13 +2,13 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { type DreamPatch, L2RollingRecapSchema } from "@pa/protocol";
-import Database from "better-sqlite3";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
   type DreamInputBundle,
   MemoryStore,
   MemoryWriteBoundError,
   openMemoryDb,
+  openSqliteDb,
   RoutingRecordStore,
   WriteBudgetTracker,
 } from "./index.js";
@@ -485,7 +485,7 @@ describe("write-bound memory, routing records, and dreaming bundle", () => {
 
     it("migrates legacy routing_records without updated_at, normalizes reason, updates blocked->terminal completedAt, and orders listSince DESC by updated_at", () => {
       const dbPath = join(tempDir, "legacy-routing.db");
-      const legacyDb = new Database(dbPath);
+      const legacyDb = openSqliteDb(dbPath);
       legacyDb.exec(`
         CREATE TABLE routing_records (
           id TEXT PRIMARY KEY,

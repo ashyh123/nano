@@ -1,7 +1,6 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import Database from "better-sqlite3";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   DEFAULT_EMBEDDING_DIMS,
@@ -14,6 +13,7 @@ import {
   normalizeL2,
   ObeliskAdapter,
   openMemoryDb,
+  openSqliteDb,
   PREFETCH_MAX_BYTES,
   PredictivePrefetcher,
 } from "./index.js";
@@ -40,7 +40,7 @@ describe("Nano 2.0 Stage 1 memory features", () => {
   describe("L2 Recap session_key migration & fallbackToGlobal", () => {
     it("migrates legacy l2_rolling_recaps without session_key and indexes it", () => {
       const dbPath = join(tempDir, "legacy.db");
-      const rawDb = new Database(dbPath);
+      const rawDb = openSqliteDb(dbPath);
       rawDb.exec(`
         CREATE TABLE l2_rolling_recaps (
           id TEXT PRIMARY KEY,

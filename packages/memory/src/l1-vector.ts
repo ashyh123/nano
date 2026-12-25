@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import type Database from "better-sqlite3";
+import type { Database } from "./db.js";
 
 export const DEFAULT_EMBEDDING_DIMS = 1024;
 export const DEFAULT_GEMINI_EMBEDDING_MODEL = "gemini-embedding-001";
@@ -378,24 +378,7 @@ function makeEntityKey(entityType: L1VectorEntityType, entityId: string): string
   return `${entityType}:${entityId}`;
 }
 
-function parseEntityKey(
-  entityKey: string,
-): { entityType: L1VectorEntityType; entityId: string } | null {
-  const sepIdx = entityKey.indexOf(":");
-  if (sepIdx <= 0) {
-    return null;
-  }
-  const type = entityKey.slice(0, sepIdx);
-  if (type !== "narrative" && type !== "topic" && type !== "slot") {
-    return null;
-  }
-  return {
-    entityType: type,
-    entityId: entityKey.slice(sepIdx + 1),
-  };
-}
-
-function bufferToFloat32Array(buf: Buffer): Float32Array {
+function bufferToFloat32Array(buf: Uint8Array): Float32Array {
   const copy = new Uint8Array(buf.byteLength);
   copy.set(buf);
   return new Float32Array(copy.buffer);
@@ -405,22 +388,8 @@ function float32ArrayToBuffer(vec: Float32Array): Buffer {
   return Buffer.from(vec.buffer, vec.byteOffset, vec.byteLength);
 }
 
-function probeVec0(db: Database.Database): boolean {
-  try {
-    const row = db
-      .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'l1_semantic_vec'")
-      .get() as { name: string } | undefined;
-    if (!row) {
-      return false;
-    }
-    db.prepare("SELECT entity_key FROM l1_semantic_vec LIMIT 1").get();
-    return true;
-  } catch {
-    return false;
-  }
-}
-
 export interface L1VectorStoreOptions {
+  /** Retained as a no-op option for backwards compatibility; native vec0 is removed. */
   forceDisableVec0?: boolean;
   queryCacheMaxEntries?: number;
   queryCacheTtlMs?: number;
@@ -438,7 +407,7 @@ interface QueryCacheEntry {
 }
 
 export class L1VectorStore {
-  readonly vec0Available: boolean;
+  readonly vec0Available = false;
   private readonly queryCache = new Map<string, QueryCacheEntry>();
   private readonly queryCacheMaxEntries: number;
   private readonly queryCacheTtlMs: number;
@@ -448,7 +417,6 @@ export class L1VectorStore {
     private readonly provider: EmbeddingProvider | null,
     options?: L1VectorStoreOptions,
   ) {
-    this.vec0Available = options?.forceDisableVec0 ? false : probeVec0(db);
     this.queryCacheMaxEntries = options?.queryCacheMaxEntries ?? DEFAULT_QUERY_CACHE_MAX_ENTRIES;
     this.queryCacheTtlMs = options?.queryCacheTtlMs ?? DEFAULT_QUERY_CACHE_TTL_MS;
   }
@@ -518,21 +486,9 @@ export class L1VectorStore {
            vector = excluded.vector,
            updated_at = excluded.updated_at`,
       );
-      const delVecStmt = this.vec0Available
-        ? this.db.prepare("DELETE FROM l1_semantic_vec WHERE entity_key = ?")
-        : null;
-      const insVecStmt = this.vec0Available
-        ? this.db.prepare("INSERT INTO l1_semantic_vec (entity_key, embedding) VALUES (?, ?)")
-        : null;
-
       for (const rec of records) {
         const blob = float32ArrayToBuffer(rec.vector);
         upsertStmt.run(rec.entityType, rec.entityId, model, dims, rec.contentHash, blob, updatedAt);
-        if (delVecStmt && insVecStmt && rec.vector.length === DEFAULT_EMBEDDING_DIMS) {
-          const entityKey = makeEntityKey(rec.entityType, rec.entityId);
-          delVecStmt.run(entityKey);
-          insVecStmt.run(entityKey, blob);
-        }
       }
     });
 
@@ -674,17 +630,9 @@ export class L1VectorStore {
   }
 
   delete(entityType: L1VectorEntityType, entityId: string): void {
-    const run = this.db.transaction(() => {
-      this.db
-        .prepare("DELETE FROM l1_embeddings WHERE entity_type = ? AND entity_id = ?")
-        .run(entityType, entityId);
-      if (this.vec0Available) {
-        this.db
-          .prepare("DELETE FROM l1_semantic_vec WHERE entity_key = ?")
-          .run(makeEntityKey(entityType, entityId));
-      }
-    });
-    run();
+    this.db
+      .prepare("DELETE FROM l1_embeddings WHERE entity_type = ? AND entity_id = ?")
+      .run(entityType, entityId);
   }
 
   deleteMany(entityType: L1VectorEntityType, entityIds: string[]): void {
@@ -695,33 +643,15 @@ export class L1VectorStore {
       const delEmbed = this.db.prepare(
         "DELETE FROM l1_embeddings WHERE entity_type = ? AND entity_id = ?",
       );
-      const delVec = this.vec0Available
-        ? this.db.prepare("DELETE FROM l1_semantic_vec WHERE entity_key = ?")
-        : null;
       for (const id of entityIds) {
         delEmbed.run(entityType, id);
-        if (delVec) {
-          delVec.run(makeEntityKey(entityType, id));
-        }
       }
     });
     run();
   }
 
   clearByType(entityType: L1VectorEntityType): void {
-    const run = this.db.transaction(() => {
-      if (this.vec0Available) {
-        const rows = this.db
-          .prepare("SELECT entity_id FROM l1_embeddings WHERE entity_type = ?")
-          .all(entityType) as Array<{ entity_id: string }>;
-        const delVec = this.db.prepare("DELETE FROM l1_semantic_vec WHERE entity_key = ?");
-        for (const row of rows) {
-          delVec.run(makeEntityKey(entityType, row.entity_id));
-        }
-      }
-      this.db.prepare("DELETE FROM l1_embeddings WHERE entity_type = ?").run(entityType);
-    });
-    run();
+    this.db.prepare("DELETE FROM l1_embeddings WHERE entity_type = ?").run(entityType);
   }
 
   async search(queryText: string, options?: VectorSearchOptions): Promise<VectorSearchHit[]> {
@@ -739,7 +669,6 @@ export class L1VectorStore {
 
     const limit = Math.max(1, options?.limit ?? 10);
     const minSimilarity = options?.minSimilarity ?? 0;
-    const typeFilter = entityTypes ? new Set(entityTypes) : null;
 
     const cacheKey = `${this.provider.model}:${this.provider.dims}:${trimmed}`;
     let qVec = this.getCachedQueryEmbedding(cacheKey);
@@ -748,45 +677,7 @@ export class L1VectorStore {
       this.setCachedQueryEmbedding(cacheKey, qVec);
     }
 
-    if (this.vec0Available && qVec.length === DEFAULT_EMBEDDING_DIMS) {
-      const fetchK = Math.min(Math.max(limit * 6, 50), 1000);
-      const qBuf = float32ArrayToBuffer(qVec);
-      const rows = this.db
-        .prepare(
-          `SELECT entity_key, distance
-           FROM l1_semantic_vec
-           WHERE embedding MATCH ? AND k = ?
-           ORDER BY distance ASC`,
-        )
-        .all(qBuf, fetchK) as Array<{ entity_key: string; distance: number }>;
-
-      const hits: VectorSearchHit[] = [];
-      for (const row of rows) {
-        const parsed = parseEntityKey(row.entity_key);
-        if (!parsed) {
-          continue;
-        }
-        if (typeFilter && !typeFilter.has(parsed.entityType)) {
-          continue;
-        }
-        const similarity = 1 - row.distance;
-        if (similarity < minSimilarity) {
-          continue;
-        }
-        hits.push({
-          entityType: parsed.entityType,
-          entityId: parsed.entityId,
-          entityKey: row.entity_key,
-          similarity,
-        });
-        if (hits.length >= limit) {
-          break;
-        }
-      }
-      return hits;
-    }
-
-    let rows: Array<{ entity_type: string; entity_id: string; vector: Buffer }>;
+    let rows: Array<{ entity_type: string; entity_id: string; vector: Uint8Array }>;
     if (entityTypes) {
       const placeholders = entityTypes.map(() => "?").join(", ");
       rows = this.db
@@ -798,7 +689,7 @@ export class L1VectorStore {
         .all(qVec.length, ...entityTypes) as Array<{
         entity_type: string;
         entity_id: string;
-        vector: Buffer;
+        vector: Uint8Array;
       }>;
     } else {
       rows = this.db
@@ -810,7 +701,7 @@ export class L1VectorStore {
         .all(qVec.length) as Array<{
         entity_type: string;
         entity_id: string;
-        vector: Buffer;
+        vector: Uint8Array;
       }>;
     }
 
