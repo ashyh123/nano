@@ -1,5 +1,6 @@
 export * from "./adapter.js";
 export * from "./cli.js";
+export * from "./command-center.js";
 export * from "./cron-scheduler.js";
 export * from "./daemon.js";
 export * from "./feishu-adapter.js";

@@ -12,6 +12,7 @@ import {
   type DreamPatchGenerator,
   DreamScheduler,
   type EvalCaseCounts,
+  evaluateDreamPatchShadow,
   type GraphEntityQueryResult,
   MemoryStore,
   type OfflineRecallEvalResult,
@@ -23,7 +24,9 @@ import {
   AutonomyLevelSchema,
   type CardImage,
   type CronJob,
+  type CrystallizedSkill,
   type DigestItem,
+  type DreamEvalResult,
   type DreamRunRecord,
   type DurableWaveRecord,
   type EvalCase,
@@ -98,6 +101,11 @@ import {
 } from "@pa/workers";
 import { z } from "zod";
 import type { ChannelAdapter, ChannelInboundMessage, ChannelMessageHandler } from "./adapter.js";
+import {
+  COMMAND_CENTER_STATE_FILENAME,
+  CommandCenterManager,
+  type CommandCenterSnapshot,
+} from "./command-center.js";
 import { CronScheduler, computeNextRunAt } from "./cron-scheduler.js";
 import type { FeishuWsHealth } from "./feishu-adapter.js";
 import { formatLayeredCard } from "./formatter.js";
@@ -926,6 +934,42 @@ export function formatRecipeList(recipes: readonly ProceduralRecipe[]): string {
   return lines.join("\n");
 }
 
+export function formatSkillList(skills: readonly CrystallizedSkill[]): string {
+  if (skills.length === 0) {
+    return "No crystallized skills recorded.";
+  }
+  const lines: string[] = [`Crystallized Skills (${skills.length}):`];
+  for (const skill of skills) {
+    const lastUsed = skill.lastUsedAt ? `, last=${skill.lastUsedAt}` : "";
+    const desc = truncateSingleLine(skill.description, 120);
+    lines.push(
+      `- [${skill.status}] ${skill.slug} (replays=${skill.verifiedReplayCount}, uses=${skill.usageCount}${lastUsed}) — ${desc}`,
+    );
+  }
+  lines.push("Use /evo approve <slug> or /evo disable <slug> to update status.");
+  return lines.join("\n");
+}
+
+export function formatDreamEvalResult(result: DreamEvalResult): string {
+  const verdict = result.passed ? "PASS" : "FAIL";
+  const lines: string[] = [
+    `Memory CI: ${verdict} (${result.reason})`,
+    `Sampled Queries: ${result.sampledQueries}`,
+    `Hits: baseline=${result.baselineHits} -> candidate=${result.candidateHits}`,
+    `Regressions: ${result.regressionCount}`,
+  ];
+  if (result.details.length > 0) {
+    lines.push("Details:");
+    for (const detail of result.details.slice(0, 20)) {
+      lines.push(`- ${detail}`);
+    }
+    if (result.details.length > 20) {
+      lines.push(`- ... (${result.details.length - 20} more)`);
+    }
+  }
+  return lines.join("\n");
+}
+
 export interface MissionStatusInput {
   missionUrl?: string;
   muteUntil?: string | null;
@@ -1173,6 +1217,8 @@ export function buildHelpCard(): LayeredCard {
       "- `/cron [list|add|del]`",
       "",
       "**自治与 Mission Control**",
+      "- `/center [refresh|reset]` — 刷新或重置 Today's Command Center 实时看板卡片",
+      "- `/evo [skills|approve <slug>|disable <slug>|memory-ci]` — 管理结晶技能或运行 Memory CI 影子评测",
       "- `/draft [list|approve <id>|dismiss <id>]` — 查看、批准或忽略 Draft-First 待确认草稿",
       "- `/recipes [list|materialize <slug>]` — 查看程序化配方或导出 SKILL.md",
       "- `/mission [mute <min>|unmute|autonomy <cap> <watch|assist|autonomous>]` — 查看 Mission Control 状态、静音通知或调整自治等级",
@@ -3271,6 +3317,91 @@ export async function createCliRuntime(options: CliChannelOptions = {}): Promise
       return true;
     }
 
+    if (line === "/center" || line.startsWith("/center ")) {
+      const arg = line.slice("/center".length).trim().toLowerCase();
+      if (arg === "reset") {
+        try {
+          fs.rmSync(path.join(dataDir, COMMAND_CENTER_STATE_FILENAME), { force: true });
+        } catch {
+          // Ignore unlink failures.
+        }
+        await channel.sendCard(
+          makeSystemCard("Command Center Reset", "Cleared saved command-center.json state."),
+        );
+        return true;
+      }
+      if (!arg || arg === "refresh") {
+        const active = supervisor
+          .listTasks()
+          .filter((t) => t.status === "running" || t.status === "blocked" || t.status === "queued");
+        const telemetrySummary = memory.telemetry.summarize({
+          sinceIso: resolveCostWindowSinceIso("today"),
+        });
+        const snapshot: CommandCenterSnapshot = {
+          activeTasks: active.length,
+          activeTaskTitles: active.slice(0, 5).map((t) => t.goal),
+          pendingDrafts: memory.drafts
+            .listDrafts({ status: "pending", limit: 10 })
+            .map((d) => ({ id: d.id, title: d.title })),
+          pendingDigestCount: memory.digestQueue.listPending(100).length,
+          todaySpendUsd: telemetrySummary.totalCostUsd,
+          cacheHitRate: telemetrySummary.cacheHitRate,
+          muteUntil: attentionRouter.getMuteUntil(),
+          activeSkillCount: memory.skills.listSkills({ status: "active", limit: 200 }).length,
+          updatedAt: new Date().toISOString(),
+        };
+        await channel.sendCard(CommandCenterManager.buildCard(snapshot));
+        return true;
+      }
+      await channel.sendCard(makeSystemCard("Usage", "/center [refresh|reset]"));
+      return true;
+    }
+
+    if (line === "/evo" || line.startsWith("/evo ")) {
+      const arg = line.slice("/evo".length).trim();
+      const tokens = arg.length > 0 ? arg.split(/\s+/) : [];
+      const sub = (tokens[0] ?? "skills").toLowerCase();
+      if (sub === "skills" && tokens.length <= 1) {
+        const skills = memory.skills.listSkills({ limit: 30 });
+        await channel.sendCard(makeSystemCard("Crystallized Skills", formatSkillList(skills)));
+        return true;
+      }
+      if ((sub === "approve" || sub === "disable") && tokens.length === 2 && tokens[1]) {
+        const slug = tokens[1];
+        const updated =
+          sub === "approve" ? memory.skills.approveSkill(slug) : memory.skills.disableSkill(slug);
+        if (!updated) {
+          await channel.sendCard(
+            makeSystemCard("Skill Not Found", `No crystallized skill found with slug: ${slug}`),
+          );
+          return true;
+        }
+        await channel.sendCard(
+          makeSystemCard(
+            sub === "approve" ? "Skill Approved" : "Skill Disabled",
+            `Slug: ${updated.slug}\nStatus: ${updated.status}`,
+          ),
+        );
+        return true;
+      }
+      if (sub === "memory-ci" && tokens.length === 1) {
+        const result = evaluateDreamPatchShadow(memory.db, memory.l1, {
+          upsertSlots: [],
+          deleteSlots: [],
+          upsertTopics: [],
+          archiveTopics: [],
+          pruneNarrativeIds: [],
+          l0Proposals: [],
+        });
+        await channel.sendCard(makeSystemCard("Memory CI", formatDreamEvalResult(result)));
+        return true;
+      }
+      await channel.sendCard(
+        makeSystemCard("Usage", "/evo [skills|approve <slug>|disable <slug>|memory-ci]"),
+      );
+      return true;
+    }
+
     if (line === "/draft" || line.startsWith("/draft ")) {
       const arg = line.slice("/draft".length).trim();
       const tokens = arg.length > 0 ? arg.split(/\s+/) : [];
@@ -3668,7 +3799,7 @@ export async function createCliRuntime(options: CliChannelOptions = {}): Promise
       await channel.sendCard(
         makeSystemCard(
           "No LLM API Key Configured",
-          "Set DEEPSEEK_API_KEY, ANTHROPIC_API_KEY, OPENAI_API_KEY, GEMINI_API_KEY, or OPENROUTER_API_KEY for natural-language Router triage.\nYou can still use /doctor, /slots, /recap, /cost [today|7d|30d], /trace <id>, /draft [list|approve <id>|dismiss <id>], /recipes [list|materialize <slug>], /mission [mute <min>|unmute|autonomy <cap> <watch|assist|autonomous>], /tasks, /cancel-wave <waveId>, /worktrees [prune [--force]], /merge <taskId> [--strategy=squash|ff-only|merge], /discard <taskId>, /routes [limit], /dream, /cron, /remind <when> <msg>, /reminders [--all], /prompt-budget, /obelisk <query>, /resume <taskId> [answer...], /msg <id> <text>, /inspect <id>, /tern (/herdr), /sedna, /ledger <query>, /dispatch <pi|headless|ego|sedna|cua|herdr|dreaming> [auto|agy|codex|devin|gemini|pi|force] <goal>, and /quit.",
+          "Set DEEPSEEK_API_KEY, ANTHROPIC_API_KEY, OPENAI_API_KEY, GEMINI_API_KEY, or OPENROUTER_API_KEY for natural-language Router triage.\nYou can still use /doctor, /slots, /recap, /cost [today|7d|30d], /trace <id>, /center [refresh|reset], /evo [skills|approve <slug>|disable <slug>|memory-ci], /draft [list|approve <id>|dismiss <id>], /recipes [list|materialize <slug>], /mission [mute <min>|unmute|autonomy <cap> <watch|assist|autonomous>], /tasks, /cancel-wave <waveId>, /worktrees [prune [--force]], /merge <taskId> [--strategy=squash|ff-only|merge], /discard <taskId>, /routes [limit], /dream, /cron, /remind <when> <msg>, /reminders [--all], /prompt-budget, /obelisk <query>, /resume <taskId> [answer...], /msg <id> <text>, /inspect <id>, /tern (/herdr), /sedna, /ledger <query>, /dispatch <pi|headless|ego|sedna|cua|herdr|dreaming> [auto|agy|codex|devin|gemini|pi|force] <goal>, and /quit.",
         ),
       );
       return true;
@@ -3724,14 +3855,14 @@ export async function runCli(options: CliChannelOptions = {}): Promise<void> {
     await runtime.channel.sendCard(
       makeSystemCard(
         "Personal Agent CLI (Offline Triage Mode)",
-        "No LLM API key detected (DEEPSEEK_API_KEY / ANTHROPIC_API_KEY / OPENAI_API_KEY / GEMINI_API_KEY / OPENROUTER_API_KEY).\nCommands available: /doctor, /slots, /recap, /graph <entity>, /cost [today|7d|30d], /trace <id>, /eval [status|run|failures], /digest [flush], /undo [list|<taskId>], /draft [list|approve <id>|dismiss <id>], /recipes [list|materialize <slug>], /mission [mute <min>|unmute|autonomy <cap> <watch|assist|autonomous>], /tasks, /cancel-wave <waveId>, /worktrees [prune [--force]], /merge <taskId> [--strategy=squash|ff-only|merge], /discard <taskId>, /routes [limit], /new, /compact, /dream [status|diff|rollback|now|proposals|approve|reject], /cron [list|add|del], /remind <when> <msg>, /reminders [--all], /prompt-budget, /obelisk <query>, /approve <id>, /deny <id>, /resume <id> [answer...], /msg <id> <text>, /inspect <id>, /tern (/herdr), /sedna, /ledger <query>, /dispatch <pi|headless|ego|sedna|cua|herdr|dreaming> [auto|agy|codex|devin|gemini|pi|force] <goal>, /quit.",
+        "No LLM API key detected (DEEPSEEK_API_KEY / ANTHROPIC_API_KEY / OPENAI_API_KEY / GEMINI_API_KEY / OPENROUTER_API_KEY).\nCommands available: /doctor, /slots, /recap, /graph <entity>, /cost [today|7d|30d], /trace <id>, /eval [status|run|failures], /digest [flush], /undo [list|<taskId>], /center [refresh|reset], /evo [skills|approve <slug>|disable <slug>|memory-ci], /draft [list|approve <id>|dismiss <id>], /recipes [list|materialize <slug>], /mission [mute <min>|unmute|autonomy <cap> <watch|assist|autonomous>], /tasks, /cancel-wave <waveId>, /worktrees [prune [--force]], /merge <taskId> [--strategy=squash|ff-only|merge], /discard <taskId>, /routes [limit], /new, /compact, /dream [status|diff|rollback|now|proposals|approve|reject], /cron [list|add|del], /remind <when> <msg>, /reminders [--all], /prompt-budget, /obelisk <query>, /approve <id>, /deny <id>, /resume <id> [answer...], /msg <id> <text>, /inspect <id>, /tern (/herdr), /sedna, /ledger <query>, /dispatch <pi|headless|ego|sedna|cua|herdr|dreaming> [auto|agy|codex|devin|gemini|pi|force] <goal>, /quit.",
       ),
     );
   } else {
     await runtime.channel.sendCard(
       makeSystemCard(
         "Personal Agent CLI Ready",
-        "Commands: /doctor, /slots, /recap, /graph <entity>, /cost [today|7d|30d], /trace <id>, /eval [status|run|failures], /digest [flush], /undo [list|<taskId>], /draft [list|approve <id>|dismiss <id>], /recipes [list|materialize <slug>], /mission [mute <min>|unmute|autonomy <cap> <watch|assist|autonomous>], /tasks, /cancel-wave <waveId>, /worktrees [prune [--force]], /merge <taskId> [--strategy=squash|ff-only|merge], /discard <taskId>, /routes [limit], /new, /compact, /dream [status|diff|rollback|now|proposals|approve|reject], /cron [list|add|del], /remind <when> <msg>, /reminders [--all], /prompt-budget, /obelisk <query>, /approve <id>, /deny <id>, /resume <id> [answer...], /msg <id> <text>, /inspect <id>, /tern (/herdr), /sedna, /ledger <query>, /dispatch <pi|headless|ego|sedna|cua|herdr|dreaming> [auto|agy|codex|devin|gemini|pi|force] <goal>, /quit.",
+        "Commands: /doctor, /slots, /recap, /graph <entity>, /cost [today|7d|30d], /trace <id>, /eval [status|run|failures], /digest [flush], /undo [list|<taskId>], /center [refresh|reset], /evo [skills|approve <slug>|disable <slug>|memory-ci], /draft [list|approve <id>|dismiss <id>], /recipes [list|materialize <slug>], /mission [mute <min>|unmute|autonomy <cap> <watch|assist|autonomous>], /tasks, /cancel-wave <waveId>, /worktrees [prune [--force]], /merge <taskId> [--strategy=squash|ff-only|merge], /discard <taskId>, /routes [limit], /new, /compact, /dream [status|diff|rollback|now|proposals|approve|reject], /cron [list|add|del], /remind <when> <msg>, /reminders [--all], /prompt-budget, /obelisk <query>, /approve <id>, /deny <id>, /resume <id> [answer...], /msg <id> <text>, /inspect <id>, /tern (/herdr), /sedna, /ledger <query>, /dispatch <pi|headless|ego|sedna|cua|herdr|dreaming> [auto|agy|codex|devin|gemini|pi|force] <goal>, /quit.",
       ),
     );
   }

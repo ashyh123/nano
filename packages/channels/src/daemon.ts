@@ -10,6 +10,7 @@ import {
   DEFAULT_DREAM_SCHEDULE_MINUTE,
   type DreamPatchGenerator,
   DreamScheduler,
+  evaluateDreamPatchShadow,
   MemoryStore,
 } from "@pa/memory";
 import {
@@ -76,6 +77,7 @@ import {
   formatDiscardResultCard,
   formatDraftList,
   formatDreamDiffBody,
+  formatDreamEvalResult,
   formatDreamProposalsBody,
   formatDreamStatusBody,
   formatEvalSummary,
@@ -90,6 +92,7 @@ import {
   formatRecipeList,
   formatRoutesBody,
   formatSettledInterruptedWavesCard,
+  formatSkillList,
   formatSlotsCard,
   formatTasksBody,
   formatTernStatusBody,
@@ -111,6 +114,11 @@ import {
   resolveSessionDirs,
   runOfflineRecallEvalForMemory,
 } from "./cli.js";
+import {
+  type CommandCenterAdapter,
+  CommandCenterManager,
+  type CommandCenterSnapshot,
+} from "./command-center.js";
 import { CronScheduler } from "./cron-scheduler.js";
 import {
   FeishuAdapter,
@@ -134,10 +142,12 @@ export {
   formatCostSummary,
   formatDigestItems,
   formatDraftList,
+  formatDreamEvalResult,
   formatEvalSummary,
   formatGraphEntity,
   formatMissionStatus,
   formatRecipeList,
+  formatSkillList,
   formatTraceSpans,
   formatUndoList,
   formatUndoResult,
@@ -276,6 +286,7 @@ export interface DaemonOptions {
   dreamGenerator?: DreamPatchGenerator;
   calmGuard?: CalmGuard;
   attentionRouter?: AttentionRouter;
+  commandCenterAdapter?: CommandCenterAdapter | null;
   telegram?: DaemonTelegramOptions;
   feishu?: DaemonFeishuOptions;
   onCard?: (card: LayeredCard) => void;
@@ -288,6 +299,7 @@ export interface DaemonRuntime {
   router: ThinRouter;
   routerPool: RouterSessionPool;
   attentionRouter: AttentionRouter;
+  commandCenter: CommandCenterManager;
   dreamScheduler: DreamScheduler;
   cronScheduler: CronScheduler;
   reminderService: ReminderService;
@@ -908,6 +920,54 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
       } catch {
         // Non-fatal: SSE listener errors must not disrupt daemon operations.
       }
+    }
+  };
+  const buildCommandCenterSnapshot = (): CommandCenterSnapshot => {
+    const active = supervisor
+      .listTasks()
+      .filter((t) => t.status === "running" || t.status === "blocked" || t.status === "queued");
+    const telemetrySummary = memory.telemetry.summarize({
+      sinceIso: resolveCostWindowSinceIso("today"),
+    });
+    return {
+      activeTasks: active.length,
+      activeTaskTitles: active.slice(0, 5).map((t) => t.goal),
+      pendingDrafts: memory.drafts
+        .listDrafts({ status: "pending", limit: 10 })
+        .map((d) => ({ id: d.id, title: d.title })),
+      pendingDigestCount: memory.digestQueue.listPending(100).length,
+      todaySpendUsd: telemetrySummary.totalCostUsd,
+      cacheHitRate: telemetrySummary.cacheHitRate,
+      muteUntil: attentionRouter.getMuteUntil(),
+      activeSkillCount: memory.skills.listSkills({ status: "active", limit: 200 }).length,
+      updatedAt: new Date().toISOString(),
+    };
+  };
+  const commandCenterAdapter: CommandCenterAdapter | null =
+    options.commandCenterAdapter !== undefined
+      ? options.commandCenterAdapter
+      : feishu
+        ? {
+            sendCardWithId: async (card, receiveId) => {
+              const id = await feishu.sendCardWithId(card, receiveId);
+              return id ?? null;
+            },
+            updateCard: async (messageId, card) => {
+              await feishu.updateCard(messageId, card);
+            },
+          }
+        : null;
+  const commandCenter = new CommandCenterManager({
+    dataDir,
+    getSnapshot: buildCommandCenterSnapshot,
+    adapter: commandCenterAdapter,
+    defaultReceiveId: () => feishuOpts?.defaultReceiveId ?? feishu?.getLastReceiveId(),
+  });
+  const scheduleCommandCenterRefresh = (): void => {
+    try {
+      commandCenter.scheduleRefresh();
+    } catch {
+      // Non-fatal: dashboard refresh scheduling must never interrupt daemon flows.
     }
   };
   let dreamScheduler!: DreamScheduler;
@@ -1838,6 +1898,7 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
       }
       if (arg === "flush") {
         const flushed = memory.digestQueue.flushPending();
+        scheduleCommandCenterRefresh();
         await sendReply(makeSystemCard("Digest Briefing", formatDigestItems(flushed, true)));
         return;
       }
@@ -1880,6 +1941,89 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
       return;
     }
 
+    if (line === "/center" || line.startsWith("/center ")) {
+      const arg = line.slice("/center".length).trim().toLowerCase();
+      if (arg === "reset") {
+        commandCenter.reset();
+        await sendReply(
+          makeSystemCard("Command Center Reset", "Cleared saved command-center.json state."),
+        );
+        return;
+      }
+      if (!arg || arg === "refresh") {
+        try {
+          const result = await commandCenter.refreshNow();
+          const status = result.updated
+            ? `updated (${result.messageId ?? "unknown"})`
+            : result.sent
+              ? `sent (${result.messageId ?? "unknown"})`
+              : "preview-only (no live adapter)";
+          await sendReply(
+            LayeredCardSchema.parse({
+              ...result.card,
+              body: `Status: ${status}\n\n${result.card.body}`,
+            }),
+          );
+        } catch (err) {
+          await sendReply(
+            makeSystemCard(
+              "Command Center Error",
+              err instanceof Error ? err.message : String(err),
+            ),
+          );
+        }
+        return;
+      }
+      await sendReply(makeSystemCard("Usage", "/center [refresh|reset]"));
+      return;
+    }
+
+    if (line === "/evo" || line.startsWith("/evo ")) {
+      const arg = line.slice("/evo".length).trim();
+      const tokens = arg.length > 0 ? arg.split(/\s+/) : [];
+      const sub = (tokens[0] ?? "skills").toLowerCase();
+      if (sub === "skills" && tokens.length <= 1) {
+        const skills = memory.skills.listSkills({ limit: 30 });
+        await sendReply(makeSystemCard("Crystallized Skills", formatSkillList(skills)));
+        return;
+      }
+      if ((sub === "approve" || sub === "disable") && tokens.length === 2 && tokens[1]) {
+        const slug = tokens[1];
+        const updated =
+          sub === "approve" ? memory.skills.approveSkill(slug) : memory.skills.disableSkill(slug);
+        if (!updated) {
+          await sendReply(
+            makeSystemCard("Skill Not Found", `No crystallized skill found with slug: ${slug}`),
+          );
+          return;
+        }
+        scheduleCommandCenterRefresh();
+        await sendReply(
+          makeSystemCard(
+            sub === "approve" ? "Skill Approved" : "Skill Disabled",
+            `Slug: ${updated.slug}\nStatus: ${updated.status}`,
+          ),
+        );
+        return;
+      }
+      if (sub === "memory-ci" && tokens.length === 1) {
+        const result = evaluateDreamPatchShadow(memory.db, memory.l1, {
+          upsertSlots: [],
+          deleteSlots: [],
+          upsertTopics: [],
+          archiveTopics: [],
+          pruneNarrativeIds: [],
+          l0Proposals: [],
+        });
+        await sendReply(makeSystemCard("Memory CI", formatDreamEvalResult(result)));
+        return;
+      }
+      await sendReply(
+        makeSystemCard("Usage", "/evo [skills|approve <slug>|disable <slug>|memory-ci]"),
+      );
+      return;
+    }
+
     if (line === "/draft" || line.startsWith("/draft ")) {
       const arg = line.slice("/draft".length).trim();
       const tokens = arg.length > 0 ? arg.split(/\s+/) : [];
@@ -1911,6 +2055,7 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
           draft: updated,
           activity: activityEntry,
         });
+        scheduleCommandCenterRefresh();
         const suggestedCommand =
           sub === "approve" ? extractSuggestedCommand(draft.actionPayloadJson) : undefined;
         const lines = [
@@ -2010,6 +2155,7 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
           autonomyLevel: "assist",
         });
         emitMissionEvent("mission", { type: "mute", muteUntil, activity: activityEntry });
+        scheduleCommandCenterRefresh();
         await sendReply(
           makeSystemCard(
             "Mission Muted",
@@ -2027,6 +2173,7 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
           autonomyLevel: "assist",
         });
         emitMissionEvent("mission", { type: "mute", muteUntil: null, activity: activityEntry });
+        scheduleCommandCenterRefresh();
         await sendReply(
           makeSystemCard("Mission Unmuted", "Proactive notifications are active again."),
         );
@@ -2587,7 +2734,7 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
       await sendReply(
         makeSystemCard(
           "No LLM API Key Configured",
-          "Set an LLM API key for natural-language Router triage. Available commands: /doctor, /slots, /recap, /graph <entity>, /cost [today|7d|30d], /trace <id>, /eval [status|run|failures], /digest [flush], /undo [list|<taskId>], /draft [list|approve <id>|dismiss <id>], /recipes [list|materialize <slug>], /mission [mute <min>|unmute|autonomy <cap> <watch|assist|autonomous>], /new, /compact, /prompt-budget, /obelisk <query>, /approve <id>, /deny <id>, /resume <id> [answer...], /msg <id> <text>, /inspect <id>, /tasks, /cancel-wave <waveId>, /worktrees [prune [--force]], /merge <taskId> [--strategy=squash|ff-only|merge], /discard <taskId>, /routes [limit], /dream [status|diff|rollback|now|proposals|approve|reject], /cron [list|add|del], /remind <when> <msg>, /reminders [--all], /tern (/herdr), /dispatch <pi|headless|ego|sedna|cua|herdr|dreaming> [auto|agy|codex|devin|gemini|pi|force] <goal>.",
+          "Set an LLM API key for natural-language Router triage. Available commands: /doctor, /slots, /recap, /graph <entity>, /cost [today|7d|30d], /trace <id>, /eval [status|run|failures], /digest [flush], /undo [list|<taskId>], /center [refresh|reset], /evo [skills|approve <slug>|disable <slug>|memory-ci], /draft [list|approve <id>|dismiss <id>], /recipes [list|materialize <slug>], /mission [mute <min>|unmute|autonomy <cap> <watch|assist|autonomous>], /new, /compact, /prompt-budget, /obelisk <query>, /approve <id>, /deny <id>, /resume <id> [answer...], /msg <id> <text>, /inspect <id>, /tasks, /cancel-wave <waveId>, /worktrees [prune [--force]], /merge <taskId> [--strategy=squash|ff-only|merge], /discard <taskId>, /routes [limit], /dream [status|diff|rollback|now|proposals|approve|reject], /cron [list|add|del], /remind <when> <msg>, /reminders [--all], /tern (/herdr), /dispatch <pi|headless|ego|sedna|cua|herdr|dreaming> [auto|agy|codex|devin|gemini|pi|force] <goal>.",
         ),
       );
       return;
@@ -2835,6 +2982,7 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
           activity: activityEntry,
           ...(createdDraft ? { draft: createdDraft } : {}),
         });
+        scheduleCommandCenterRefresh();
 
         if (decision.decision === "immediate") {
           const card = createdDraft
@@ -2935,6 +3083,7 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
           autonomyLevel: "assist",
         });
         emitMissionEvent("mission", { type: "mute", muteUntil, activity: activityEntry });
+        scheduleCommandCenterRefresh();
         return { muteUntil };
       },
       onQuickCapture: async (payload: QuickCapturePayload) => {
@@ -3490,6 +3639,7 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
       waveUpdates.clear();
       waveTaskIdHistory.clear();
       progressTracker?.close();
+      commandCenter.stop();
       cronScheduler.stop();
       dreamScheduler.stop();
       if (webhookServer) {
@@ -3522,6 +3672,7 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
     router,
     routerPool,
     attentionRouter,
+    commandCenter,
     dreamScheduler,
     cronScheduler,
     reminderService,
