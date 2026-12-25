@@ -583,14 +583,21 @@ describe("P2 daemon thread routing, stale epoch filtering & agent:// refs", () =
     });
 
     try {
-      const initialEpoch = runtime.router.getAsyncDeliveryEpoch();
-      vi.spyOn(runtime.router, "handleWorkerCompletion").mockImplementation(
-        async (_updates, opts) => {
+      const thread1Router = runtime.routerPool.getOrCreate(
+        "feishu:oc_group_p2:thread:om_root_1",
+      ).router;
+      const staleRouter = runtime.routerPool.getOrCreate(
+        "feishu:oc_group_p2:thread:om_root_stale",
+      ).router;
+      const initialEpoch = staleRouter.getAsyncDeliveryEpoch();
+      const mockCompletionFor =
+        (targetRouter: typeof thread1Router) =>
+        async (_updates: unknown, opts?: { expectedEpoch?: number }) => {
           const expectedEpoch = opts?.expectedEpoch;
           seenExpectedEpochs.push(expectedEpoch);
           if (
             expectedEpoch !== undefined &&
-            expectedEpoch !== runtime.router.getAsyncDeliveryEpoch()
+            expectedEpoch !== targetRouter.getAsyncDeliveryEpoch()
           ) {
             return null;
           }
@@ -609,7 +616,12 @@ describe("P2 daemon thread routing, stale epoch filtering & agent:// refs", () =
             systemPrompt: "",
             l0Sha256: "sha",
           };
-        },
+        };
+      vi.spyOn(thread1Router, "handleWorkerCompletion").mockImplementation(
+        mockCompletionFor(thread1Router),
+      );
+      vi.spyOn(staleRouter, "handleWorkerCompletion").mockImplementation(
+        mockCompletionFor(staleRouter),
       );
 
       runtime.supervisor.registerRunner("pi", {
@@ -639,8 +651,8 @@ describe("P2 daemon thread routing, stale epoch filtering & agent:// refs", () =
       });
 
       // 1. Dispatch via Feishu group thread message -> progress card, block approval card, completion callback all hit om_root_1
-      vi.spyOn(runtime.router, "handleMessage").mockImplementationOnce(async () => {
-        await runtime.router.dispatchTask({
+      vi.spyOn(thread1Router, "handleMessage").mockImplementationOnce(async () => {
+        await thread1Router.dispatchTask({
           taskId: "pi-thread-1",
           workerKind: "pi",
           goal: "话题内任务",
@@ -728,8 +740,8 @@ describe("P2 daemon thread routing, stale epoch filtering & agent:// refs", () =
       // 2. Dispatch a task under initialEpoch, advance epoch via /new, verify stale null silently drops fallback card
       feishuCalls.length = 0;
       seenExpectedEpochs.length = 0;
-      vi.spyOn(runtime.router, "handleMessage").mockImplementationOnce(async () => {
-        await runtime.router.dispatchTask({
+      vi.spyOn(staleRouter, "handleMessage").mockImplementationOnce(async () => {
+        await staleRouter.dispatchTask({
           taskId: "pi-stale-1",
           workerKind: "pi",
           goal: "旧会话任务",
@@ -760,8 +772,8 @@ describe("P2 daemon thread routing, stale epoch filtering & agent:// refs", () =
           },
         },
       });
-      await runtime.router.newSession();
-      expect(runtime.router.getAsyncDeliveryEpoch()).toBeGreaterThan(initialEpoch);
+      await staleRouter.newSession();
+      expect(staleRouter.getAsyncDeliveryEpoch()).toBeGreaterThan(initialEpoch);
       await runtime.supervisor.waitForTask("pi-stale-1");
       await waitForCondition(
         () => seenExpectedEpochs.includes(initialEpoch),

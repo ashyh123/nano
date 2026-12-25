@@ -8,10 +8,11 @@ import type { RouterModelBackend } from "@pa/router";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ChannelInboundMessage } from "./adapter.js";
 import { buildWorkerCompletionUpdate, parseDispatchArgs } from "./cli.js";
-import { createDaemonRuntime } from "./daemon.js";
+import { createDaemonRuntime, loadFeishuLastTarget, saveFeishuLastTarget } from "./daemon.js";
 import {
   FeishuAdapter,
   type FeishuWsClientFactory,
+  type FeishuWsClientFactoryParams,
   formatFeishuInteractiveCard,
   formatFeishuPlainText,
   parseFeishuImageContent,
@@ -1589,7 +1590,8 @@ describe("FeishuAdapter", () => {
           },
         ],
       });
-      vi.spyOn(runtime.router, "handleMessage").mockImplementationOnce(async () => {
+      const quietRouter = runtime.routerPool.getOrCreate("feishu:oc_quiet_1:main").router;
+      vi.spyOn(quietRouter, "handleMessage").mockImplementationOnce(async () => {
         emittedCards.push(dialogueCard, provenanceCard);
         return {
           reply: dialogueCard.body,
@@ -2113,7 +2115,10 @@ describe("FeishuAdapter", () => {
         title: "已记录",
         body: "保存了任务记录",
       });
-      vi.spyOn(runtime.router, "handleMessage").mockImplementationOnce(async () => ({
+      const presenceRouter = runtime.routerPool.getOrCreate(
+        "feishu:oc_presence_filter:main",
+      ).router;
+      vi.spyOn(presenceRouter, "handleMessage").mockImplementationOnce(async () => ({
         reply: dialogueCard.body,
         cards: [dialogueCard, memProv, workerProv, recordedCard],
         provenance: [],
@@ -3039,5 +3044,279 @@ describe("TaskProgressTracker", () => {
     await vi.advanceTimersByTimeAsync(1500);
     expect(factoryCount).toBe(3);
     vi.useRealTimers();
+  });
+
+  it("passes wsConfig.pingTimeout=30 and lifecycle callbacks to WSClient and reconnects on dead getConnectionStatus()", async () => {
+    vi.useFakeTimers();
+    const capturedParams: FeishuWsClientFactoryParams[] = [];
+    let currentSdkState: "idle" | "connecting" | "connected" | "reconnecting" | "failed" =
+      "connected";
+
+    const adapter = new FeishuAdapter({
+      config: { appId: "cli_lc_test", appSecret: "lc-secret-redact" },
+      fetchImpl: async () => jsonResponse({ code: 0 }),
+      wsReconnectWatchdogMs: 500,
+      wsClientFactory: (params) => {
+        capturedParams.push(params);
+        return {
+          start: async () => {},
+          close: () => {},
+          getConnectionStatus: () => ({ state: currentSdkState, reconnectAttempts: 0 }),
+        };
+      },
+    });
+
+    await adapter.start();
+    expect(capturedParams).toHaveLength(1);
+    expect(capturedParams[0]?.wsConfig).toEqual({ pingTimeout: 30 });
+
+    // Lifecycle callbacks update health state accurately.
+    capturedParams[0]?.onReconnecting();
+    expect(adapter.getHealth().state).toBe("reconnecting");
+
+    capturedParams[0]?.onReconnected();
+    expect(adapter.getHealth().state).toBe("connected");
+    expect(adapter.getHealth().reconnectCount).toBe(1);
+
+    capturedParams[0]?.onError(new Error("socket lc-secret-redact down"));
+    expect(adapter.getHealth().state).toBe("error");
+    expect(adapter.getHealth().lastError).toBe("socket [REDACTED] down");
+    expect(adapter.getHealth().wsErrorCount).toBe(1);
+
+    capturedParams[0]?.onReady();
+    expect(adapter.getHealth().state).toBe("connected");
+    expect(adapter.getHealth().consecutiveErrors).toBe(0);
+
+    // Dead getConnectionStatus() is reflected in getHealth() and triggers watchdog reconnect.
+    currentSdkState = "failed";
+    expect(adapter.getHealth().state).toBe("error");
+
+    await vi.advanceTimersByTimeAsync(550);
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(capturedParams).toHaveLength(2);
+
+    // Idle socket while running reports "disconnected" and also triggers reconnect.
+    currentSdkState = "idle";
+    expect(adapter.getHealth().state).toBe("disconnected");
+    await vi.advanceTimersByTimeAsync(550);
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(capturedParams).toHaveLength(3);
+
+    await adapter.stop();
+    vi.useRealTimers();
+  });
+
+  it("supports setLastReceiveId/getLastReceiveId and persists/hydrates feishu-last-target.json", async () => {
+    const adapter = new FeishuAdapter({
+      config: { appId: "cli_target", appSecret: "target-secret" },
+      fetchImpl: async () => jsonResponse({ code: 0 }),
+    });
+    expect(adapter.getLastReceiveId()).toBeUndefined();
+    adapter.setLastReceiveId("   ");
+    expect(adapter.getLastReceiveId()).toBeUndefined();
+    adapter.setLastReceiveId("  oc_saved_123  ");
+    expect(adapter.getLastReceiveId()).toBe("oc_saved_123");
+
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pa-feishu-target-"));
+    const l0Dir = path.join(tmpDir, "l0");
+    fs.mkdirSync(l0Dir, { recursive: true });
+    fs.writeFileSync(path.join(l0Dir, "identity.md"), "# Identity\nTest", "utf8");
+    fs.writeFileSync(path.join(l0Dir, "profile.md"), "# Profile\nTest", "utf8");
+    fs.writeFileSync(path.join(l0Dir, "rules.md"), "# Rules\nTest", "utf8");
+    const dataDir = path.join(tmpDir, "data");
+    saveFeishuLastTarget(dataDir, "oc_persisted_chat");
+    expect(loadFeishuLastTarget(dataDir)?.receiveId).toBe("oc_persisted_chat");
+
+    const sockPath = path.join(testSocketDir, `pa-ftarget-${process.pid}-${Date.now()}.sock`);
+    const prevReceiveId = process.env.FEISHU_RECEIVE_ID;
+    const prevDefaultReceiveId = process.env.FEISHU_DEFAULT_RECEIVE_ID;
+    delete process.env.FEISHU_RECEIVE_ID;
+    delete process.env.FEISHU_DEFAULT_RECEIVE_ID;
+    const runtime = await createDaemonRuntime({
+      dataDir,
+      l0Dir,
+      socketPath: sockPath,
+      startImAdapters: false,
+      feishu: {
+        appId: "cli_target",
+        appSecret: "target-secret",
+        fetchImpl: async () => jsonResponse({ code: 0 }),
+      },
+    });
+    try {
+      expect(runtime.feishu?.getLastReceiveId()).toBe("oc_persisted_chat");
+
+      // New inbound message persists updated target to disk.
+      await runtime.handleInboundMessage(
+        {
+          id: "feishu-msg-om_new",
+          channel: "feishu",
+          senderId: "ou_1",
+          text: "/slots",
+          sessionId: "feishu:oc_updated_chat",
+          metadata: { messageId: "om_new", chatId: "oc_updated_chat" },
+          receivedAt: new Date().toISOString(),
+        },
+        async () => {},
+      );
+      expect(loadFeishuLastTarget(dataDir)?.receiveId).toBe("oc_updated_chat");
+      expect(runtime.feishu?.getLastReceiveId()).toBe("oc_updated_chat");
+    } finally {
+      await runtime.stop();
+      if (prevReceiveId === undefined) {
+        delete process.env.FEISHU_RECEIVE_ID;
+      } else {
+        process.env.FEISHU_RECEIVE_ID = prevReceiveId;
+      }
+      if (prevDefaultReceiveId === undefined) {
+        delete process.env.FEISHU_DEFAULT_RECEIVE_ID;
+      } else {
+        process.env.FEISHU_DEFAULT_RECEIVE_ID = prevDefaultReceiveId;
+      }
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+      fs.rmSync(sockPath, { force: true });
+    }
+  });
+
+  it("keeps Feishu Turn 1 -> Turn 2 replies in the same Router session via messageSessionAliases", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pa-feishu-alias-"));
+    const l0Dir = path.join(tmpDir, "l0");
+    fs.mkdirSync(l0Dir, { recursive: true });
+    fs.writeFileSync(path.join(l0Dir, "identity.md"), "# Identity\nTest", "utf8");
+    fs.writeFileSync(path.join(l0Dir, "profile.md"), "# Profile\nTest", "utf8");
+    fs.writeFileSync(path.join(l0Dir, "rules.md"), "# Rules\nTest", "utf8");
+    const sockPath = path.join(testSocketDir, `pa-falias-${process.pid}-${Date.now()}.sock`);
+
+    const fakeBackend: RouterModelBackend = {
+      async runTurn(ctx) {
+        return { text: `echo:${ctx.userMessage}` };
+      },
+    };
+
+    const runtime = await createDaemonRuntime({
+      dataDir: path.join(tmpDir, "data"),
+      l0Dir,
+      socketPath: sockPath,
+      startImAdapters: false,
+      routerBackend: fakeBackend,
+    });
+
+    try {
+      // Turn 1: top-level message om_A -> feishu:oc_grp:main
+      await runtime.handleInboundMessage(
+        {
+          id: "feishu-msg-om_A",
+          channel: "feishu",
+          senderId: "ou_1",
+          text: "turn 1 hello",
+          sessionId: "feishu:oc_grp",
+          metadata: { messageId: "om_A", chatId: "oc_grp", chatType: "group" },
+          receivedAt: new Date().toISOString(),
+        },
+        async () => {},
+      );
+      expect(runtime.routerPool.get("feishu:oc_grp:main")).toBeDefined();
+      expect(runtime.routerPool.get("feishu:oc_grp:thread:omt_1")).toBeUndefined();
+
+      // Turn 2: reply inside thread rooted at om_A -> must reuse feishu:oc_grp:main
+      await runtime.handleInboundMessage(
+        {
+          id: "feishu-msg-om_B",
+          channel: "feishu",
+          senderId: "ou_1",
+          text: "turn 2 followup",
+          sessionId: "feishu:oc_grp",
+          metadata: {
+            messageId: "om_B",
+            chatId: "oc_grp",
+            chatType: "group",
+            rootId: "om_A",
+            threadId: "omt_1",
+          },
+          receivedAt: new Date().toISOString(),
+        },
+        async () => {},
+      );
+      expect(runtime.routerPool.get("feishu:oc_grp:thread:omt_1")).toBeUndefined();
+      expect(
+        runtime.routerPool.listSessions().filter((s) => s.sessionKey.startsWith("feishu:oc_grp")),
+      ).toHaveLength(1);
+
+      // Turn 3: message referencing only threadId omt_1 -> still reuses feishu:oc_grp:main
+      await runtime.handleInboundMessage(
+        {
+          id: "feishu-msg-om_C",
+          channel: "feishu",
+          senderId: "ou_1",
+          text: "turn 3 still same thread",
+          sessionId: "feishu:oc_grp",
+          metadata: {
+            messageId: "om_C",
+            chatId: "oc_grp",
+            chatType: "group",
+            threadId: "omt_1",
+          },
+          receivedAt: new Date().toISOString(),
+        },
+        async () => {},
+      );
+      expect(runtime.routerPool.get("feishu:oc_grp:thread:omt_1")).toBeUndefined();
+      expect(
+        runtime.routerPool.listSessions().filter((s) => s.sessionKey.startsWith("feishu:oc_grp")),
+      ).toHaveLength(1);
+    } finally {
+      await runtime.stop();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+      fs.rmSync(sockPath, { force: true });
+    }
+  });
+
+  it("marks recovered blocked task as failed via onRecoveredResume instead of silently completing", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pa-recovered-blocked-"));
+    const dataDir = path.join(tmpDir, "data");
+    const l0Dir = path.join(tmpDir, "l0");
+    fs.mkdirSync(dataDir, { recursive: true });
+    fs.mkdirSync(l0Dir, { recursive: true });
+    fs.writeFileSync(path.join(l0Dir, "identity.md"), "# Identity\nTest", "utf8");
+    fs.writeFileSync(path.join(l0Dir, "profile.md"), "# Profile\nTest", "utf8");
+    fs.writeFileSync(path.join(l0Dir, "rules.md"), "# Rules\nTest", "utf8");
+
+    const { DurableTaskStore } = await import("@pa/supervisor");
+    const store = new DurableTaskStore(path.join(dataDir, "supervisor.db"));
+    const nowIso = new Date().toISOString();
+    store.upsertTask({
+      taskId: "sedna-stale-1",
+      workerKind: "sedna",
+      goal: "stale blocked task",
+      status: "blocked",
+      blockKind: "approval_required",
+      blockReason: "Confirm action",
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    });
+    store.close();
+
+    const sockPath = path.join(testSocketDir, `pa-recblk-${process.pid}-${Date.now()}.sock`);
+    const runtime = await createDaemonRuntime({
+      dataDir,
+      l0Dir,
+      socketPath: sockPath,
+      startImAdapters: false,
+    });
+
+    try {
+      expect(runtime.recovery.recoveredBlockedCount).toBe(1);
+      runtime.supervisor.resumeTask("sedna-stale-1", { approved: true });
+      const finalRecord = await runtime.supervisor.waitForTask("sedna-stale-1");
+      expect(finalRecord.status).toBe("failed");
+      expect(finalRecord.error).toContain("expired");
+      expect(finalRecord.error).toContain("re-dispatch");
+    } finally {
+      await runtime.stop();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+      fs.rmSync(sockPath, { force: true });
+    }
   });
 });

@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { randomUUID } from "node:crypto";
+import fs from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import {
@@ -25,6 +26,7 @@ import {
   type TelemetrySummary,
   type WaveStatus,
   type WaveWakeMode,
+  type WorkerDoneReceipt,
   type WorkerTaskSpec,
   WorkerTaskSpecSchema,
 } from "@pa/protocol";
@@ -97,10 +99,68 @@ import {
 } from "./feishu-adapter.js";
 import { extractMediaFromReceipt, TaskProgressTracker } from "./progress-tracker.js";
 import { type PopupRunner, ReminderService, runRemindCommand } from "./reminder-service.js";
+import { DEFAULT_SESSION_KEY, RouterSessionPool, resolveThreadSessionKey } from "./router-pool.js";
 import { TelegramAdapter } from "./telegram-adapter.js";
 import { DEFAULT_WEBHOOK_HOST, SednaWebhookServer } from "./webhook-server.js";
 
 const DEFAULT_WEBHOOK_PORT = 18790;
+const FEISHU_LAST_TARGET_FILENAME = "feishu-last-target.json";
+const MAX_MESSAGE_SESSION_ALIASES = 500;
+
+const FeishuLastTargetSchema = z.object({
+  receiveId: z.string().trim().min(1),
+  updatedAt: z.string().optional(),
+});
+
+export function loadFeishuLastTarget(
+  dataDir: string,
+): { receiveId: string; updatedAt?: string } | null {
+  const filePath = path.join(dataDir, FEISHU_LAST_TARGET_FILENAME);
+  try {
+    if (!fs.existsSync(filePath)) {
+      return null;
+    }
+    const raw = JSON.parse(fs.readFileSync(filePath, "utf8")) as unknown;
+    const parsed = FeishuLastTargetSchema.safeParse(raw);
+    return parsed.success ? parsed.data : null;
+  } catch {
+    return null;
+  }
+}
+
+export function saveFeishuLastTarget(dataDir: string, receiveId: string): void {
+  const trimmed = receiveId.trim();
+  if (!trimmed) {
+    return;
+  }
+  const filePath = path.join(dataDir, FEISHU_LAST_TARGET_FILENAME);
+  const tmpPath = `${filePath}.tmp-${process.pid}-${randomUUID().slice(0, 8)}`;
+  try {
+    fs.mkdirSync(dataDir, { recursive: true });
+    const payload = JSON.stringify(
+      { receiveId: trimmed, updatedAt: new Date().toISOString() },
+      null,
+      2,
+    );
+    fs.writeFileSync(tmpPath, `${payload}\n`, "utf8");
+    fs.renameSync(tmpPath, filePath);
+  } catch {
+    try {
+      fs.rmSync(tmpPath, { force: true });
+    } catch {
+      // Ignore cleanup failures.
+    }
+  }
+}
+
+function isDeniedResumePayload(payload: unknown): boolean {
+  return (
+    typeof payload === "object" &&
+    payload !== null &&
+    "approved" in payload &&
+    (payload as { approved?: unknown }).approved === false
+  );
+}
 
 const RouterPromptPayloadSchema = z.object({
   prompt: z.string().min(1),
@@ -127,6 +187,7 @@ export interface FeishuTargetContext {
   receiveId: string;
   replyToMessageId?: string;
   rootId?: string;
+  threadId?: string;
   chatType?: string;
 }
 
@@ -173,6 +234,7 @@ export interface DaemonRuntime {
   memory: MemoryStore;
   supervisor: TaskSupervisor;
   router: ThinRouter;
+  routerPool: RouterSessionPool;
   dreamScheduler: DreamScheduler;
   cronScheduler: CronScheduler;
   reminderService: ReminderService;
@@ -404,6 +466,26 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
     tern,
     storePath: supervisorStorePath,
     artifactDir: path.join(dataDir, "artifacts"),
+    onRecoveredResume: (record, payload) => {
+      const denied = isDeniedResumePayload(payload);
+      const summary = denied
+        ? `Approval denied for recovered task ${record.taskId} (${record.workerKind}): pre-restart worker handle has expired; please re-dispatch if still needed.`
+        : `Recovered blocked task ${record.taskId} (${record.workerKind}) cannot continue because its pre-restart worker handle expired after daemon restart. Please re-dispatch this task.`;
+      const receipt: WorkerDoneReceipt = {
+        taskId: record.taskId,
+        workerKind: record.workerKind,
+        status: "failed",
+        summary,
+        artifacts: [],
+        verification: { passed: false, evidence: summary },
+        fileTrails: [],
+        nextActions: [`Re-dispatch ${record.taskId} if still needed.`],
+      };
+      log(`recovered blocked task resume rejected: ${record.taskId} (denied=${denied})`);
+      // TaskSupervisor.onRecoveredResume ignores return values and only avoids marking
+      // the task "completed" when the callback throws.
+      throw new Error(receipt.summary);
+    },
   });
   supervisor.registerRunner(
     "pi",
@@ -496,6 +578,16 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
         logger: log,
       })
     : null;
+
+  let lastPersistedFeishuReceiveId: string | undefined;
+  if (feishu && !feishuOpts?.defaultReceiveId) {
+    const saved = loadFeishuLastTarget(dataDir);
+    if (saved) {
+      feishu.setLastReceiveId(saved.receiveId);
+      lastPersistedFeishuReceiveId = saved.receiveId;
+      log(`feishu hydrated lastReceiveId from ${FEISHU_LAST_TARGET_FILENAME}`);
+    }
+  }
 
   type ReplyTarget = (card: LayeredCard) => Promise<void>;
   interface WaveDispatchedInfo {
@@ -592,14 +684,15 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
   const taskReplyTargets = new Map<string, ReplyTarget>();
   const taskFeishuTargets = new Map<string, FeishuTargetContext>();
   const taskEpochs = new Map<string, number>();
+  const taskSessionKeys = new Map<string, string>();
   const waveReplyTargets = new Map<string, ReplyTarget>();
   const waveFeishuTargets = new Map<string, FeishuTargetContext>();
   const waveEpochs = new Map<string, number>();
+  const waveSessionKeys = new Map<string, string>();
   const waveUpdates = new Map<string, Map<string, WorkerCompletionUpdateWithWave>>();
   const waveTaskIdHistory = new Map<string, Set<string>>();
   const settledWaveIds = new Set<string>();
   const dispatchedSpecs = new Map<string, WorkerTaskSpec>();
-  let routerRef: ThinRouter | undefined;
 
   const markWaveSettled = (waveId: string): void => {
     if (settledWaveIds.has(waveId)) {
@@ -649,24 +742,7 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
     feishuTarget?: FeishuTargetContext;
     boundTaskIds: Set<string>;
   }
-  let activeInboundContext: InboundContext | null = null;
-  let inboundRouterQueue: Promise<void> = Promise.resolve();
-  const runOnRouterQueue = <T>(ctx: InboundContext | null, fn: () => Promise<T>): Promise<T> => {
-    const run = async (): Promise<T> => {
-      activeInboundContext = ctx;
-      try {
-        return await fn();
-      } finally {
-        activeInboundContext = null;
-      }
-    };
-    const next = inboundRouterQueue.then(run, run);
-    inboundRouterQueue = next.then(
-      () => undefined,
-      () => undefined,
-    );
-    return next;
-  };
+  const activeInboundContextBySession = new Map<string, InboundContext>();
 
   const telegramHasDefaultTarget = Boolean(telegramOpts?.defaultChatId);
   const progressTracker =
@@ -777,112 +853,242 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
   });
 
   const activeNeedInputTaskIds = new Map<string, number>();
-  const routerOptions: ThinRouterOptionsWithWave = {
-    memory,
-    supervisor,
-    reminders: reminderService,
-    ...(options.routerBackend ? { backend: options.routerBackend } : {}),
-    sessionDir: routerSessionDir,
-    persistSession: true,
-    calmGuard,
-    alwaysSurfaceDreamCard: options.alwaysSurfaceDreamCard ?? false,
-    channel: "daemon",
-    onActivity: () => {
-      dreamScheduler?.recordUserActivity();
-    },
-    onWaveDispatched: (info) => {
-      const epoch = info.epoch ?? getRouterEpoch(routerRef);
-      if (epoch !== undefined) {
-        waveEpochs.set(info.waveId, epoch);
+  const activeRouters = new Set<ThinRouter>();
+  const disposedRouters = new WeakSet<ThinRouter>();
+  const pendingRouterDisposals = new Set<Promise<void>>();
+  const messageSessionAliases = new Map<string, string>();
+  let suppressingPooledDreamCards = false;
+
+  const recordMessageSessionAlias = (id: string | undefined, sessionKey: string): void => {
+    const trimmed = id?.trim();
+    if (!trimmed) {
+      return;
+    }
+    if (messageSessionAliases.get(trimmed) === sessionKey) {
+      return;
+    }
+    messageSessionAliases.delete(trimmed);
+    messageSessionAliases.set(trimmed, sessionKey);
+    while (messageSessionAliases.size > MAX_MESSAGE_SESSION_ALIASES) {
+      const oldest = messageSessionAliases.keys().next().value;
+      if (oldest === undefined) {
+        break;
       }
-      progressTracker?.registerWave(info.waveId, {
-        ...(info.goal ? { goal: info.goal } : {}),
-        taskIds: info.taskIds,
-        wakeMode: info.wakeMode,
-      });
-      for (const taskId of info.taskIds) {
-        recordWaveTaskHistory(info.waveId, taskId);
-        if (epoch !== undefined) {
-          taskEpochs.set(taskId, epoch);
-        }
-      }
-      if (activeInboundContext) {
-        if (!settledWaveIds.has(info.waveId)) {
-          waveReplyTargets.set(info.waveId, activeInboundContext.reply);
-          if (activeInboundContext.feishuTarget) {
-            waveFeishuTargets.set(info.waveId, activeInboundContext.feishuTarget);
-          }
-        }
-        for (const taskId of info.taskIds) {
-          activeInboundContext.boundTaskIds.add(taskId);
-          taskReplyTargets.set(taskId, activeInboundContext.reply);
-          if (activeInboundContext.feishuTarget) {
-            taskFeishuTargets.set(taskId, activeInboundContext.feishuTarget);
-          }
-        }
-      }
-    },
-    onTaskDispatched: (record, spec, epochOrMeta) => {
-      dispatchedSpecs.set(record.taskId, spec);
-      const callbackEpoch = typeof epochOrMeta === "number" ? epochOrMeta : epochOrMeta?.epoch;
-      const epoch =
-        callbackEpoch ?? (record as { epoch?: number }).epoch ?? getRouterEpoch(routerRef);
-      if (epoch !== undefined) {
-        taskEpochs.set(record.taskId, epoch);
-      }
-      const waveId = spec.waveId ?? record.waveId;
-      if (waveId) {
-        if (epoch !== undefined && !waveEpochs.has(waveId)) {
-          waveEpochs.set(waveId, epoch);
-        }
-        const waveRecord = supervisor.getWave(waveId);
-        progressTracker?.registerWave(waveId, {
-          ...(waveRecord?.goal ? { goal: waveRecord.goal } : { goal: spec.goal }),
-          taskIds: waveRecord?.taskIds ?? [record.taskId],
-          ...(spec.wakeMode || waveRecord?.wakeMode
-            ? { wakeMode: spec.wakeMode ?? waveRecord?.wakeMode }
-            : {}),
-        });
-        recordWaveTaskHistory(waveId, record.taskId);
-      }
-      if (activeInboundContext) {
-        activeInboundContext.boundTaskIds.add(record.taskId);
-        taskReplyTargets.set(record.taskId, activeInboundContext.reply);
-        if (activeInboundContext.feishuTarget) {
-          taskFeishuTargets.set(record.taskId, activeInboundContext.feishuTarget);
-        }
-        if (waveId && !settledWaveIds.has(waveId)) {
-          waveReplyTargets.set(waveId, activeInboundContext.reply);
-          if (activeInboundContext.feishuTarget) {
-            waveFeishuTargets.set(waveId, activeInboundContext.feishuTarget);
-          }
-        }
-      }
-    },
-    onCard: (card) => {
-      options.onCard?.(card);
-      if (card.taskId && activeNeedInputTaskIds.has(card.taskId) && isNeedInputDecisionCard(card)) {
-        const isAutoAnswer = card.kind === "memory" && card.title === "Auto-Answered Worker Input";
-        if (
-          !isAutoAnswer ||
-          router.calm.shouldSurfaceBackgroundEvent({ kind: "need_input_auto" }).surface
-        ) {
-          const waveId = supervisor.getTask(card.taskId)?.waveId;
-          const targetReply =
-            taskReplyTargets.get(card.taskId) ??
-            (waveId ? waveReplyTargets.get(waveId) : undefined) ??
-            broadcastToIm;
-          void targetReply(withBatchHint(card, waveId)).catch((err) => {
-            log(`need_input card send error: ${err instanceof Error ? err.message : String(err)}`);
-          });
-        }
-      }
-    },
+      messageSessionAliases.delete(oldest);
+    }
   };
-  const router = new ThinRouter(routerOptions);
-  routerRef = router;
+
+  const hasActiveTaskForSession = (sessionKey: string): boolean => {
+    for (const key of taskSessionKeys.values()) {
+      if (key === sessionKey) {
+        return true;
+      }
+    }
+    for (const key of waveSessionKeys.values()) {
+      if (key === sessionKey) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  const disposeRouter = (targetRouter: ThinRouter): Promise<void> => {
+    if (disposedRouters.has(targetRouter)) {
+      return Promise.resolve();
+    }
+    disposedRouters.add(targetRouter);
+    activeRouters.delete(targetRouter);
+    const p = targetRouter.dispose().catch((err) => {
+      log(`router dispose error: ${err instanceof Error ? err.message : String(err)}`);
+    });
+    pendingRouterDisposals.add(p);
+    void p.finally(() => {
+      pendingRouterDisposals.delete(p);
+    });
+    return p;
+  };
+
+  const createRouterForSession = (sessionKey: string, sessionDir?: string): ThinRouter => {
+    const epochRef: { router?: ThinRouter } = {};
+    const routerOptions: ThinRouterOptionsWithWave = {
+      memory,
+      supervisor,
+      reminders: reminderService,
+      ...(options.routerBackend ? { backend: options.routerBackend } : {}),
+      ...(sessionDir !== undefined ? { sessionDir } : {}),
+      persistSession: true,
+      calmGuard,
+      alwaysSurfaceDreamCard: options.alwaysSurfaceDreamCard ?? false,
+      channel: "daemon",
+      onActivity: () => {
+        dreamScheduler?.recordUserActivity();
+      },
+      onWaveDispatched: (info) => {
+        waveSessionKeys.set(info.waveId, sessionKey);
+        const epoch = info.epoch ?? getRouterEpoch(epochRef.router);
+        if (epoch !== undefined) {
+          waveEpochs.set(info.waveId, epoch);
+        }
+        progressTracker?.registerWave(info.waveId, {
+          ...(info.goal ? { goal: info.goal } : {}),
+          taskIds: info.taskIds,
+          wakeMode: info.wakeMode,
+        });
+        for (const taskId of info.taskIds) {
+          recordWaveTaskHistory(info.waveId, taskId);
+          taskSessionKeys.set(taskId, sessionKey);
+          if (epoch !== undefined) {
+            taskEpochs.set(taskId, epoch);
+          }
+        }
+        const activeCtx = activeInboundContextBySession.get(sessionKey);
+        if (activeCtx) {
+          if (!settledWaveIds.has(info.waveId)) {
+            waveReplyTargets.set(info.waveId, activeCtx.reply);
+            if (activeCtx.feishuTarget) {
+              waveFeishuTargets.set(info.waveId, activeCtx.feishuTarget);
+            }
+          }
+          for (const taskId of info.taskIds) {
+            activeCtx.boundTaskIds.add(taskId);
+            taskReplyTargets.set(taskId, activeCtx.reply);
+            if (activeCtx.feishuTarget) {
+              taskFeishuTargets.set(taskId, activeCtx.feishuTarget);
+            }
+          }
+        }
+      },
+      onTaskDispatched: (record, spec, epochOrMeta) => {
+        dispatchedSpecs.set(record.taskId, spec);
+        taskSessionKeys.set(record.taskId, sessionKey);
+        const callbackEpoch = typeof epochOrMeta === "number" ? epochOrMeta : epochOrMeta?.epoch;
+        const epoch =
+          callbackEpoch ?? (record as { epoch?: number }).epoch ?? getRouterEpoch(epochRef.router);
+        if (epoch !== undefined) {
+          taskEpochs.set(record.taskId, epoch);
+        }
+        const waveId = spec.waveId ?? record.waveId;
+        if (waveId) {
+          waveSessionKeys.set(waveId, sessionKey);
+          if (epoch !== undefined && !waveEpochs.has(waveId)) {
+            waveEpochs.set(waveId, epoch);
+          }
+          const waveRecord = supervisor.getWave(waveId);
+          progressTracker?.registerWave(waveId, {
+            ...(waveRecord?.goal ? { goal: waveRecord.goal } : { goal: spec.goal }),
+            taskIds: waveRecord?.taskIds ?? [record.taskId],
+            ...(spec.wakeMode || waveRecord?.wakeMode
+              ? { wakeMode: spec.wakeMode ?? waveRecord?.wakeMode }
+              : {}),
+          });
+          recordWaveTaskHistory(waveId, record.taskId);
+        }
+        const activeCtx = activeInboundContextBySession.get(sessionKey);
+        if (activeCtx) {
+          activeCtx.boundTaskIds.add(record.taskId);
+          taskReplyTargets.set(record.taskId, activeCtx.reply);
+          if (activeCtx.feishuTarget) {
+            taskFeishuTargets.set(record.taskId, activeCtx.feishuTarget);
+          }
+          if (waveId && !settledWaveIds.has(waveId)) {
+            waveReplyTargets.set(waveId, activeCtx.reply);
+            if (activeCtx.feishuTarget) {
+              waveFeishuTargets.set(waveId, activeCtx.feishuTarget);
+            }
+          }
+        }
+      },
+      onCard: (card) => {
+        if (suppressingPooledDreamCards && card.kind === "memory") {
+          return;
+        }
+        options.onCard?.(card);
+        if (
+          card.taskId &&
+          activeNeedInputTaskIds.has(card.taskId) &&
+          isNeedInputDecisionCard(card)
+        ) {
+          const isAutoAnswer =
+            card.kind === "memory" && card.title === "Auto-Answered Worker Input";
+          const ownerRouter = epochRef.router;
+          if (
+            !isAutoAnswer ||
+            !ownerRouter ||
+            ownerRouter.calm.shouldSurfaceBackgroundEvent({ kind: "need_input_auto" }).surface
+          ) {
+            const waveId = supervisor.getTask(card.taskId)?.waveId;
+            const targetReply =
+              taskReplyTargets.get(card.taskId) ??
+              (waveId ? waveReplyTargets.get(waveId) : undefined) ??
+              broadcastToIm;
+            void targetReply(withBatchHint(card, waveId)).catch((err) => {
+              log(
+                `need_input card send error: ${err instanceof Error ? err.message : String(err)}`,
+              );
+            });
+          }
+        }
+      },
+    };
+    const instance = new ThinRouter(routerOptions);
+    epochRef.router = instance;
+    activeRouters.add(instance);
+    return instance;
+  };
+
+  const routerPool = new RouterSessionPool({
+    createRouter: createRouterForSession,
+    baseSessionDir: routerSessionDir,
+    canEvict: (sessionKey) => !hasActiveTaskForSession(sessionKey),
+    onEvict: (_sessionKey, evictedRouter) => {
+      void disposeRouter(evictedRouter);
+    },
+  });
+  const router = routerPool.getDefault();
+
+  const notifyAllRoutersDreamCompleted = (
+    record: DreamRunRecord,
+  ): ReturnType<ThinRouter["notifyDreamCompleted"]> => {
+    const defaultResult = router.notifyDreamCompleted(record);
+    suppressingPooledDreamCards = true;
+    try {
+      for (const pooledRouter of routerPool.listRouters()) {
+        if (pooledRouter === router) {
+          continue;
+        }
+        pooledRouter.notifyDreamCompleted(record);
+      }
+    } finally {
+      suppressingPooledDreamCards = false;
+    }
+    return defaultResult;
+  };
+
+  const getRouterForTask = (taskId: string): ThinRouter => {
+    const sessionKey = taskSessionKeys.get(taskId) ?? DEFAULT_SESSION_KEY;
+    return routerPool.get(sessionKey) ?? router;
+  };
+
+  const runOnSessionQueue = <T>(
+    sessionKey: string,
+    ctx: InboundContext | null,
+    fn: (sessionRouter: ThinRouter) => Promise<T>,
+  ): Promise<T> =>
+    routerPool.runOnSessionQueue(sessionKey, async (sessionRouter) => {
+      if (ctx) {
+        activeInboundContextBySession.set(sessionKey, ctx);
+      } else {
+        activeInboundContextBySession.delete(sessionKey);
+      }
+      try {
+        return await fn(sessionRouter);
+      } finally {
+        activeInboundContextBySession.delete(sessionKey);
+      }
+    });
 
   async function deliverWorkerCompletionBatch(
+    sessionKey: string,
     sendFn: ReplyTarget,
     batch: WorkerCompletionUpdate[],
     completionOptions?: WorkerCompletionOptions,
@@ -902,9 +1108,11 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
     };
 
     try {
-      const result = await (router as ThinRouterWithWaveCompletion).handleWorkerCompletion(
-        batch,
-        completionOptions,
+      const result = await routerPool.runOnSessionQueue(sessionKey, (sessionRouter) =>
+        (sessionRouter as ThinRouterWithWaveCompletion).handleWorkerCompletion(
+          batch,
+          completionOptions,
+        ),
       );
       if (result === null) {
         // Stale session epoch (e.g. after /new) — silently skip fallback cards.
@@ -936,22 +1144,29 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
     target: ReplyTarget,
     updates: WorkerCompletionUpdate[],
   ): Promise<void> => {
-    const groups = new Map<number | undefined, WorkerCompletionUpdate[]>();
+    const groups = new Map<
+      string,
+      { sessionKey: string; epoch: number | undefined; updates: WorkerCompletionUpdate[] }
+    >();
     for (const update of updates) {
+      const sessionKey = taskSessionKeys.get(update.taskId) ?? DEFAULT_SESSION_KEY;
+      taskSessionKeys.delete(update.taskId);
       const epoch = taskEpochs.get(update.taskId);
       taskEpochs.delete(update.taskId);
-      const list = groups.get(epoch);
-      if (list) {
-        list.push(update);
+      const groupKey = `${sessionKey}\0${epoch ?? ""}`;
+      const existing = groups.get(groupKey);
+      if (existing) {
+        existing.updates.push(update);
       } else {
-        groups.set(epoch, [update]);
+        groups.set(groupKey, { sessionKey, epoch, updates: [update] });
       }
     }
-    for (const [epoch, groupUpdates] of groups) {
+    for (const group of groups.values()) {
       await deliverWorkerCompletionBatch(
+        group.sessionKey,
         target,
-        groupUpdates,
-        epoch !== undefined ? { expectedEpoch: epoch } : undefined,
+        group.updates,
+        group.epoch !== undefined ? { expectedEpoch: group.epoch } : undefined,
       );
     }
   };
@@ -997,6 +1212,16 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
   dreamScheduler = new DreamScheduler({
     consolidator: memory.dream,
     generator: dreamGenerator,
+    prepareExternalSessions: async () => {
+      try {
+        await memory.obelisk.rebuildIndex();
+      } catch {
+        // Best-effort index refresh; ignore failures and continue dreaming.
+      }
+      return memory.obelisk
+        .listSessionsAfter(memory.dream.getObeliskWatermark() ?? undefined)
+        .catch(() => []);
+    },
     canRun: () => Boolean(options.dreamGenerator || hasConfiguredLlmKey()),
     hasActiveTasks: () =>
       supervisor
@@ -1008,7 +1233,7 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
       idleMinutes: DEFAULT_DREAM_IDLE_MINUTES,
     },
     onRunComplete: (record) => {
-      const res = router.notifyDreamCompleted(record);
+      const res = notifyAllRoutersDreamCompleted(record);
       // router.emitCard already invoked options.onCard; only forward surfaced cards to IM.
       if (res.shouldSurface && res.card) {
         void broadcastToIm(res.card);
@@ -1071,7 +1296,9 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
         return;
       }
       router.refreshMemorySnapshotIfIdle();
-      const result = await runOnRouterQueue(null, () => router.handleMessage(payload.prompt));
+      const result = await runOnSessionQueue(DEFAULT_SESSION_KEY, null, (sessionRouter) =>
+        sessionRouter.handleMessage(payload.prompt),
+      );
       const hasAttentionCard = result.cards.some(
         (card) => card.status === "failed" || card.status === "blocked",
       );
@@ -1176,9 +1403,15 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
         ? message.metadata.messageId
         : undefined;
     const metaRootId =
-      typeof message.metadata?.rootId === "string" && message.metadata.rootId.length > 0
+      meta?.feishuTarget?.rootId ??
+      (typeof message.metadata?.rootId === "string" && message.metadata.rootId.length > 0
         ? message.metadata.rootId
-        : undefined;
+        : undefined);
+    const metaThreadId =
+      meta?.feishuTarget?.threadId ??
+      (typeof message.metadata?.threadId === "string" && message.metadata.threadId.length > 0
+        ? message.metadata.threadId
+        : undefined);
     const metaChatType =
       typeof message.metadata?.chatType === "string" && message.metadata.chatType.length > 0
         ? message.metadata.chatType
@@ -1190,9 +1423,49 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
             receiveId: feishuReceiveId,
             ...(metaMessageId ? { replyToMessageId: metaMessageId } : {}),
             ...(metaRootId ? { rootId: metaRootId } : {}),
+            ...(metaThreadId ? { threadId: metaThreadId } : {}),
             ...(metaChatType ? { chatType: metaChatType } : {}),
           }
         : undefined);
+    const resolvedFeishuTargetId = feishuTarget?.receiveId ?? feishuReceiveId;
+    if (
+      message.channel === "feishu" &&
+      resolvedFeishuTargetId &&
+      resolvedFeishuTargetId !== lastPersistedFeishuReceiveId
+    ) {
+      lastPersistedFeishuReceiveId = resolvedFeishuTargetId;
+      saveFeishuLastTarget(dataDir, resolvedFeishuTargetId);
+      feishu?.setLastReceiveId(resolvedFeishuTargetId);
+    }
+
+    let sessionKey: string;
+    if (message.channel === "feishu" && metaRootId && messageSessionAliases.has(metaRootId)) {
+      sessionKey = messageSessionAliases.get(metaRootId) ?? DEFAULT_SESSION_KEY;
+      if (metaThreadId) {
+        recordMessageSessionAlias(metaThreadId, sessionKey);
+      }
+    } else if (
+      message.channel === "feishu" &&
+      metaThreadId &&
+      messageSessionAliases.has(metaThreadId)
+    ) {
+      sessionKey = messageSessionAliases.get(metaThreadId) ?? DEFAULT_SESSION_KEY;
+    } else {
+      sessionKey = resolveThreadSessionKey({
+        channel: message.channel,
+        feishuReceiveId: resolvedFeishuTargetId,
+        threadId: metaThreadId,
+        rootId: metaRootId,
+      });
+    }
+    if (message.channel === "feishu") {
+      if (metaMessageId) {
+        recordMessageSessionAlias(metaMessageId, sessionKey);
+      }
+      if (metaThreadId) {
+        recordMessageSessionAlias(metaThreadId, sessionKey);
+      }
+    }
 
     const sendReply = async (card: LayeredCard): Promise<void> => {
       options.onCard?.(card);
@@ -1342,13 +1615,15 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
     }
 
     if (line === "/new") {
-      await router.newSession();
+      await routerPool.resetSession(sessionKey);
       await sendReply(makeSystemCard("New Session", "Started a fresh persistent Router session."));
       return;
     }
 
     if (line === "/compact") {
-      const compacted = await router.triggerAutoCompaction();
+      const compacted = await runOnSessionQueue(sessionKey, null, (sessionRouter) =>
+        sessionRouter.triggerAutoCompaction(),
+      );
       if (compacted) {
         await reply(makeSystemCard("Session Compacted", "Triggered Router session compaction."));
       } else {
@@ -1360,7 +1635,10 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
     }
 
     if (line === "/prompt-budget") {
-      await sendReply(makeSystemCard("System Prompt Budget", formatPromptBudgetBody(router)));
+      const budgetBody = await runOnSessionQueue(sessionKey, null, async (sessionRouter) =>
+        formatPromptBudgetBody(sessionRouter),
+      );
+      await sendReply(makeSystemCard("System Prompt Budget", budgetBody));
       return;
     }
 
@@ -1398,6 +1676,7 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
           cronScheduler,
           feishuHealth: feishu ? feishu.getHealth() : null,
           repoRoot,
+          activeRouterSessions: routerPool.size(),
         }),
       );
       return;
@@ -1459,15 +1738,25 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
           await sendReply(makeSystemCard("Usage", "/dream approve <id>"));
           return;
         }
-        const resolved = memory.dream.resolveL0Proposal(id, "approved");
-        await sendReply(
-          makeSystemCard(
-            resolved ? "Dream L0 Proposal Approved" : "Dream L0 Proposal Not Found",
-            resolved
-              ? `Approved proposal ${resolved.id} (${resolved.targetFile}): ${resolved.proposedAddition}`
-              : `No pending L0 proposal found with id "${id}".`,
-          ),
-        );
+        try {
+          const approved = memory.approveL0Proposal(id);
+          for (const activeRouter of routerPool.listRouters()) {
+            activeRouter.refreshL0Snapshot();
+          }
+          await sendReply(
+            makeSystemCard(
+              "Dream L0 Proposal Approved",
+              `Approved and applied proposal ${approved.proposal.id} to ${approved.proposal.targetFile} (L0 total ${approved.l0.bytes}/8192 B): ${approved.proposal.proposedAddition}`,
+            ),
+          );
+        } catch (err) {
+          await sendReply(
+            makeSystemCard(
+              "Dream L0 Proposal Approve Failed",
+              err instanceof Error ? err.message : String(err),
+            ),
+          );
+        }
         return;
       }
 
@@ -1539,7 +1828,7 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
           externalSessions: obeliskSessions,
           generator: dreamGenerator,
         });
-        router.notifyDreamCompleted(record);
+        notifyAllRoutersDreamCompleted(record);
         await sendReply(
           makeSystemCard(
             `Dream Run (${record.status})`,
@@ -1749,8 +2038,26 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
         return;
       }
       let record: Awaited<ReturnType<typeof router.dispatchTask>>;
+      let dispatchEpoch: number | undefined;
       try {
-        record = await router.dispatchTask(parsed.spec);
+        const dispatchCtx: InboundContext = {
+          reply,
+          ...(feishuTarget ? { feishuTarget } : {}),
+          boundTaskIds: new Set<string>(),
+        };
+        const dispatched = await runOnSessionQueue(
+          sessionKey,
+          dispatchCtx,
+          async (sessionRouter) => {
+            const dispatchedRecord = await sessionRouter.dispatchTask(parsed.spec);
+            return {
+              record: dispatchedRecord,
+              epoch: getRouterEpoch(sessionRouter),
+            };
+          },
+        );
+        record = dispatched.record;
+        dispatchEpoch = dispatched.epoch;
       } catch (err) {
         await sendReply(
           makeSystemCard(
@@ -1761,11 +2068,15 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
         return;
       }
       dispatchedSpecs.set(record.taskId, { ...parsed.spec, taskId: record.taskId });
+      taskSessionKeys.set(record.taskId, sessionKey);
       taskReplyTargets.set(record.taskId, reply);
       if (feishuTarget) {
         taskFeishuTargets.set(record.taskId, feishuTarget);
       }
-      const dispatchEpoch = getRouterEpoch(router);
+      const dispatchWaveId = parsed.spec.waveId ?? record.waveId;
+      if (dispatchWaveId && !waveSessionKeys.has(dispatchWaveId)) {
+        waveSessionKeys.set(dispatchWaveId, sessionKey);
+      }
       if (dispatchEpoch !== undefined && !taskEpochs.has(record.taskId)) {
         taskEpochs.set(record.taskId, dispatchEpoch);
       }
@@ -1801,12 +2112,14 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
         ...(feishuTarget ? { feishuTarget } : {}),
         boundTaskIds,
       };
-      const result = await runOnRouterQueue(ctx, () =>
-        router.handleMessage(line, images.length > 0 ? { images } : undefined),
+      const result = await runOnSessionQueue(sessionKey, ctx, (sessionRouter) =>
+        sessionRouter.handleMessage(line, images.length > 0 ? { images } : undefined),
       );
       for (const taskId of result.dispatchedTaskIds) {
+        taskSessionKeys.set(taskId, sessionKey);
         const waveId = supervisor.getTask(taskId)?.waveId;
         if (waveId && !waveReplyTargets.has(waveId) && !settledWaveIds.has(waveId)) {
+          waveSessionKeys.set(waveId, sessionKey);
           waveReplyTargets.set(waveId, reply);
           if (feishuTarget) {
             waveFeishuTargets.set(waveId, feishuTarget);
@@ -1854,6 +2167,10 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
         typeof msg.metadata?.rootId === "string" && msg.metadata.rootId.length > 0
           ? msg.metadata.rootId
           : undefined;
+      const threadId =
+        typeof msg.metadata?.threadId === "string" && msg.metadata.threadId.length > 0
+          ? msg.metadata.threadId
+          : undefined;
       const chatType =
         typeof msg.metadata?.chatType === "string" && msg.metadata.chatType.length > 0
           ? msg.metadata.chatType
@@ -1863,6 +2180,7 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
             receiveId: replyTarget,
             ...(messageId ? { replyToMessageId: messageId } : {}),
             ...(rootId ? { rootId } : {}),
+            ...(threadId ? { threadId } : {}),
             ...(chatType ? { chatType } : {}),
           }
         : undefined;
@@ -1871,7 +2189,20 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
         msg,
         async (card) => {
           try {
-            await feishu.sendCard(card, feishuTarget?.receiveId, feishuTarget);
+            const outboundMessageId = await feishu.sendCardWithId(
+              card,
+              feishuTarget?.receiveId,
+              feishuTarget,
+            );
+            if (outboundMessageId) {
+              const aliasedKey =
+                (messageId ? messageSessionAliases.get(messageId) : undefined) ??
+                (rootId ? messageSessionAliases.get(rootId) : undefined) ??
+                (threadId ? messageSessionAliases.get(threadId) : undefined);
+              if (aliasedKey) {
+                recordMessageSessionAlias(outboundMessageId, aliasedKey);
+              }
+            }
           } catch (err) {
             log(`feishu sendCard error: ${err instanceof Error ? err.message : String(err)}`);
           }
@@ -1965,12 +2296,14 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
 
       const replyTarget = waveReplyTargets.get(event.waveId) ?? broadcastToIm;
       const waveEpoch = waveEpochs.get(event.waveId);
+      const waveSessionKey = waveSessionKeys.get(event.waveId) ?? DEFAULT_SESSION_KEY;
       const updatesMap = waveUpdates.get(event.waveId);
       const historyIds = waveTaskIdHistory.get(event.waveId);
 
       waveReplyTargets.delete(event.waveId);
       waveFeishuTargets.delete(event.waveId);
       waveEpochs.delete(event.waveId);
+      waveSessionKeys.delete(event.waveId);
       waveUpdates.delete(event.waveId);
       waveTaskIdHistory.delete(event.waveId);
 
@@ -2054,7 +2387,10 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
       };
 
       if (canRunWorkerCompletionCallback()) {
-        void deliverWorkerCompletionBatch(replyTarget, batch, {
+        for (const id of consumedTaskIds) {
+          taskSessionKeys.delete(id);
+        }
+        void deliverWorkerCompletionBatch(waveSessionKey, replyTarget, batch, {
           consumedTaskIds,
           waveMeta,
           ...(waveEpoch !== undefined ? { expectedEpoch: waveEpoch } : {}),
@@ -2102,7 +2438,8 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
     if (event.type === "block" && event.blockKind === "need_input") {
       const prev = activeNeedInputTaskIds.get(event.taskId) ?? 0;
       activeNeedInputTaskIds.set(event.taskId, prev + 1);
-      void router
+      const taskRouter = getRouterForTask(event.taskId);
+      void taskRouter
         .tryAutoAnswerNeedInput(event)
         .catch((err) => {
           log(`tryAutoAnswerNeedInput error: ${err instanceof Error ? err.message : String(err)}`);
@@ -2173,7 +2510,8 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
       if (event.workerKind !== "dreaming") {
         progressTracker?.onExit(enrichedExitEvent, exitReason, event.receipt?.worktree, exitMedia);
       }
-      router.recordSupervisorExit(event.taskId, outcome, {
+      const exitRouter = getRouterForTask(event.taskId);
+      exitRouter.recordSupervisorExit(event.taskId, outcome, {
         workerKind: event.workerKind,
         latencyMs: event.durationMs,
         reason: exitReason,
@@ -2182,9 +2520,10 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
         taskReplyTargets.delete(event.taskId);
         taskFeishuTargets.delete(event.taskId);
         taskEpochs.delete(event.taskId);
+        taskSessionKeys.delete(event.taskId);
         const dreamRecord = findDreamRunFromExit(memory, event);
         if (dreamRecord) {
-          const res = router.notifyDreamCompleted(dreamRecord);
+          const res = notifyAllRoutersDreamCompleted(dreamRecord);
           if (res.shouldSurface && res.card) {
             void broadcastToIm(res.card);
           }
@@ -2218,6 +2557,7 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
         taskReplyTargets.delete(event.taskId);
         taskFeishuTargets.delete(event.taskId);
         taskEpochs.delete(event.taskId);
+        taskSessionKeys.delete(event.taskId);
       }
       if (isWaveAll && waveId && !isCancelledOrInterrupted) {
         // Record update immediately so a concurrent wave_settled never misses this task's receipt.
@@ -2230,7 +2570,7 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
           (originalSpec !== undefined && event.receipt.status === "completed"))
       ) {
         const receipt = event.receipt;
-        void router
+        void exitRouter
           .verifyReceiptWithRework(
             receipt,
             originalSpec && !receipt.verification.passed ? { originalSpec } : undefined,
@@ -2251,6 +2591,7 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
               const originTarget = taskReplyTargets.get(event.taskId);
               const originFeishuTarget = taskFeishuTargets.get(event.taskId);
               const originEpoch = taskEpochs.get(event.taskId);
+              const originSessionKey = taskSessionKeys.get(event.taskId);
               if (res.reworkTaskId) {
                 if (originTarget) {
                   taskReplyTargets.set(res.reworkTaskId, originTarget);
@@ -2263,6 +2604,10 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
                 if (originEpoch !== undefined) {
                   taskEpochs.set(res.reworkTaskId, originEpoch);
                   taskEpochs.delete(event.taskId);
+                }
+                if (originSessionKey !== undefined) {
+                  taskSessionKeys.set(res.reworkTaskId, originSessionKey);
+                  taskSessionKeys.delete(event.taskId);
                 }
               }
               if (isWaveAll && waveId) {
@@ -2421,9 +2766,13 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
       taskReplyTargets.clear();
       taskFeishuTargets.clear();
       taskEpochs.clear();
+      taskSessionKeys.clear();
       waveReplyTargets.clear();
       waveFeishuTargets.clear();
       waveEpochs.clear();
+      waveSessionKeys.clear();
+      activeInboundContextBySession.clear();
+      messageSessionAliases.clear();
       waveUpdates.clear();
       waveTaskIdHistory.clear();
       progressTracker?.close();
@@ -2439,7 +2788,12 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
         await feishu.stop();
       }
       await socketClient.close();
-      await router.dispose();
+      const routersToDispose = Array.from(activeRouters);
+      routerPool.closeAll();
+      await Promise.allSettled([
+        ...routersToDispose.map((r) => disposeRouter(r)),
+        ...Array.from(pendingRouterDisposals),
+      ]);
       await supervisor.stop();
       reminderService.close();
       cronScheduler.close();
@@ -2452,6 +2806,7 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
     memory,
     supervisor,
     router,
+    routerPool,
     dreamScheduler,
     cronScheduler,
     reminderService,

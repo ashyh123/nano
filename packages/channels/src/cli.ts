@@ -647,6 +647,7 @@ export interface BuildDoctorCardOptions {
   cronScheduler: CronScheduler;
   feishuHealth?: FeishuWsHealth | null;
   repoRoot?: string;
+  activeRouterSessions?: number;
   env?: Record<string, string | undefined>;
 }
 
@@ -772,6 +773,9 @@ export async function buildDoctorCard(options: BuildDoctorCardOptions): Promise<
       "**任务状态**",
       `- 活跃: ${active.length} | 阻塞: ${blocked.length} | 排队: ${queued.length} | 失败: ${failed.length}`,
     ];
+    if (options.activeRouterSessions !== undefined) {
+      lines.push(`- Router 会话池: ${options.activeRouterSessions} 个活跃会话`);
+    }
     if (blocked.length > 0) {
       const ids = blocked
         .slice(0, 5)
@@ -1695,6 +1699,16 @@ export async function createCliRuntime(options: CliChannelOptions = {}): Promise
   dreamScheduler = new DreamScheduler({
     consolidator: memory.dream,
     generator: dreamGenerator,
+    prepareExternalSessions: async () => {
+      try {
+        await memory.obelisk.rebuildIndex();
+      } catch {
+        // Best-effort index refresh; ignore failures and continue dreaming.
+      }
+      return memory.obelisk
+        .listSessionsAfter(memory.dream.getObeliskWatermark() ?? undefined)
+        .catch(() => []);
+    },
     canRun: () => Boolean(options.dreamGenerator || hasConfiguredLlmKey()),
     hasActiveTasks: () =>
       supervisor
@@ -2393,15 +2407,23 @@ export async function createCliRuntime(options: CliChannelOptions = {}): Promise
           await channel.sendCard(makeSystemCard("Usage", "/dream approve <id>"));
           return true;
         }
-        const resolved = memory.dream.resolveL0Proposal(id, "approved");
-        await channel.sendCard(
-          makeSystemCard(
-            resolved ? "Dream L0 Proposal Approved" : "Dream L0 Proposal Not Found",
-            resolved
-              ? `Approved proposal ${resolved.id} (${resolved.targetFile}): ${resolved.proposedAddition}`
-              : `No pending L0 proposal found with id "${id}".`,
-          ),
-        );
+        try {
+          const approved = memory.approveL0Proposal(id);
+          router.refreshL0Snapshot();
+          await channel.sendCard(
+            makeSystemCard(
+              "Dream L0 Proposal Approved",
+              `Approved and applied proposal ${approved.proposal.id} to ${approved.proposal.targetFile} (L0 total ${approved.l0.bytes}/8192 B): ${approved.proposal.proposedAddition}`,
+            ),
+          );
+        } catch (err) {
+          await channel.sendCard(
+            makeSystemCard(
+              "Dream L0 Proposal Approve Failed",
+              err instanceof Error ? err.message : String(err),
+            ),
+          );
+        }
         return true;
       }
 

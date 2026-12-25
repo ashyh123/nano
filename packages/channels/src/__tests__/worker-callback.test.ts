@@ -334,7 +334,8 @@ describe("Worker -> Router real-time completion callbacks", () => {
       routerBackend: backend,
     });
 
-    const spy = vi.spyOn(runtime.router, "handleWorkerCompletion");
+    const reworkRouter = runtime.routerPool.getOrCreate("feishu:ou_rework:main").router;
+    const spy = vi.spyOn(reworkRouter, "handleWorkerCompletion");
     const directReplies: LayeredCard[] = [];
     const seenTaskIds: string[] = [];
 
@@ -837,7 +838,8 @@ describe("Worker -> Router real-time completion callbacks", () => {
       routerBackend: backend,
     });
 
-    const spy = vi.spyOn(runtime.router, "handleWorkerCompletion");
+    const toolRwRouter = runtime.routerPool.getOrCreate("feishu:oc_tool_rw:main").router;
+    const spy = vi.spyOn(toolRwRouter, "handleWorkerCompletion");
 
     try {
       runtime.supervisor.registerRunner("headless", {

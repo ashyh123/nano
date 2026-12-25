@@ -32,7 +32,8 @@ describe("End-to-End Pipeline (CLI/Router -> T2 Socket -> SednaWorker -> handOff
   const tempDirs: string[] = [];
 
   beforeEach(() => {
-    // Isolate e2e dreaming/runtime tests from slow live host `obelisk --build` scans.
+    // Isolate e2e dreaming/runtime tests from slow live host `obelisk --build` scans and network embeddings.
+    vi.stubEnv("PA_EMBEDDING_DISABLED", "1");
     vi.spyOn(ObeliskAdapter.prototype, "rebuildIndex").mockResolvedValue({
       ok: true,
       detail: "stubbed in e2e",
@@ -41,6 +42,7 @@ describe("End-to-End Pipeline (CLI/Router -> T2 Socket -> SednaWorker -> handOff
   });
 
   afterEach(() => {
+    vi.unstubAllEnvs();
     vi.restoreAllMocks();
     while (tempDirs.length > 0) {
       const dir = tempDirs.pop();

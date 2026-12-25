@@ -205,17 +205,25 @@ export interface FeishuWsClientLike {
   start(params: { eventDispatcher: EventDispatcher }): Promise<void>;
   close?(params?: { force?: boolean }): void | Promise<void>;
   stop?(): void | Promise<void>;
+  getConnectionStatus?(): { state?: string; reconnectAttempts?: number };
 }
 
-export type FeishuWsClientFactory = (params: {
+export interface FeishuWsClientFactoryParams {
   appId: string;
   appSecret: string;
   loggerLevel: LoggerLevel;
-}) => FeishuWsClientLike;
+  wsConfig: { pingTimeout: number };
+  onReady: () => void;
+  onError: (err: Error) => void;
+  onReconnecting: () => void;
+  onReconnected: () => void;
+}
+
+export type FeishuWsClientFactory = (params: FeishuWsClientFactoryParams) => FeishuWsClientLike;
 
 export interface FeishuWsHealth {
   mode: FeishuConnectionMode;
-  state: "idle" | "connected" | "reconnecting" | "error" | "stopped";
+  state: "idle" | "connected" | "reconnecting" | "disconnected" | "error" | "stopped";
   wsErrorCount: number;
   consecutiveErrors: number;
   reconnectCount: number;
@@ -821,9 +829,20 @@ export class FeishuAdapter implements ChannelAdapter {
   }
 
   getHealth(): FeishuWsHealth {
+    let effectiveState = this.wsState;
+    if (this.running && this.wsClient) {
+      const sdkState = this.wsClient.getConnectionStatus?.()?.state;
+      if (sdkState === "failed") {
+        effectiveState = "error";
+      } else if (sdkState === "reconnecting") {
+        effectiveState = "reconnecting";
+      } else if (sdkState === "idle" && effectiveState === "connected") {
+        effectiveState = "disconnected";
+      }
+    }
     return {
       mode: this.connectionMode,
-      state: this.wsState,
+      state: effectiveState,
       wsErrorCount: this.wsErrorCount,
       consecutiveErrors: this.consecutiveErrors,
       reconnectCount: this.reconnectCount,
@@ -839,6 +858,13 @@ export class FeishuAdapter implements ChannelAdapter {
 
   getLastReceiveId(): string | undefined {
     return this.lastReceiveId;
+  }
+
+  setLastReceiveId(receiveId: string): void {
+    const trimmed = receiveId.trim();
+    if (trimmed.length > 0) {
+      this.lastReceiveId = trimmed;
+    }
   }
 
   onMessage(handler: ChannelMessageHandler): void {
@@ -879,12 +905,41 @@ export class FeishuAdapter implements ChannelAdapter {
   }
 
   private async startWsClient(eventDispatcher: EventDispatcher): Promise<void> {
-    const wsParams = {
+    let wsClient: FeishuWsClientLike | null = null;
+    const wsParams: FeishuWsClientFactoryParams = {
       appId: this.config.appId,
       appSecret: this.config.appSecret,
       loggerLevel: LoggerLevel.error,
+      wsConfig: { pingTimeout: 30 },
+      onReady: () => {
+        if (!this.running || this.wsClient !== wsClient) {
+          return;
+        }
+        this.wsState = "connected";
+        this.consecutiveErrors = 0;
+      },
+      onError: (err) => {
+        if (!this.running || this.wsClient !== wsClient) {
+          return;
+        }
+        this.reportError("ws:lifecycle", err);
+      },
+      onReconnecting: () => {
+        if (!this.running || this.wsClient !== wsClient) {
+          return;
+        }
+        this.wsState = "reconnecting";
+      },
+      onReconnected: () => {
+        if (!this.running || this.wsClient !== wsClient) {
+          return;
+        }
+        this.wsState = "connected";
+        this.consecutiveErrors = 0;
+        this.reconnectCount += 1;
+      },
     };
-    const wsClient = this.wsClientFactory ? this.wsClientFactory(wsParams) : new WSClient(wsParams);
+    wsClient = this.wsClientFactory ? this.wsClientFactory(wsParams) : new WSClient(wsParams);
     this.wsClient = wsClient;
     try {
       await wsClient.start({ eventDispatcher });
@@ -913,7 +968,19 @@ export class FeishuAdapter implements ChannelAdapter {
       return;
     }
     const timer = setInterval(() => {
-      if (this.running && !this.reconnectInFlight && this.consecutiveErrors >= 3) {
+      if (!this.running || this.reconnectInFlight) {
+        return;
+      }
+      const sdkState = this.wsClient?.getConnectionStatus?.()?.state;
+      const socketDead = sdkState === "failed" || sdkState === "idle";
+      if (sdkState === "failed") {
+        this.wsState = "error";
+      } else if (sdkState === "reconnecting") {
+        this.wsState = "reconnecting";
+      } else if (sdkState === "idle" && this.wsState === "connected") {
+        this.wsState = "disconnected";
+      }
+      if (this.consecutiveErrors >= 3 || socketDead) {
         void this.reconnectWs();
       }
     }, this.wsReconnectWatchdogMs);
@@ -1004,7 +1071,9 @@ export class FeishuAdapter implements ChannelAdapter {
 
     try {
       await this.startWsClient(eventDispatcher);
-      this.wsState = "connected";
+      if (this.wsState !== "error" && this.wsState !== "reconnecting") {
+        this.wsState = "connected";
+      }
       this.startWsWatchdog();
     } catch (err) {
       this.wsClient = null;

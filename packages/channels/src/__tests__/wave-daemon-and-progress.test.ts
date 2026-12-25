@@ -1154,6 +1154,8 @@ describe("Wave CLI helpers, daemon wake=all/each/block/rework, and Bug 1/2", () 
         return makeReceipt(spec.taskId, "headless", { summary: `fast ${spec.taskId}` });
       },
     });
+    // supervisor.dispatchBatch bypasses onTaskDispatched/onWaveDispatched, so exit & wave_settled resolve to "default".
+    const bug6Router = runtime.routerPool.getOrCreate("feishu:oc_bug6:main").router;
     vi.spyOn(runtime.router, "verifyReceiptWithRework").mockRejectedValueOnce(
       new Error("verify boom"),
     );
@@ -1166,7 +1168,7 @@ describe("Wave CLI helpers, daemon wake=all/each/block/rework, and Bug 1/2", () 
       staleReplyCalls.push(card);
     };
 
-    vi.spyOn(runtime.router, "handleMessage").mockImplementationOnce(async () => {
+    vi.spyOn(bug6Router, "handleMessage").mockImplementationOnce(async () => {
       await runtime.supervisor.dispatchBatch({
         waveId: "wave-fast-bug6",
         goal: "快完成波次",
