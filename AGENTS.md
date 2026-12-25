@@ -20,12 +20,13 @@ Never introduce circular imports or reverse dependencies across packages.
 1. **Fixed 16KB 3-Zone Prompt Budget (`L0 <= 8KB` Frozen Prefix)**:
    - `data/l0/{identity,profile,rules}.md` are concatenated in fixed order and pinned at byte 0 of the Router's system prompt.
    - Zone A (`8KB` L0) + Zone B (`4KB` Dreamed snapshot, session-pinned) + Zone C (`4KB` Runtime Skeleton, no raw Pi boilerplate or daily date) MUST stay `<= 16,384` UTF-8 bytes.
-   - Exceeding the L0 `8192`-byte budget must fail fast. Never inject dynamic timestamps, task lists, or recalled memories into Zone A or Zone C; preserve KV cache hit rate.
+   - Exceeding the L0 `8192`-byte budget must fail fast. Never inject dynamic timestamps, task lists, or recalled memories into Zone A or Zone C; keep registered tool schemas frozen across user and worker-callback turns (`inWorkerCallback` enforced inside `execute()`) and inject zero-LLM `PredictivePrefetcher` hits into `modelUserMessage` to preserve KV cache hit rate.
 
-2. **Zero-Polling T2 Orchestration & Fallback Execution**:
+2. **Zero-Polling T2 Orchestration, Isolation & Fallback Execution**:
    - Task lifecycle events (`state`, `block`, `exit`, `wave_settled`) flow over a local Unix Domain Socket as NDJSON.
-   - Code tasks isolate via `tern` / `herdr` worktrees (with `git worktree` fallback). `TernAgentWorker` defaults to `executionMode: "auto"` and falls back to event-driven direct `spawn` when `tern` is not running.
+   - Code tasks isolate via `tern` / `herdr` worktrees (with `git worktree` fallback). `TernAgentWorker` defaults to `executionMode: "auto"` (event-driven direct `spawn` fallback when `tern` is absent) and `PA_TERN_SANDBOX=seatbelt` on macOS (hard-denying `data/l0/` writes and `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.config/gh` access).
    - Browser tasks isolate via `EgoBrowserWorker` (`ego` / `sedna` worker kinds, `--session pa-<taskId>`).
+   - Background `HEARTBEAT.md` and stateless `router_prompt` cron jobs run on ephemeral `system:*` sessions (`persistSession: false`, short idle TTL) isolated from `DEFAULT_SESSION_KEY`.
 
 3. **Zero-Plaintext Auth & `handOff` Protocol**:
    - Never ask for, log, print, or store plaintext passwords or API keys (always use `x-goog-api-key` headers for Gemini and redact both `AIza` and `AQ.` prefixes).
