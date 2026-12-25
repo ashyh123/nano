@@ -11,15 +11,22 @@ import {
   DEFAULT_DREAM_SCHEDULE_MINUTE,
   type DreamPatchGenerator,
   DreamScheduler,
+  type EvalCaseCounts,
+  type GraphEntityQueryResult,
   MemoryStore,
+  type OfflineRecallEvalResult,
   type TelemetryLedgerSummary,
 } from "@pa/memory";
 import {
   type CardImage,
   type CronJob,
+  type DigestItem,
   type DreamRunRecord,
   type DurableWaveRecord,
+  type EvalCase,
+  type EvalRun,
   type ExitEvent,
+  type GraphEdge,
   type HerdrAgentKind,
   type HerdrAgentSelection,
   type HerdrOverflowReason,
@@ -34,6 +41,7 @@ import {
   type RouteOutcome,
   type TelemetrySpan,
   type TelemetrySummary,
+  type UndoTransactionRecord,
   type WaveStatus,
   type WaveWakeMode,
   type WorkerInspectResult,
@@ -71,6 +79,7 @@ import {
   TernAdapter,
   type TernSessionInfo,
   type TernStatus,
+  type UndoTaskResult,
 } from "@pa/supervisor";
 import {
   CuaWorker,
@@ -783,6 +792,232 @@ export function formatTraceSpans(target: string, spans: readonly TelemetrySpan[]
   return lines.join("\n");
 }
 
+function truncateSingleLine(text: string, maxLen = 160): string {
+  const collapsed = text.replace(/\s+/g, " ").trim();
+  if (collapsed.length <= maxLen) {
+    return collapsed;
+  }
+  return `${collapsed.slice(0, maxLen - 1)}…`;
+}
+
+export function formatUndoList(records: readonly UndoTransactionRecord[]): string {
+  if (records.length === 0) {
+    return "No undo checkpoints recorded.";
+  }
+  const lines: string[] = [`Undo Checkpoints (${records.length}):`];
+  for (const rec of records) {
+    const state = rec.revertedAt ? "reverted" : "active";
+    const extra = rec.revertedAt ? ` | reverted=${rec.revertedAt}` : "";
+    lines.push(
+      `- [${state}] ${rec.taskId} | ${rec.txId} | ${rec.targetPath} | created=${rec.createdAt} expires=${rec.expiresAt}${extra}`,
+    );
+  }
+  return lines.join("\n");
+}
+
+export function formatUndoResult(result: UndoTaskResult): string {
+  const lines: string[] = [`Undo Task: ${result.taskId}`, `Reverted: ${result.revertedCount}`];
+  if (result.revertedCount === 0 && result.errors.length === 0) {
+    lines.push("No active (unreverted) undo checkpoints found for this task.");
+    return lines.join("\n");
+  }
+  if (result.restoredPaths.length > 0) {
+    lines.push("Restored Paths:");
+    for (const p of result.restoredPaths) {
+      lines.push(`- ${p}`);
+    }
+  }
+  if (result.errors.length > 0) {
+    lines.push("Errors:");
+    for (const err of result.errors) {
+      lines.push(`- ${err.targetPath} (${err.txId}): ${err.message}`);
+    }
+  }
+  return lines.join("\n");
+}
+
+export function formatDigestItems(items: readonly DigestItem[], flushed = false): string {
+  if (items.length === 0) {
+    return flushed ? "No pending digest items to flush." : "No pending digest items.";
+  }
+  const header = flushed
+    ? `Flushed Digest Briefing (${items.length} item${items.length === 1 ? "" : "s"}):`
+    : `Pending Digest Queue (${items.length} item${items.length === 1 ? "" : "s"}):`;
+  const lines: string[] = [header];
+
+  const grouped = new Map<string, DigestItem[]>();
+  for (const item of items) {
+    let bucket = grouped.get(item.source);
+    if (!bucket) {
+      bucket = [];
+      grouped.set(item.source, bucket);
+    }
+    bucket.push(item);
+  }
+
+  for (const [source, sourceItems] of grouped) {
+    lines.push(`\n**${source}** (${sourceItems.length})`);
+    for (const item of sourceItems) {
+      const preview = truncateSingleLine(item.body, 140);
+      lines.push(`- [${item.urgency}, score=${item.score.toFixed(1)}] ${item.title} — ${preview}`);
+    }
+  }
+  return lines.join("\n");
+}
+
+export function formatEvalSummary(
+  counts: EvalCaseCounts,
+  runs?: readonly EvalRun[],
+  cases?: readonly EvalCase[],
+): string {
+  const lines: string[] = [
+    `Cases: total=${counts.total} (candidate=${counts.candidate}, active=${counts.active}, retired=${counts.retired})`,
+  ];
+
+  if (runs !== undefined) {
+    if (runs.length === 0) {
+      lines.push("Recent Runs: none");
+    } else {
+      lines.push(`Recent Runs (${runs.length}):`);
+      for (const run of runs) {
+        lines.push(
+          `- ${run.id} | L1 Recall@5: ${(run.l1RecallAt5 * 100).toFixed(1)}% (${run.passed}/${run.total}) | ${run.createdAt}`,
+        );
+      }
+    }
+  }
+
+  if (cases !== undefined) {
+    if (cases.length === 0) {
+      lines.push("No matching eval cases found.");
+    } else {
+      lines.push(`Listed Cases (${cases.length}):`);
+      for (const c of cases) {
+        const meta: string[] = [];
+        if (c.expected) {
+          meta.push(`expected=${truncateSingleLine(c.expected, 60)}`);
+        }
+        if (c.antiPattern) {
+          meta.push(`anti=${truncateSingleLine(c.antiPattern, 60)}`);
+        }
+        const suffix = meta.length > 0 ? ` | ${meta.join(", ")}` : "";
+        lines.push(
+          `- [${c.status}/${c.category}] ${c.signalType} | ${c.id} | ${truncateSingleLine(c.input, 100)}${suffix}`,
+        );
+      }
+    }
+  }
+
+  return lines.join("\n");
+}
+
+function formatGraphEdgeLine(
+  edge: GraphEdge,
+  entityNames: ReadonlyMap<string, string>,
+  superseded: boolean,
+): string {
+  const srcName = entityNames.get(edge.srcId) ?? edge.srcId;
+  const dstName = entityNames.get(edge.dstId) ?? edge.dstId;
+  if (superseded) {
+    const by = edge.supersededBy ? `, by ${edge.supersededBy}` : "";
+    return `- [superseded] ${srcName} --[${edge.predicate}]--> ${dstName}: ${edge.factText} (${edge.validFrom} → ${edge.validTo ?? "unknown"}${by})`;
+  }
+  return `- ${srcName} --[${edge.predicate}]--> ${dstName}: ${edge.factText} (since ${edge.validFrom}, conf=${edge.confidence.toFixed(2)})`;
+}
+
+export function formatGraphEntity(
+  queryResult: GraphEntityQueryResult | null,
+  history?: GraphEntityQueryResult | null,
+): string {
+  const primary = queryResult ?? history ?? null;
+  if (!primary) {
+    return "Entity not found in L1 Context Graph.";
+  }
+
+  const { entity } = primary;
+  const entityNames = new Map<string, string>([[entity.id, entity.name]]);
+  for (const neighbor of queryResult?.neighbors ?? []) {
+    entityNames.set(neighbor.id, neighbor.name);
+  }
+  for (const neighbor of history?.neighbors ?? []) {
+    entityNames.set(neighbor.id, neighbor.name);
+  }
+
+  const activeEdges = queryResult
+    ? queryResult.edges
+    : (history?.edges ?? []).filter((edge) => !edge.validTo);
+  const supersededEdges = (history?.edges ?? []).filter((edge) => Boolean(edge.validTo));
+
+  const lines: string[] = [`Entity: ${entity.name} (${entity.entityType}) [id=${entity.id}]`];
+  if (entity.aliases.length > 0) {
+    lines.push(`Aliases: ${entity.aliases.join(", ")}`);
+  }
+  if (entity.summary) {
+    lines.push(`Summary: ${entity.summary}`);
+  }
+  lines.push(`Timeline: ${activeEdges.length} active, ${supersededEdges.length} superseded`);
+
+  if (activeEdges.length === 0) {
+    lines.push("Active Edges: none");
+  } else {
+    lines.push(`Active Edges (${activeEdges.length}):`);
+    for (const edge of activeEdges) {
+      lines.push(formatGraphEdgeLine(edge, entityNames, false));
+    }
+  }
+
+  if (supersededEdges.length > 0) {
+    lines.push(`Superseded History (${supersededEdges.length}):`);
+    for (const edge of supersededEdges) {
+      lines.push(formatGraphEdgeLine(edge, entityNames, true));
+    }
+  }
+
+  return lines.join("\n");
+}
+
+export interface EvalFeedbackSignalInput {
+  category: "dream_conflict" | "worker_first_pass";
+  signalType: string;
+  sourceSessionId?: string;
+  sourceTraceId?: string;
+  input: string;
+  expected?: string;
+  antiPattern?: string;
+}
+
+export function recordEvalFeedbackSafe(
+  memory: MemoryStore,
+  input: EvalFeedbackSignalInput,
+  log?: (msg: string) => void,
+): void {
+  try {
+    const trimmedInput = input.input.trim();
+    if (!trimmedInput) {
+      return;
+    }
+    memory.evals.recordFeedbackSignal({
+      ...input,
+      input: trimmedInput,
+    });
+  } catch (err) {
+    log?.(`eval feedback record error: ${err instanceof Error ? err.message : String(err)}`);
+  }
+}
+
+export async function runOfflineRecallEvalForMemory(
+  memory: MemoryStore,
+): Promise<OfflineRecallEvalResult> {
+  return memory.evals.runOfflineRecallEval(async (query) => {
+    const res = await memory.l1.recallHybrid(query, { limit: 5 });
+    return [
+      ...res.slots.map((s) => `${s.key}: ${s.value}`),
+      ...res.topics.map((t) => `${t.title}: ${t.summary}`),
+      ...res.narratives.map((n) => n.content),
+    ];
+  });
+}
+
 export function buildHelpCard(): LayeredCard {
   return makeSystemCard(
     "Nano 常用指令 (/help)",
@@ -794,10 +1029,12 @@ export function buildHelpCard(): LayeredCard {
       "- `/prompt-budget` — 查看 16KB 三区 System Prompt 预算占用",
       "- `/cost [today|7d|30d]` — 查看 LLM Token 用量、费用、KV-Cache 命中率与预算状态",
       "- `/trace <id>` — 按 traceId 或 sessionId 查看调用链 Span 明细",
+      "- `/eval [status|run|failures]` — 查看反馈评估集统计、运行离线 Recall@5 评测或列出候选失败用例",
       "",
       "**记忆与 Dreaming**",
       "- `/slots` — 查看 L1 State Slots 当前权威状态",
       "- `/recap` — 查看最新 L2 Rolling Recap",
+      "- `/graph <entity>` — 查询 L1 双时态上下文图谱实体及活跃/历史边",
       "- `/obelisk <关键词>` — 检索 Obelisk / L3 历史工程账本",
       "- `/dream [status|diff|rollback|now [--force]|proposals|approve <id>|reject <id>]`",
       "",
@@ -808,9 +1045,11 @@ export function buildHelpCard(): LayeredCard {
       "- `/msg <id> <内容>` / `/inspect <id>` — 向运行中 Worker 发指令或查看尾部输出",
       "- `/cancel-wave <waveId>` — 取消并行波次",
       "- `/worktrees [prune [--force]]` / `/merge <taskId>` / `/discard <taskId>`",
+      "- `/undo [list|<taskId>]` — 查看可撤销快照检查点或回滚指定任务的文件变更",
       "- `/routes [limit]` / `/tern` (`/herdr`)",
       "",
       "**提醒与定时**",
+      "- `/digest [flush]` — 查看待推送摘要队列或立即打包刷出简报",
       "- `/remind <时间> <内容>` / `/reminders [--all]` / `/remind snooze <id> [分钟]` / `/remind del <id>` / `/remind test`",
       "- `/cron [list|add|del]`",
     ].join("\n"),
@@ -2348,6 +2587,13 @@ export async function createCliRuntime(options: CliChannelOptions = {}): Promise
       }
       try {
         supervisor.resumeTask(taskId, { approved: isApprove });
+        if (!isApprove) {
+          recordEvalFeedbackSafe(memory, {
+            category: "worker_first_pass",
+            signalType: "approval_denied",
+            input: `Denied blocked task ${taskId}`,
+          });
+        }
         await channel.sendCard(
           LayeredCardSchema.parse({
             id: randomUUID(),
@@ -2606,6 +2852,14 @@ export async function createCliRuntime(options: CliChannelOptions = {}): Promise
           return true;
         }
         const resolved = memory.dream.resolveL0Proposal(id, "rejected");
+        if (resolved) {
+          recordEvalFeedbackSafe(memory, {
+            category: "dream_conflict",
+            signalType: "dream_reject",
+            input: `Rejected dream L0 proposal ${resolved.id} (${resolved.targetFile}): ${resolved.proposedAddition}`,
+            antiPattern: resolved.proposedAddition,
+          });
+        }
         await channel.sendCard(
           makeSystemCard(
             resolved ? "Dream L0 Proposal Rejected" : "Dream L0 Proposal Not Found",
@@ -2620,6 +2874,11 @@ export async function createCliRuntime(options: CliChannelOptions = {}): Promise
       if (arg === "rollback") {
         try {
           const result = memory.dream.rollback();
+          recordEvalFeedbackSafe(memory, {
+            category: "dream_conflict",
+            signalType: "dream_rollback",
+            input: `Rolled back dream run ${result.rolledBackRunId}`,
+          });
           await channel.sendCard(
             makeSystemCard(
               "Dream Rollback",
@@ -2812,6 +3071,92 @@ export async function createCliRuntime(options: CliChannelOptions = {}): Promise
       return true;
     }
 
+    if (line === "/undo" || line.startsWith("/undo ")) {
+      const arg = line.slice("/undo".length).trim();
+      if (!arg || arg === "list") {
+        const records = supervisor.undoLedger.listRecent(20);
+        await channel.sendCard(makeSystemCard("Undo Checkpoints", formatUndoList(records)));
+        return true;
+      }
+      const taskId = parseAgentRef(arg) ?? arg;
+      try {
+        const result = await supervisor.undoLedger.undoTask(taskId);
+        await channel.sendCard(makeSystemCard(`Undo (${taskId})`, formatUndoResult(result)));
+      } catch (err) {
+        await channel.sendCard(
+          makeSystemCard("Undo Failed", err instanceof Error ? err.message : String(err)),
+        );
+      }
+      return true;
+    }
+
+    if (line === "/digest" || line.startsWith("/digest ")) {
+      const arg = line.slice("/digest".length).trim().toLowerCase();
+      if (!arg || arg === "list") {
+        const items = memory.digestQueue.listPending();
+        await channel.sendCard(makeSystemCard("Digest Queue", formatDigestItems(items, false)));
+        return true;
+      }
+      if (arg === "flush") {
+        const flushed = memory.digestQueue.flushPending();
+        await channel.sendCard(makeSystemCard("Digest Briefing", formatDigestItems(flushed, true)));
+        return true;
+      }
+      await channel.sendCard(makeSystemCard("Usage", "/digest [flush]"));
+      return true;
+    }
+
+    if (line === "/eval" || line.startsWith("/eval ")) {
+      const arg = line.slice("/eval".length).trim().toLowerCase();
+      if (!arg || arg === "status") {
+        const counts = memory.evals.getCounts();
+        const runs = memory.evals.listRuns(10);
+        await channel.sendCard(makeSystemCard("Eval Status", formatEvalSummary(counts, runs)));
+        return true;
+      }
+      if (arg === "run") {
+        try {
+          const result = await runOfflineRecallEvalForMemory(memory);
+          const counts = memory.evals.getCounts();
+          await channel.sendCard(
+            makeSystemCard("Eval Run", formatEvalSummary(counts, [result.run])),
+          );
+        } catch (err) {
+          await channel.sendCard(
+            makeSystemCard("Eval Run Failed", err instanceof Error ? err.message : String(err)),
+          );
+        }
+        return true;
+      }
+      if (arg === "failures") {
+        const counts = memory.evals.getCounts();
+        const cases = memory.evals.listCases({ status: "candidate", limit: 20 });
+        await channel.sendCard(
+          makeSystemCard(
+            "Eval Candidate / Failed Cases",
+            formatEvalSummary(counts, undefined, cases),
+          ),
+        );
+        return true;
+      }
+      await channel.sendCard(makeSystemCard("Usage", "/eval [status|run|failures]"));
+      return true;
+    }
+
+    if (line === "/graph" || line.startsWith("/graph ")) {
+      const entity = line.slice("/graph".length).trim();
+      if (!entity) {
+        await channel.sendCard(makeSystemCard("Usage", "/graph <entity>"));
+        return true;
+      }
+      const active = memory.graph.queryEntity(entity, { hops: 1 });
+      const history = memory.graph.listHistoryForEntity(entity);
+      await channel.sendCard(
+        makeSystemCard(`Graph (${entity})`, formatGraphEntity(active, history)),
+      );
+      return true;
+    }
+
     if (line === "/obelisk" || line.startsWith("/obelisk ")) {
       const query = line.slice("/obelisk".length).trim();
       if (!query) {
@@ -2931,6 +3276,11 @@ export async function createCliRuntime(options: CliChannelOptions = {}): Promise
       }
       try {
         const result = supervisor.cancelWave(parsed.waveId);
+        recordEvalFeedbackSafe(memory, {
+          category: "worker_first_pass",
+          signalType: "cancel_wave",
+          input: `Cancelled wave ${parsed.waveId}`,
+        });
         await channel.sendCard(formatCancelWaveCard(result));
       } catch (err) {
         await channel.sendCard(
@@ -2948,6 +3298,13 @@ export async function createCliRuntime(options: CliChannelOptions = {}): Promise
       }
       try {
         const result = await supervisor.discardWorktree(taskId);
+        if (result.ok) {
+          recordEvalFeedbackSafe(memory, {
+            category: "worker_first_pass",
+            signalType: "worktree_discard",
+            input: `Discarded worktree for task ${taskId}`,
+          });
+        }
         await channel.sendCard(formatDiscardResultCard(result));
       } catch (err) {
         await channel.sendCard(
@@ -3067,14 +3424,14 @@ export async function runCli(options: CliChannelOptions = {}): Promise<void> {
     await runtime.channel.sendCard(
       makeSystemCard(
         "Personal Agent CLI (Offline Triage Mode)",
-        "No LLM API key detected (DEEPSEEK_API_KEY / ANTHROPIC_API_KEY / OPENAI_API_KEY / GEMINI_API_KEY / OPENROUTER_API_KEY).\nCommands available: /doctor, /slots, /recap, /cost [today|7d|30d], /trace <id>, /tasks, /cancel-wave <waveId>, /worktrees [prune [--force]], /merge <taskId> [--strategy=squash|ff-only|merge], /discard <taskId>, /routes [limit], /new, /compact, /dream [status|diff|rollback|now|proposals|approve|reject], /cron [list|add|del], /remind <when> <msg>, /reminders [--all], /prompt-budget, /obelisk <query>, /approve <id>, /deny <id>, /resume <id> [answer...], /msg <id> <text>, /inspect <id>, /tern (/herdr), /sedna, /ledger <query>, /dispatch <pi|headless|ego|sedna|cua|herdr|dreaming> [auto|agy|codex|devin|gemini|pi|force] <goal>, /quit.",
+        "No LLM API key detected (DEEPSEEK_API_KEY / ANTHROPIC_API_KEY / OPENAI_API_KEY / GEMINI_API_KEY / OPENROUTER_API_KEY).\nCommands available: /doctor, /slots, /recap, /graph <entity>, /cost [today|7d|30d], /trace <id>, /eval [status|run|failures], /digest [flush], /undo [list|<taskId>], /tasks, /cancel-wave <waveId>, /worktrees [prune [--force]], /merge <taskId> [--strategy=squash|ff-only|merge], /discard <taskId>, /routes [limit], /new, /compact, /dream [status|diff|rollback|now|proposals|approve|reject], /cron [list|add|del], /remind <when> <msg>, /reminders [--all], /prompt-budget, /obelisk <query>, /approve <id>, /deny <id>, /resume <id> [answer...], /msg <id> <text>, /inspect <id>, /tern (/herdr), /sedna, /ledger <query>, /dispatch <pi|headless|ego|sedna|cua|herdr|dreaming> [auto|agy|codex|devin|gemini|pi|force] <goal>, /quit.",
       ),
     );
   } else {
     await runtime.channel.sendCard(
       makeSystemCard(
         "Personal Agent CLI Ready",
-        "Commands: /doctor, /slots, /recap, /cost [today|7d|30d], /trace <id>, /tasks, /cancel-wave <waveId>, /worktrees [prune [--force]], /merge <taskId> [--strategy=squash|ff-only|merge], /discard <taskId>, /routes [limit], /new, /compact, /dream [status|diff|rollback|now|proposals|approve|reject], /cron [list|add|del], /remind <when> <msg>, /reminders [--all], /prompt-budget, /obelisk <query>, /approve <id>, /deny <id>, /resume <id> [answer...], /msg <id> <text>, /inspect <id>, /tern (/herdr), /sedna, /ledger <query>, /dispatch <pi|headless|ego|sedna|cua|herdr|dreaming> [auto|agy|codex|devin|gemini|pi|force] <goal>, /quit.",
+        "Commands: /doctor, /slots, /recap, /graph <entity>, /cost [today|7d|30d], /trace <id>, /eval [status|run|failures], /digest [flush], /undo [list|<taskId>], /tasks, /cancel-wave <waveId>, /worktrees [prune [--force]], /merge <taskId> [--strategy=squash|ff-only|merge], /discard <taskId>, /routes [limit], /new, /compact, /dream [status|diff|rollback|now|proposals|approve|reject], /cron [list|add|del], /remind <when> <msg>, /reminders [--all], /prompt-budget, /obelisk <query>, /approve <id>, /deny <id>, /resume <id> [answer...], /msg <id> <text>, /inspect <id>, /tern (/herdr), /sedna, /ledger <query>, /dispatch <pi|headless|ego|sedna|cua|herdr|dreaming> [auto|agy|codex|devin|gemini|pi|force] <goal>, /quit.",
       ),
     );
   }

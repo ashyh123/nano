@@ -31,11 +31,14 @@ import {
   WorkerTaskSpecSchema,
 } from "@pa/protocol";
 import {
+  AttentionRouter,
   CalmGuard,
   createDeepSeekDreamPatchGenerator,
   hasConfiguredLlmKey,
   parseDailyBudgetUsd,
+  parseDailyNudgeCap,
   parseMaxToolCallsPerTurn,
+  parseQuietHours,
   type RouterImageAttachment,
   type RouterModelBackend,
   ThinRouter,
@@ -67,10 +70,13 @@ import {
   formatCancelWaveCard,
   formatCostSummary,
   formatCronJobsBody,
+  formatDigestItems,
   formatDiscardResultCard,
   formatDreamDiffBody,
   formatDreamProposalsBody,
   formatDreamStatusBody,
+  formatEvalSummary,
+  formatGraphEntity,
   formatInspectBody,
   formatMergeResultCard,
   formatObeliskSearchCard,
@@ -83,6 +89,8 @@ import {
   formatTasksBody,
   formatTernStatusBody,
   formatTraceSpans,
+  formatUndoList,
+  formatUndoResult,
   formatWorktreesBody,
   loadDotEnv,
   mapExitEventToRouteOutcome,
@@ -93,8 +101,10 @@ import {
   parseMergeCommand,
   parseRoutesLimit,
   parseWorktreesCommand,
+  recordEvalFeedbackSafe,
   resolveCostWindowSinceIso,
   resolveSessionDirs,
+  runOfflineRecallEvalForMemory,
 } from "./cli.js";
 import { CronScheduler } from "./cron-scheduler.js";
 import {
@@ -117,7 +127,12 @@ import {
 
 export {
   formatCostSummary,
+  formatDigestItems,
+  formatEvalSummary,
+  formatGraphEntity,
   formatTraceSpans,
+  formatUndoList,
+  formatUndoResult,
   parseCostWindow,
   resolveCostWindowSinceIso,
 } from "./cli.js";
@@ -246,6 +261,7 @@ export interface DaemonOptions {
   popupRunner?: PopupRunner;
   dreamGenerator?: DreamPatchGenerator;
   calmGuard?: CalmGuard;
+  attentionRouter?: AttentionRouter;
   telegram?: DaemonTelegramOptions;
   feishu?: DaemonFeishuOptions;
   onCard?: (card: LayeredCard) => void;
@@ -257,6 +273,7 @@ export interface DaemonRuntime {
   supervisor: TaskSupervisor;
   router: ThinRouter;
   routerPool: RouterSessionPool;
+  attentionRouter: AttentionRouter;
   dreamScheduler: DreamScheduler;
   cronScheduler: CronScheduler;
   reminderService: ReminderService;
@@ -860,6 +877,14 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
     new CalmGuard({
       ...(dailyBudgetUsd !== undefined ? { dailyBudgetUsd } : {}),
       maxToolCallsPerTurn,
+    });
+  const attentionRouter =
+    options.attentionRouter ??
+    new AttentionRouter({
+      calmGuard,
+      quietHours: parseQuietHours(process.env.PA_QUIET_HOURS),
+      dailyNudgeCap: parseDailyNudgeCap(process.env.PA_DAILY_NUDGE_CAP),
+      getSourceWeight: (src) => memory.digestQueue.getSourceWeight(src),
     });
   let dreamScheduler!: DreamScheduler;
 
@@ -1555,6 +1580,18 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
       }
       try {
         supervisor.resumeTask(taskId, { approved: isApprove });
+        if (!isApprove) {
+          recordEvalFeedbackSafe(
+            memory,
+            {
+              category: "worker_first_pass",
+              signalType: "approval_denied",
+              sourceSessionId: sessionKey,
+              input: `Denied blocked task ${taskId}`,
+            },
+            log,
+          );
+        }
         await sendReply(
           LayeredCardSchema.parse({
             id: randomUUID(),
@@ -1749,6 +1786,88 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
       return;
     }
 
+    if (line === "/undo" || line.startsWith("/undo ")) {
+      const arg = line.slice("/undo".length).trim();
+      if (!arg || arg === "list") {
+        const records = supervisor.undoLedger.listRecent(20);
+        await sendReply(makeSystemCard("Undo Checkpoints", formatUndoList(records)));
+        return;
+      }
+      const taskId = parseAgentRef(arg) ?? arg;
+      try {
+        const result = await supervisor.undoLedger.undoTask(taskId);
+        await sendReply(makeSystemCard(`Undo (${taskId})`, formatUndoResult(result)));
+      } catch (err) {
+        await sendReply(
+          makeSystemCard("Undo Failed", err instanceof Error ? err.message : String(err)),
+        );
+      }
+      return;
+    }
+
+    if (line === "/digest" || line.startsWith("/digest ")) {
+      const arg = line.slice("/digest".length).trim().toLowerCase();
+      if (!arg || arg === "list") {
+        const items = memory.digestQueue.listPending();
+        await sendReply(makeSystemCard("Digest Queue", formatDigestItems(items, false)));
+        return;
+      }
+      if (arg === "flush") {
+        const flushed = memory.digestQueue.flushPending();
+        await sendReply(makeSystemCard("Digest Briefing", formatDigestItems(flushed, true)));
+        return;
+      }
+      await sendReply(makeSystemCard("Usage", "/digest [flush]"));
+      return;
+    }
+
+    if (line === "/eval" || line.startsWith("/eval ")) {
+      const arg = line.slice("/eval".length).trim().toLowerCase();
+      if (!arg || arg === "status") {
+        const counts = memory.evals.getCounts();
+        const runs = memory.evals.listRuns(10);
+        await sendReply(makeSystemCard("Eval Status", formatEvalSummary(counts, runs)));
+        return;
+      }
+      if (arg === "run") {
+        try {
+          const result = await runOfflineRecallEvalForMemory(memory);
+          const counts = memory.evals.getCounts();
+          await sendReply(makeSystemCard("Eval Run", formatEvalSummary(counts, [result.run])));
+        } catch (err) {
+          await sendReply(
+            makeSystemCard("Eval Run Failed", err instanceof Error ? err.message : String(err)),
+          );
+        }
+        return;
+      }
+      if (arg === "failures") {
+        const counts = memory.evals.getCounts();
+        const cases = memory.evals.listCases({ status: "candidate", limit: 20 });
+        await sendReply(
+          makeSystemCard(
+            "Eval Candidate / Failed Cases",
+            formatEvalSummary(counts, undefined, cases),
+          ),
+        );
+        return;
+      }
+      await sendReply(makeSystemCard("Usage", "/eval [status|run|failures]"));
+      return;
+    }
+
+    if (line === "/graph" || line.startsWith("/graph ")) {
+      const entity = line.slice("/graph".length).trim();
+      if (!entity) {
+        await sendReply(makeSystemCard("Usage", "/graph <entity>"));
+        return;
+      }
+      const active = memory.graph.queryEntity(entity, { hops: 1 });
+      const history = memory.graph.listHistoryForEntity(entity);
+      await sendReply(makeSystemCard(`Graph (${entity})`, formatGraphEntity(active, history)));
+      return;
+    }
+
     if (line === "/obelisk" || line.startsWith("/obelisk ")) {
       const query = line.slice("/obelisk".length).trim();
       if (!query) {
@@ -1879,6 +1998,19 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
           return;
         }
         const resolved = memory.dream.resolveL0Proposal(id, "rejected");
+        if (resolved) {
+          recordEvalFeedbackSafe(
+            memory,
+            {
+              category: "dream_conflict",
+              signalType: "dream_reject",
+              sourceSessionId: sessionKey,
+              input: `Rejected dream L0 proposal ${resolved.id} (${resolved.targetFile}): ${resolved.proposedAddition}`,
+              antiPattern: resolved.proposedAddition,
+            },
+            log,
+          );
+        }
         await sendReply(
           makeSystemCard(
             resolved ? "Dream L0 Proposal Rejected" : "Dream L0 Proposal Not Found",
@@ -1893,6 +2025,16 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
       if (arg === "rollback") {
         try {
           const result = memory.dream.rollback();
+          recordEvalFeedbackSafe(
+            memory,
+            {
+              category: "dream_conflict",
+              signalType: "dream_rollback",
+              sourceSessionId: sessionKey,
+              input: `Rolled back dream run ${result.rolledBackRunId}`,
+            },
+            log,
+          );
           await sendReply(
             makeSystemCard(
               "Dream Rollback",
@@ -2101,6 +2243,16 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
       }
       try {
         const result = supervisor.cancelWave(parsed.waveId);
+        recordEvalFeedbackSafe(
+          memory,
+          {
+            category: "worker_first_pass",
+            signalType: "cancel_wave",
+            sourceSessionId: sessionKey,
+            input: `Cancelled wave ${parsed.waveId}`,
+          },
+          log,
+        );
         await sendReply(formatCancelWaveCard(result));
       } catch (err) {
         await sendReply(
@@ -2118,6 +2270,18 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
       }
       try {
         const result = await supervisor.discardWorktree(taskId);
+        if (result.ok) {
+          recordEvalFeedbackSafe(
+            memory,
+            {
+              category: "worker_first_pass",
+              signalType: "worktree_discard",
+              sourceSessionId: sessionKey,
+              input: `Discarded worktree for task ${taskId}`,
+            },
+            log,
+          );
+        }
         await sendReply(formatDiscardResultCard(result));
       } catch (err) {
         await sendReply(
@@ -2211,7 +2375,7 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
       await sendReply(
         makeSystemCard(
           "No LLM API Key Configured",
-          "Set an LLM API key for natural-language Router triage. Available commands: /doctor, /slots, /recap, /cost [today|7d|30d], /trace <id>, /new, /compact, /prompt-budget, /obelisk <query>, /approve <id>, /deny <id>, /resume <id> [answer...], /msg <id> <text>, /inspect <id>, /tasks, /cancel-wave <waveId>, /worktrees [prune [--force]], /merge <taskId> [--strategy=squash|ff-only|merge], /discard <taskId>, /routes [limit], /dream [status|diff|rollback|now|proposals|approve|reject], /cron [list|add|del], /remind <when> <msg>, /reminders [--all], /tern (/herdr), /dispatch <pi|headless|ego|sedna|cua|herdr|dreaming> [auto|agy|codex|devin|gemini|pi|force] <goal>.",
+          "Set an LLM API key for natural-language Router triage. Available commands: /doctor, /slots, /recap, /graph <entity>, /cost [today|7d|30d], /trace <id>, /eval [status|run|failures], /digest [flush], /undo [list|<taskId>], /new, /compact, /prompt-budget, /obelisk <query>, /approve <id>, /deny <id>, /resume <id> [answer...], /msg <id> <text>, /inspect <id>, /tasks, /cancel-wave <waveId>, /worktrees [prune [--force]], /merge <taskId> [--strategy=squash|ff-only|merge], /discard <taskId>, /routes [limit], /dream [status|diff|rollback|now|proposals|approve|reject], /cron [list|add|del], /remind <when> <msg>, /reminders [--all], /tern (/herdr), /dispatch <pi|headless|ego|sedna|cua|herdr|dreaming> [auto|agy|codex|devin|gemini|pi|force] <goal>.",
         ),
       );
       return;
@@ -2385,13 +2549,44 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
         await memory.l1.appendNarrativeSmart(summary, tags, importance).catch((err) => {
           log(`ingest memory write error: ${err instanceof Error ? err.message : String(err)}`);
         });
-        if (event.priority !== "low") {
+
+        const urgentBypass =
+          event.metadata?.urgent === true || event.metadata?.urgentBypass === true;
+        const decision = attentionRouter.route({
+          source: event.source,
+          title: event.title,
+          body: event.body,
+          urgency: event.priority,
+          urgentBypass,
+        });
+
+        if (decision.decision === "immediate") {
           const card = makeSystemCard(
             `外部事件 · ${event.source}: ${event.title}`,
             event.body.slice(0, 2_000),
           );
           options.onCard?.(card);
           await broadcastToIm(card);
+        } else if (decision.decision === "digest") {
+          try {
+            memory.digestQueue.enqueue({
+              source: event.source,
+              title: event.title,
+              body: (event.body.trim() || event.title).slice(0, 2_000),
+              urgency: event.priority,
+              score: decision.score,
+              ...(event.metadata ? { metaJson: JSON.stringify(event.metadata) } : {}),
+            });
+          } catch (err) {
+            log(`ingest digest enqueue error: ${err instanceof Error ? err.message : String(err)}`);
+          }
+          log(
+            `ingest routed to digest source=${event.source} score=${decision.score.toFixed(2)} reason=${decision.reason}`,
+          );
+        } else {
+          log(
+            `ingest routed to silent source=${event.source} score=${decision.score.toFixed(2)} reason=${decision.reason}`,
+          );
         }
       },
       ...(feishu && feishu.getConnectionMode() === "webhook"
@@ -2935,6 +3130,7 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
     supervisor,
     router,
     routerPool,
+    attentionRouter,
     dreamScheduler,
     cronScheduler,
     reminderService,

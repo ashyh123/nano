@@ -1,11 +1,14 @@
 import { execFile as nodeExecFile } from "node:child_process";
+import { readMacOsFocusMode } from "@pa/router";
 
 export type PopupDeliveryMode = "popup" | "notification" | "both";
-export type PopupDisplayAction = "dismissed" | "snoozed" | "timed_out" | "notified" | "failed";
+export type PopupDisplayAction =
+  "dismissed" | "snoozed" | "timed_out" | "notified" | "suppressed" | "failed";
 
 export interface PopupDisplayResult {
   shown: boolean;
   action: PopupDisplayAction;
+  reason?: string;
   buttonClicked?: string;
   snoozeMinutes?: number;
   error?: string;
@@ -18,6 +21,7 @@ export interface PopupDisplayRequest {
   delivery?: PopupDeliveryMode;
   snoozeMinutes?: number;
   timeoutSeconds?: number;
+  urgent?: boolean;
 }
 
 export interface PopupRunner {
@@ -44,6 +48,8 @@ export interface MacOsPopupRunnerOptions {
   platform?: NodeJS.Platform;
   execFile?: ExecFileLike;
   defaultSound?: string;
+  respectFocusMode?: boolean;
+  focusReader?: () => boolean;
 }
 
 const DEFAULT_SOUND = "Glass";
@@ -228,11 +234,15 @@ export class MacOsPopupRunner implements PopupRunner {
   private readonly platform: NodeJS.Platform;
   private readonly execFileImpl: ExecFileLike;
   private readonly defaultSound: string;
+  private readonly respectFocusMode: boolean;
+  private readonly focusReader: () => boolean;
 
   constructor(options: MacOsPopupRunnerOptions = {}) {
     this.platform = options.platform ?? process.platform;
     this.execFileImpl = options.execFile ?? defaultExecFile;
     this.defaultSound = options.defaultSound ?? DEFAULT_SOUND;
+    this.respectFocusMode = options.respectFocusMode ?? false;
+    this.focusReader = options.focusReader ?? (() => readMacOsFocusMode());
   }
 
   async show(request: PopupDisplayRequest, signal?: AbortSignal): Promise<PopupDisplayResult> {
@@ -246,6 +256,18 @@ export class MacOsPopupRunner implements PopupRunner {
 
     if (signal?.aborted) {
       return { shown: false, action: "failed", error: "Popup aborted" };
+    }
+
+    if (this.respectFocusMode && !request.urgent) {
+      let inFocusMode = false;
+      try {
+        inFocusMode = Boolean(this.focusReader());
+      } catch {
+        inFocusMode = false;
+      }
+      if (inFocusMode) {
+        return { shown: false, action: "suppressed", reason: "focus_mode" };
+      }
     }
 
     const delivery: PopupDeliveryMode = request.delivery ?? "popup";
