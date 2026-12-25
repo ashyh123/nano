@@ -324,3 +324,32 @@ export const ActivityLedgerEntrySchema = z.object({
   createdAt: z.string().min(1),
 });
 export type ActivityLedgerEntry = z.infer<typeof ActivityLedgerEntrySchema>;
+
+export const CrystallizedSkillStatusSchema = z.enum(["pending", "active", "disabled"]);
+export type CrystallizedSkillStatus = z.infer<typeof CrystallizedSkillStatusSchema>;
+
+export const CrystallizedSkillSchema = z.object({
+  slug: z.string().regex(/^[a-z0-9][a-z0-9-]{0,63}$/),
+  description: z.string().min(1),
+  inputSchemaJson: z.string().default("{}"),
+  jsCode: z.string().min(1),
+  sourceSessionIds: z.array(z.string()).default([]),
+  verifiedReplayCount: z.number().int().nonnegative().default(0),
+  status: CrystallizedSkillStatusSchema.default("pending"),
+  usageCount: z.number().int().nonnegative().default(0),
+  lastUsedAt: z.string().min(1).optional(),
+  createdAt: z.string().min(1),
+  updatedAt: z.string().min(1),
+});
+export type CrystallizedSkill = z.infer<typeof CrystallizedSkillSchema>;
+
+export const DreamEvalResultSchema = z.object({
+  passed: z.boolean(),
+  sampledQueries: z.number().int().nonnegative(),
+  baselineHits: z.number().int().nonnegative(),
+  candidateHits: z.number().int().nonnegative(),
+  regressionCount: z.number().int().nonnegative(),
+  reason: z.string().min(1),
+  details: z.array(z.string()).default([]),
+});
+export type DreamEvalResult = z.infer<typeof DreamEvalResultSchema>;

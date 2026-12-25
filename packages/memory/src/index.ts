@@ -3,6 +3,7 @@ import { join, resolve, sep } from "node:path";
 import type { L0Proposal, MemoryWriteBudgetConfig } from "@pa/protocol";
 import type Database from "better-sqlite3";
 import { ActivityLedger } from "./activity-ledger.js";
+import { CrystallizedSkillStore } from "./crystallized-skills.js";
 import { openMemoryDb } from "./db.js";
 import { DigestQueue } from "./digest-queue.js";
 import { DreamConsolidator } from "./dreaming.js";
@@ -33,8 +34,10 @@ import {
 import { TelemetryLedger } from "./telemetry-ledger.js";
 
 export * from "./activity-ledger.js";
+export * from "./crystallized-skills.js";
 export * from "./db.js";
 export * from "./digest-queue.js";
+export * from "./dream-eval.js";
 export * from "./dreaming.js";
 export * from "./eval-flywheel.js";
 export * from "./l0-static-core.js";
@@ -90,6 +93,7 @@ export class MemoryStore {
   readonly evals: EvalFlywheel;
   readonly digestQueue: DigestQueue;
   readonly recipes: ProceduralRecipeStore;
+  readonly skills: CrystallizedSkillStore;
   readonly drafts: StagedDraftStore;
   readonly activity: ActivityLedger;
   readonly prefetch: PredictivePrefetcher;
@@ -113,6 +117,7 @@ export class MemoryStore {
     this.evals = new EvalFlywheel(this.db);
     this.digestQueue = new DigestQueue(this.db);
     this.recipes = new ProceduralRecipeStore(this.db);
+    this.skills = new CrystallizedSkillStore(this.db);
     this.drafts = new StagedDraftStore(this.db);
     this.activity = new ActivityLedger(this.db);
     this.prefetch = new PredictivePrefetcher(this.l1, options.prefetch, this.graph);

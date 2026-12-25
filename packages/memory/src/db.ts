@@ -484,6 +484,23 @@ CREATE TABLE IF NOT EXISTS pa_autonomy_settings (
   level TEXT NOT NULL,
   updated_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS crystallized_skills (
+  slug TEXT PRIMARY KEY,
+  description TEXT NOT NULL,
+  input_schema_json TEXT NOT NULL DEFAULT '{}',
+  js_code TEXT NOT NULL,
+  source_session_ids_json TEXT NOT NULL DEFAULT '[]',
+  verified_replay_count INTEGER NOT NULL DEFAULT 0,
+  status TEXT NOT NULL DEFAULT 'pending',
+  usage_count INTEGER NOT NULL DEFAULT 0,
+  last_used_at TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_crystallized_skills_status_updated
+  ON crystallized_skills(status, updated_at DESC);
 `;
 
 const L1_VEC_TABLE_SQL = `
@@ -578,16 +595,12 @@ export function openMemoryDb(dbPath: string, options?: { readonly?: boolean }): 
   return db;
 }
 
-/**
- * Sanitize an arbitrary user query into a safe SQLite FTS5 MATCH expression.
- * Wraps each token containing letters or digits in double quotes so colons,
- * hyphens, punctuation, boolean keywords, and CJK text never cause FTS5 syntax errors.
- * Returns "" when no searchable tokens remain (callers should fall back to recent scan).
- */
-export function sanitizeFtsQuery(raw: string): string {
+const TRIVIAL_ASCII_TOKEN_REGEX = /^[a-zA-Z0-9]$/;
+
+function tokenizeFtsQuery(raw: string): string[] {
   const trimmed = raw.trim();
   if (!trimmed || trimmed === "*") {
-    return "";
+    return [];
   }
 
   // Split on whitespace and strip quotes; keep only tokens with at least one letter or digit.
@@ -603,10 +616,81 @@ export function sanitizeFtsQuery(raw: string): string {
     }
     for (const part of cleaned.split(/\s+/)) {
       if (part) {
-        safeTokens.push(`"${part}"`);
+        safeTokens.push(part);
       }
     }
   }
 
-  return safeTokens.join(" ");
+  return safeTokens;
+}
+
+/**
+ * Sanitize an arbitrary user query into a safe SQLite FTS5 MATCH expression.
+ * Wraps each token containing letters or digits in double quotes so colons,
+ * hyphens, punctuation, boolean keywords, and CJK text never cause FTS5 syntax errors.
+ * Returns "" when no searchable tokens remain (callers should fall back to recent scan).
+ */
+export function sanitizeFtsQuery(raw: string): string {
+  return tokenizeFtsQuery(raw)
+    .map((part) => `"${part}"`)
+    .join(" ");
+}
+
+/**
+ * Sanitize an arbitrary user query into a safe SQLite FTS5 OR MATCH expression.
+ * Deduplicates tokens preserving order, filters trivial single-ASCII-char tokens
+ * when at least one longer token exists, and caps at `maxTerms`.
+ */
+export function sanitizeFtsOrQuery(raw: string, maxTerms: number = 12): string {
+  if (maxTerms <= 0) {
+    return "";
+  }
+  const tokens = tokenizeFtsQuery(raw);
+  if (tokens.length === 0) {
+    return "";
+  }
+
+  const seen = new Set<string>();
+  const unique: string[] = [];
+  for (const token of tokens) {
+    const key = token.toLowerCase();
+    if (seen.has(key)) {
+      continue;
+    }
+    seen.add(key);
+    unique.push(token);
+  }
+
+  const hasLongerToken = unique.some((token) => !TRIVIAL_ASCII_TOKEN_REGEX.test(token));
+  const filtered = hasLongerToken
+    ? unique.filter((token) => !TRIVIAL_ASCII_TOKEN_REGEX.test(token))
+    : unique;
+
+  return filtered
+    .slice(0, maxTerms)
+    .map((part) => `"${part}"`)
+    .join(" OR ");
+}
+
+/**
+ * Build ordered FTS5 MATCH candidates: exact AND query first, then OR fallback
+ * when the query contains more than one unique searchable token.
+ */
+export function buildFtsQueryCandidates(raw: string, maxTerms: number = 12): string[] {
+  const tokens = tokenizeFtsQuery(raw);
+  if (tokens.length === 0) {
+    return [];
+  }
+
+  const andQuery = tokens.map((part) => `"${part}"`).join(" ");
+  const uniqueCount = new Set(tokens.map((token) => token.toLowerCase())).size;
+  if (uniqueCount <= 1) {
+    return [andQuery];
+  }
+
+  const orQuery = sanitizeFtsOrQuery(raw, maxTerms);
+  if (!orQuery || orQuery === andQuery) {
+    return [andQuery];
+  }
+  return [andQuery, orQuery];
 }

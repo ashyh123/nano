@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type Database from "better-sqlite3";
-import { sanitizeFtsQuery } from "./db.js";
+import { buildFtsQueryCandidates } from "./db.js";
 
 export interface L3Session {
   id: string;
@@ -153,20 +153,33 @@ export class L3Ledger {
 
   searchSessions(query: string, limit: number = 20): L3Session[] {
     const safeLimit = Math.max(1, limit);
-    const ftsQuery = sanitizeFtsQuery(query);
+    const ftsCandidates = buildFtsQueryCandidates(query);
 
-    if (ftsQuery) {
-      const rows = this.db
-        .prepare(
-          `SELECT s.id, s.channel, s.transcript_jsonl, s.summary, s.created_at
-           FROM l3_sessions_fts
-           JOIN l3_sessions s ON s.rowid = l3_sessions_fts.rowid
-           WHERE l3_sessions_fts MATCH ?
-           ORDER BY bm25(l3_sessions_fts) ASC, s.created_at DESC
-           LIMIT ?`,
-        )
-        .all(ftsQuery, safeLimit) as L3SessionRow[];
-      return rows.map(mapSessionRow);
+    if (ftsCandidates.length > 0) {
+      const stmt = this.db.prepare(
+        `SELECT s.id, s.channel, s.transcript_jsonl, s.summary, s.created_at
+         FROM l3_sessions_fts
+         JOIN l3_sessions s ON s.rowid = l3_sessions_fts.rowid
+         WHERE l3_sessions_fts MATCH ?
+         ORDER BY bm25(l3_sessions_fts) ASC, s.created_at DESC
+         LIMIT ?`,
+      );
+      const results: L3Session[] = [];
+      const seenIds = new Set<string>();
+      for (const candidate of ftsCandidates) {
+        const rows = stmt.all(candidate, safeLimit) as L3SessionRow[];
+        for (const row of rows) {
+          if (seenIds.has(row.id)) {
+            continue;
+          }
+          seenIds.add(row.id);
+          results.push(mapSessionRow(row));
+          if (results.length >= safeLimit) {
+            return results;
+          }
+        }
+      }
+      return results;
     }
 
     const rows = this.db
@@ -266,20 +279,33 @@ export class L3Ledger {
 
   searchFailures(query: string, limit: number = 20): L3FailureEntry[] {
     const safeLimit = Math.max(1, limit);
-    const ftsQuery = sanitizeFtsQuery(query);
+    const ftsCandidates = buildFtsQueryCandidates(query);
 
-    if (ftsQuery) {
-      const rows = this.db
-        .prepare(
-          `SELECT f.id, f.task_id, f.worker_kind, f.command_or_action, f.exit_code, f.stderr, f.resolution, f.created_at
-           FROM l3_failure_fts
-           JOIN l3_failure_ledger f ON f.rowid = l3_failure_fts.rowid
-           WHERE l3_failure_fts MATCH ?
-           ORDER BY bm25(l3_failure_fts) ASC, f.created_at DESC
-           LIMIT ?`,
-        )
-        .all(ftsQuery, safeLimit) as L3FailureRow[];
-      return rows.map(mapFailureRow);
+    if (ftsCandidates.length > 0) {
+      const stmt = this.db.prepare(
+        `SELECT f.id, f.task_id, f.worker_kind, f.command_or_action, f.exit_code, f.stderr, f.resolution, f.created_at
+         FROM l3_failure_fts
+         JOIN l3_failure_ledger f ON f.rowid = l3_failure_fts.rowid
+         WHERE l3_failure_fts MATCH ?
+         ORDER BY bm25(l3_failure_fts) ASC, f.created_at DESC
+         LIMIT ?`,
+      );
+      const results: L3FailureEntry[] = [];
+      const seenIds = new Set<number>();
+      for (const candidate of ftsCandidates) {
+        const rows = stmt.all(candidate, safeLimit) as L3FailureRow[];
+        for (const row of rows) {
+          if (seenIds.has(row.id)) {
+            continue;
+          }
+          seenIds.add(row.id);
+          results.push(mapFailureRow(row));
+          if (results.length >= safeLimit) {
+            return results;
+          }
+        }
+      }
+      return results;
     }
 
     const rows = this.db

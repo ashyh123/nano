@@ -8,7 +8,7 @@ import {
   MemoryProvenanceSchema,
 } from "@pa/protocol";
 import type Database from "better-sqlite3";
-import { sanitizeFtsQuery } from "./db.js";
+import { buildFtsQueryCandidates } from "./db.js";
 
 export interface UpsertGraphEntityInput {
   name: string;
@@ -143,28 +143,6 @@ function mapEdgeRow(row: EdgeRow): GraphEdge {
     confidence: row.confidence,
     sourceRef: row.source_ref ?? undefined,
   });
-}
-
-function buildOrFtsQuery(raw: string): string {
-  const safe = sanitizeFtsQuery(raw);
-  if (!safe) {
-    return "";
-  }
-  const tokens = safe.match(/"[^"]+"/g) ?? [];
-  const seen = new Set<string>();
-  const unique: string[] = [];
-  for (const token of tokens) {
-    const key = token.toLowerCase();
-    if (seen.has(key)) {
-      continue;
-    }
-    seen.add(key);
-    unique.push(token);
-    if (unique.length >= 16) {
-      break;
-    }
-  }
-  return unique.join(" OR ");
 }
 
 function buildValidityClause(asOf?: string): { sql: string; params: string[] } {
@@ -382,25 +360,30 @@ export class L1ContextGraph {
     }
 
     // Fallback alias lookup via FTS5 so alias matching avoids full scans.
-    const ftsQuery = buildOrFtsQuery(trimmed);
-    if (!ftsQuery) {
+    const ftsCandidates = buildFtsQueryCandidates(trimmed, 16);
+    if (ftsCandidates.length === 0) {
       return null;
     }
-    const aliasRows = this.db
-      .prepare(
-        `SELECT e.id, e.name, e.normalized_name, e.entity_type, e.aliases_json, e.summary,
-                e.created_at, e.updated_at
-         FROM l1_entities_fts
-         JOIN l1_entities e ON e.rowid = l1_entities_fts.rowid
-         WHERE l1_entities_fts MATCH ?
-         LIMIT 20`,
-      )
-      .all(ftsQuery) as EntityRow[];
-
-    for (const row of aliasRows) {
-      const aliases = parseAliases(row.aliases_json);
-      if (aliases.some((alias) => normalizeEntityName(alias) === normalized)) {
-        return mapEntityRow(row);
+    const aliasStmt = this.db.prepare(
+      `SELECT e.id, e.name, e.normalized_name, e.entity_type, e.aliases_json, e.summary,
+              e.created_at, e.updated_at
+       FROM l1_entities_fts
+       JOIN l1_entities e ON e.rowid = l1_entities_fts.rowid
+       WHERE l1_entities_fts MATCH ?
+       LIMIT 20`,
+    );
+    const seenEntityIds = new Set<string>();
+    for (const candidate of ftsCandidates) {
+      const aliasRows = aliasStmt.all(candidate) as EntityRow[];
+      for (const row of aliasRows) {
+        if (seenEntityIds.has(row.id)) {
+          continue;
+        }
+        seenEntityIds.add(row.id);
+        const aliases = parseAliases(row.aliases_json);
+        if (aliases.some((alias) => normalizeEntityName(alias) === normalized)) {
+          return mapEntityRow(row);
+        }
       }
     }
 
@@ -486,8 +469,8 @@ export class L1ContextGraph {
   }
 
   searchPpr(queryText: string, options?: GraphPprOptions): GraphPprHit[] {
-    const ftsQuery = buildOrFtsQuery(queryText);
-    if (!ftsQuery) {
+    const ftsCandidates = buildFtsQueryCandidates(queryText, 16);
+    if (ftsCandidates.length === 0) {
       return [];
     }
 
@@ -499,36 +482,58 @@ export class L1ContextGraph {
     const seedEntityIds = new Set<string>();
     const seedEdgeIds = new Set<string>();
 
-    const entitySeedRows = this.db
-      .prepare(
-        `SELECT e.id
-         FROM l1_entities_fts
-         JOIN l1_entities e ON e.rowid = l1_entities_fts.rowid
-         WHERE l1_entities_fts MATCH ?
-         ORDER BY bm25(l1_entities_fts) ASC
-         LIMIT 12`,
-      )
-      .all(ftsQuery) as Array<{ id: string }>;
-
-    for (const row of entitySeedRows) {
-      seedEntityIds.add(row.id);
+    const entitySeedLimit = 12;
+    const entitySeedStmt = this.db.prepare(
+      `SELECT e.id
+       FROM l1_entities_fts
+       JOIN l1_entities e ON e.rowid = l1_entities_fts.rowid
+       WHERE l1_entities_fts MATCH ?
+       ORDER BY bm25(l1_entities_fts) ASC
+       LIMIT ?`,
+    );
+    const matchedEntitySeedIds = new Set<string>();
+    for (const candidate of ftsCandidates) {
+      const entitySeedRows = entitySeedStmt.all(candidate, entitySeedLimit) as Array<{
+        id: string;
+      }>;
+      for (const row of entitySeedRows) {
+        matchedEntitySeedIds.add(row.id);
+        seedEntityIds.add(row.id);
+        if (matchedEntitySeedIds.size >= entitySeedLimit) {
+          break;
+        }
+      }
+      if (matchedEntitySeedIds.size >= entitySeedLimit) {
+        break;
+      }
     }
 
-    const edgeSeedRows = this.db
-      .prepare(
-        `SELECT ed.id, ed.src_id, ed.dst_id
-         FROM l1_edges_fts
-         JOIN l1_edges ed ON ed.rowid = l1_edges_fts.rowid
-         WHERE l1_edges_fts MATCH ? AND ${validSql}
-         ORDER BY bm25(l1_edges_fts) ASC
-         LIMIT 16`,
-      )
-      .all(ftsQuery, ...validParams) as Array<{ id: string; src_id: string; dst_id: string }>;
-
-    for (const row of edgeSeedRows) {
-      seedEdgeIds.add(row.id);
-      seedEntityIds.add(row.src_id);
-      seedEntityIds.add(row.dst_id);
+    const edgeSeedLimit = 16;
+    const edgeSeedStmt = this.db.prepare(
+      `SELECT ed.id, ed.src_id, ed.dst_id
+       FROM l1_edges_fts
+       JOIN l1_edges ed ON ed.rowid = l1_edges_fts.rowid
+       WHERE l1_edges_fts MATCH ? AND ${validSql}
+       ORDER BY bm25(l1_edges_fts) ASC
+       LIMIT ?`,
+    );
+    for (const candidate of ftsCandidates) {
+      const edgeSeedRows = edgeSeedStmt.all(candidate, ...validParams, edgeSeedLimit) as Array<{
+        id: string;
+        src_id: string;
+        dst_id: string;
+      }>;
+      for (const row of edgeSeedRows) {
+        seedEdgeIds.add(row.id);
+        seedEntityIds.add(row.src_id);
+        seedEntityIds.add(row.dst_id);
+        if (seedEdgeIds.size >= edgeSeedLimit) {
+          break;
+        }
+      }
+      if (seedEdgeIds.size >= edgeSeedLimit) {
+        break;
+      }
     }
 
     if (seedEntityIds.size === 0) {

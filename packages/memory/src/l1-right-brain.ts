@@ -9,7 +9,7 @@ import {
   type TopicStatus,
 } from "@pa/protocol";
 import type Database from "better-sqlite3";
-import { sanitizeFtsQuery } from "./db.js";
+import { buildFtsQueryCandidates } from "./db.js";
 import { fuseRrf, L1VectorStore, type VectorSearchHit } from "./l1-vector.js";
 import { containsForbiddenPromptMarker } from "./system-prompt-budget.js";
 
@@ -515,32 +515,9 @@ export class NarrativeStream {
   recall(query: string, limit: number = 10, now: Date = new Date()): NarrativeRecallResult[] {
     const safeLimit = Math.max(1, limit);
     const candidateLimit = Math.max(safeLimit * 3, 50);
-    const ftsQuery = sanitizeFtsQuery(query);
+    const ftsCandidates = buildFtsQueryCandidates(query);
 
-    let rows: NarrativeRow[];
-    if (ftsQuery) {
-      rows = this.db
-        .prepare(
-          `SELECT n.id, n.content, n.tags, n.importance, n.created_at, bm25(l1_narrative_fts) AS rank
-           FROM l1_narrative_fts
-           JOIN l1_narrative_stream n ON n.rowid = l1_narrative_fts.rowid
-           WHERE l1_narrative_fts MATCH ?
-           ORDER BY rank ASC
-           LIMIT ?`,
-        )
-        .all(ftsQuery, candidateLimit) as NarrativeRow[];
-    } else {
-      rows = this.db
-        .prepare(
-          `SELECT id, content, tags, importance, created_at
-           FROM l1_narrative_stream
-           ORDER BY created_at DESC
-           LIMIT ?`,
-        )
-        .all(candidateLimit) as NarrativeRow[];
-    }
-
-    const scored: NarrativeRecallResult[] = rows.map((row) => {
+    const scoreRow = (row: NarrativeRow): NarrativeRecallResult => {
       const decay = computeHalfLifeDecay(row.created_at, now);
       const textRelevance = row.rank !== undefined ? 1 + Math.max(0, -row.rank) : 1;
       const score = textRelevance * row.importance * decay;
@@ -552,8 +529,50 @@ export class NarrativeStream {
         createdAt: row.created_at,
         score,
       };
-    });
+    };
 
+    if (ftsCandidates.length > 0) {
+      const stmt = this.db.prepare(
+        `SELECT n.id, n.content, n.tags, n.importance, n.created_at, bm25(l1_narrative_fts) AS rank
+         FROM l1_narrative_fts
+         JOIN l1_narrative_stream n ON n.rowid = l1_narrative_fts.rowid
+         WHERE l1_narrative_fts MATCH ?
+         ORDER BY rank ASC
+         LIMIT ?`,
+      );
+      const results: NarrativeRecallResult[] = [];
+      const seenIds = new Set<string>();
+
+      for (const candidate of ftsCandidates) {
+        const rows = stmt.all(candidate, candidateLimit) as NarrativeRow[];
+        const tierScored: NarrativeRecallResult[] = [];
+        for (const row of rows) {
+          if (seenIds.has(row.id)) {
+            continue;
+          }
+          seenIds.add(row.id);
+          tierScored.push(scoreRow(row));
+        }
+        tierScored.sort((a, b) => b.score - a.score);
+        results.push(...tierScored);
+        if (results.length >= safeLimit) {
+          break;
+        }
+      }
+
+      return results.slice(0, safeLimit);
+    }
+
+    const rows = this.db
+      .prepare(
+        `SELECT id, content, tags, importance, created_at
+         FROM l1_narrative_stream
+         ORDER BY created_at DESC
+         LIMIT ?`,
+      )
+      .all(candidateLimit) as NarrativeRow[];
+
+    const scored = rows.map(scoreRow);
     scored.sort((a, b) => b.score - a.score);
     return scored.slice(0, safeLimit);
   }
@@ -850,23 +869,37 @@ export class TopicIndex {
 
   search(query: string, limit: number = 10): TopicEntry[] {
     const safeLimit = Math.max(1, limit);
-    const ftsQuery = sanitizeFtsQuery(query);
-    if (!ftsQuery) {
+    const ftsCandidates = buildFtsQueryCandidates(query);
+    if (ftsCandidates.length === 0) {
       return this.listActive(safeLimit);
     }
 
-    const rows = this.db
-      .prepare(
-        `SELECT t.id, t.slug, t.title, t.summary, t.synonyms_json, t.ledger_refs_json,
-                t.weight, t.status, t.updated_at, t.created_at
-         FROM l1_topic_fts
-         JOIN l1_topic_index t ON t.rowid = l1_topic_fts.rowid
-         WHERE l1_topic_fts MATCH ? AND t.status = 'active'
-         ORDER BY bm25(l1_topic_fts) ASC, t.weight DESC, t.updated_at DESC
-         LIMIT ?`,
-      )
-      .all(ftsQuery, safeLimit) as TopicRow[];
-    return rows.map(mapTopicRow);
+    const stmt = this.db.prepare(
+      `SELECT t.id, t.slug, t.title, t.summary, t.synonyms_json, t.ledger_refs_json,
+              t.weight, t.status, t.updated_at, t.created_at
+       FROM l1_topic_fts
+       JOIN l1_topic_index t ON t.rowid = l1_topic_fts.rowid
+       WHERE l1_topic_fts MATCH ? AND t.status = 'active'
+       ORDER BY bm25(l1_topic_fts) ASC, t.weight DESC, t.updated_at DESC
+       LIMIT ?`,
+    );
+
+    const results: TopicEntry[] = [];
+    const seenIds = new Set<string>();
+    for (const candidate of ftsCandidates) {
+      const rows = stmt.all(candidate, safeLimit) as TopicRow[];
+      for (const row of rows) {
+        if (seenIds.has(row.id)) {
+          continue;
+        }
+        seenIds.add(row.id);
+        results.push(mapTopicRow(row));
+        if (results.length >= safeLimit) {
+          return results;
+        }
+      }
+    }
+    return results;
   }
 
   replaceAllTopics(topics: TopicEntry[]): void {

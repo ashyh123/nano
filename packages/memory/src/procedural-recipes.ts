@@ -8,7 +8,7 @@ import {
   ProceduralRecipeStatusSchema,
 } from "@pa/protocol";
 import type Database from "better-sqlite3";
-import { sanitizeFtsQuery } from "./db.js";
+import { buildFtsQueryCandidates } from "./db.js";
 import {
   containsForbiddenPromptMarker,
   SystemPromptIntegrityError,
@@ -319,29 +319,43 @@ export class ProceduralRecipeStore {
   matchRecipes(query: string, options?: MatchRecipesOptions): ProceduralRecipe[] {
     const status = options?.status ?? "verified";
     const limit = Math.max(1, options?.limit ?? 5);
-    const ftsQuery = sanitizeFtsQuery(query);
+    const ftsCandidates = buildFtsQueryCandidates(query);
     const fetchLimit = Math.max(limit * 5, 25);
 
-    let rows: RecipeRow[];
-    if (ftsQuery) {
-      if (status === "all") {
-        rows = this.db
-          .prepare(
-            `SELECT r.id, r.slug, r.version, r.trigger_signature, r.worker_kinds_json,
-                    r.preconditions_json, r.steps_json, r.pitfalls_json,
-                    r.success_count, r.failure_count, r.status, r.source_refs_json,
-                    r.created_at, r.updated_at
-             FROM l2_recipes_fts f
-             JOIN l2_recipes r ON r.rowid = f.rowid
-             WHERE l2_recipes_fts MATCH ?
-             ORDER BY bm25(l2_recipes_fts) ASC, (r.success_count - r.failure_count) DESC, r.updated_at DESC
-             LIMIT ?`,
-          )
-          .all(ftsQuery, fetchLimit) as RecipeRow[];
-      } else {
-        const parsedStatus = ProceduralRecipeStatusSchema.parse(status);
-        rows = this.db
-          .prepare(
+    const matched: ProceduralRecipe[] = [];
+    const seenIds = new Set<string>();
+    const appendRows = (rows: RecipeRow[]): void => {
+      for (const row of rows) {
+        if (seenIds.has(row.id)) {
+          continue;
+        }
+        seenIds.add(row.id);
+        const recipe = mapRecipeRow(row);
+        if (!matchesWorkerKind(recipe, options?.workerKind)) {
+          continue;
+        }
+        matched.push(recipe);
+        if (matched.length >= limit) {
+          break;
+        }
+      }
+    };
+
+    if (ftsCandidates.length > 0) {
+      const ftsAllStmt = this.db.prepare(
+        `SELECT r.id, r.slug, r.version, r.trigger_signature, r.worker_kinds_json,
+                r.preconditions_json, r.steps_json, r.pitfalls_json,
+                r.success_count, r.failure_count, r.status, r.source_refs_json,
+                r.created_at, r.updated_at
+         FROM l2_recipes_fts f
+         JOIN l2_recipes r ON r.rowid = f.rowid
+         WHERE l2_recipes_fts MATCH ?
+         ORDER BY bm25(l2_recipes_fts) ASC, (r.success_count - r.failure_count) DESC, r.updated_at DESC
+         LIMIT ?`,
+      );
+      const parsedStatus = status === "all" ? null : ProceduralRecipeStatusSchema.parse(status);
+      const ftsStatusStmt = parsedStatus
+        ? this.db.prepare(
             `SELECT r.id, r.slug, r.version, r.trigger_signature, r.worker_kinds_json,
                     r.preconditions_json, r.steps_json, r.pitfalls_json,
                     r.success_count, r.failure_count, r.status, r.source_refs_json,
@@ -352,41 +366,40 @@ export class ProceduralRecipeStore {
              ORDER BY bm25(l2_recipes_fts) ASC, (r.success_count - r.failure_count) DESC, r.updated_at DESC
              LIMIT ?`,
           )
-          .all(ftsQuery, parsedStatus, fetchLimit) as RecipeRow[];
+        : null;
+
+      for (const candidate of ftsCandidates) {
+        const rows = ftsStatusStmt
+          ? (ftsStatusStmt.all(candidate, parsedStatus, fetchLimit) as RecipeRow[])
+          : (ftsAllStmt.all(candidate, fetchLimit) as RecipeRow[]);
+        appendRows(rows);
+        if (matched.length >= limit) {
+          break;
+        }
       }
-    } else if (status === "all") {
-      rows = this.db
-        .prepare(
-          `SELECT ${SELECT_RECIPE_COLUMNS}
-           FROM l2_recipes
-           ORDER BY (success_count - failure_count) DESC, updated_at DESC, rowid DESC
-           LIMIT ?`,
-        )
-        .all(fetchLimit) as RecipeRow[];
-    } else {
-      const parsedStatus = ProceduralRecipeStatusSchema.parse(status);
-      rows = this.db
-        .prepare(
-          `SELECT ${SELECT_RECIPE_COLUMNS}
-           FROM l2_recipes
-           WHERE status = ?
-           ORDER BY (success_count - failure_count) DESC, updated_at DESC, rowid DESC
-           LIMIT ?`,
-        )
-        .all(parsedStatus, fetchLimit) as RecipeRow[];
+      return matched;
     }
 
-    const matched: ProceduralRecipe[] = [];
-    for (const row of rows) {
-      const recipe = mapRecipeRow(row);
-      if (!matchesWorkerKind(recipe, options?.workerKind)) {
-        continue;
-      }
-      matched.push(recipe);
-      if (matched.length >= limit) {
-        break;
-      }
-    }
+    const rows =
+      status === "all"
+        ? (this.db
+            .prepare(
+              `SELECT ${SELECT_RECIPE_COLUMNS}
+               FROM l2_recipes
+               ORDER BY (success_count - failure_count) DESC, updated_at DESC, rowid DESC
+               LIMIT ?`,
+            )
+            .all(fetchLimit) as RecipeRow[])
+        : (this.db
+            .prepare(
+              `SELECT ${SELECT_RECIPE_COLUMNS}
+               FROM l2_recipes
+               WHERE status = ?
+               ORDER BY (success_count - failure_count) DESC, updated_at DESC, rowid DESC
+               LIMIT ?`,
+            )
+            .all(ProceduralRecipeStatusSchema.parse(status), fetchLimit) as RecipeRow[]);
+    appendRows(rows);
     return matched;
   }
 
