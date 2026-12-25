@@ -10,9 +10,161 @@ export const MemoryLayerSchema = z.enum([
   "L2_RECAP",
   "L2_RECIPE",
   "L3_LEDGER",
+  "L3_VAULT",
   "OBELISK",
 ]);
 export type MemoryLayer = z.infer<typeof MemoryLayerSchema>;
+
+export const PrivacyTierSchema = z.enum([
+  "public",
+  "personal_cloud_ok",
+  "local_only_sensitive",
+  "never_ingest",
+]);
+export type PrivacyTier = z.infer<typeof PrivacyTierSchema>;
+
+export const PRIVACY_TIER_RANK: Record<PrivacyTier, number> = {
+  public: 0,
+  personal_cloud_ok: 1,
+  local_only_sensitive: 2,
+  never_ingest: 3,
+};
+
+export function isPrivacyTierAllowed(tier: PrivacyTier, maxTier: PrivacyTier): boolean {
+  return PRIVACY_TIER_RANK[tier] <= PRIVACY_TIER_RANK[maxTier];
+}
+
+export const VaultDomainSchema = z.enum([
+  "browser",
+  "qq",
+  "notes",
+  "email",
+  "calendar",
+  "docs",
+  "highlights",
+  "daily_log",
+  "contacts",
+  "health",
+  "finance",
+  "other",
+]);
+export type VaultDomain = z.infer<typeof VaultDomainSchema>;
+
+export const VaultSourceSchema = z.object({
+  id: z.string().min(1),
+  connectorKind: z.string().min(1),
+  domain: VaultDomainSchema,
+  defaultPrivacyTier: PrivacyTierSchema.default("local_only_sensitive"),
+  cursorJson: z.string().optional(),
+  lastSyncedAt: z.string().optional(),
+  status: z.enum(["active", "paused", "error"]).default("active"),
+  createdAt: z.string().min(1),
+  updatedAt: z.string().min(1),
+});
+export type VaultSource = z.infer<typeof VaultSourceSchema>;
+
+export const VaultItemInputSchema = z.object({
+  sourceId: z.string().min(1),
+  connectorKind: z.string().min(1).optional(),
+  externalId: z.string().min(1),
+  domain: VaultDomainSchema.default("other"),
+  title: z.string().max(512).default(""),
+  rawText: z.string(),
+  sourceUri: z.string().max(2048).optional(),
+  author: z.string().max(256).optional(),
+  participants: z.array(z.string().max(256)).max(64).default([]),
+  tags: z.array(z.string().max(128)).max(32).default([]),
+  meta: z.record(z.unknown()).default({}),
+  privacyTier: PrivacyTierSchema.default("local_only_sensitive"),
+  occurredAt: z.string().min(1).optional(),
+  expiresAt: z.string().min(1).optional(),
+});
+export type VaultItemInput = z.input<typeof VaultItemInputSchema>;
+
+export const VaultItemSchema = z.object({
+  id: z.string().min(1),
+  sourceId: z.string().min(1),
+  externalId: z.string().min(1),
+  domain: VaultDomainSchema,
+  title: z.string(),
+  rawText: z.string(),
+  contentHash: z.string().min(1),
+  sourceUri: z.string().optional(),
+  author: z.string().optional(),
+  participants: z.array(z.string()).default([]),
+  tags: z.array(z.string()).default([]),
+  meta: z.record(z.unknown()).default({}),
+  privacyTier: PrivacyTierSchema,
+  occurredAt: z.string().min(1),
+  ingestedAt: z.string().min(1),
+  updatedAt: z.string().min(1),
+  expiresAt: z.string().optional(),
+  deletedAt: z.string().optional(),
+});
+export type VaultItem = z.infer<typeof VaultItemSchema>;
+
+export const VaultSearchFilterSchema = z.object({
+  domain: VaultDomainSchema.optional(),
+  sourceId: z.string().min(1).optional(),
+  since: z.string().min(1).optional(),
+  until: z.string().min(1).optional(),
+  maxPrivacyTier: PrivacyTierSchema.default("personal_cloud_ok"),
+  limit: z.number().int().positive().max(50).default(10),
+});
+export type VaultSearchFilter = z.input<typeof VaultSearchFilterSchema>;
+
+export const VaultSearchHitSchema = z.object({
+  chunkId: z.string().min(1),
+  itemId: z.string().min(1),
+  sourceId: z.string().min(1),
+  domain: VaultDomainSchema,
+  title: z.string(),
+  snippet: z.string(),
+  sourceUri: z.string().optional(),
+  author: z.string().optional(),
+  privacyTier: PrivacyTierSchema,
+  occurredAt: z.string().min(1),
+  score: z.number(),
+});
+export type VaultSearchHit = z.infer<typeof VaultSearchHitSchema>;
+
+export const VaultStatsSchema = z.object({
+  totalItems: z.number().int().nonnegative(),
+  totalChunks: z.number().int().nonnegative(),
+  totalEmbeddings: z.number().int().nonnegative(),
+  totalBytes: z.number().int().nonnegative(),
+  bySource: z.array(
+    z.object({
+      sourceId: z.string(),
+      domain: VaultDomainSchema,
+      privacyTier: PrivacyTierSchema,
+      itemCount: z.number().int().nonnegative(),
+      bytes: z.number().int().nonnegative(),
+      lastSyncedAt: z.string().optional(),
+    }),
+  ),
+  byDomain: z.record(z.number().int().nonnegative()),
+  byPrivacyTier: z.record(z.number().int().nonnegative()),
+});
+export type VaultStats = z.infer<typeof VaultStatsSchema>;
+
+export const ForgetResultSchema = z.object({
+  selector: z.string().min(1),
+  mode: z.enum(["dry_run", "execute"]),
+  vaultItems: z.number().int().nonnegative(),
+  vaultChunks: z.number().int().nonnegative(),
+  l1Narratives: z.number().int().nonnegative(),
+  l1Topics: z.number().int().nonnegative(),
+  l1Slots: z.number().int().nonnegative(),
+  l1GraphEdges: z.number().int().nonnegative(),
+  l1GraphEntities: z.number().int().nonnegative(),
+  l1Embeddings: z.number().int().nonnegative(),
+  l0Proposals: z.number().int().nonnegative(),
+  dreamSnapshotsScrubbed: z.number().int().nonnegative(),
+  blockedEntriesAdded: z.number().int().nonnegative(),
+  totalAffected: z.number().int().nonnegative(),
+});
+export type ForgetResult = z.infer<typeof ForgetResultSchema>;
 
 export const MemoryProvenanceSchema = z.object({
   layer: MemoryLayerSchema,

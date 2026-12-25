@@ -680,6 +680,111 @@ CREATE TABLE IF NOT EXISTS crystallized_skills (
 
 CREATE INDEX IF NOT EXISTS idx_crystallized_skills_status_updated
   ON crystallized_skills(status, updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS l3_vault_sources (
+  id TEXT PRIMARY KEY,
+  connector_kind TEXT NOT NULL,
+  domain TEXT NOT NULL,
+  default_privacy_tier TEXT NOT NULL DEFAULT 'local_only_sensitive',
+  cursor_json TEXT,
+  last_synced_at TEXT,
+  status TEXT NOT NULL DEFAULT 'active',
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS l3_vault_items (
+  id TEXT PRIMARY KEY,
+  source_id TEXT NOT NULL REFERENCES l3_vault_sources(id) ON DELETE CASCADE,
+  external_id TEXT NOT NULL,
+  domain TEXT NOT NULL,
+  title TEXT NOT NULL,
+  raw_text TEXT NOT NULL,
+  content_hash TEXT NOT NULL,
+  source_uri TEXT,
+  author TEXT,
+  participants_json TEXT NOT NULL DEFAULT '[]',
+  tags_json TEXT NOT NULL DEFAULT '[]',
+  meta_json TEXT NOT NULL DEFAULT '{}',
+  privacy_tier TEXT NOT NULL DEFAULT 'local_only_sensitive',
+  occurred_at TEXT NOT NULL,
+  ingested_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  expires_at TEXT,
+  deleted_at TEXT,
+  UNIQUE (source_id, external_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_l3_vault_items_domain_tier_time
+  ON l3_vault_items(domain, privacy_tier, occurred_at DESC);
+CREATE INDEX IF NOT EXISTS idx_l3_vault_items_hash
+  ON l3_vault_items(content_hash);
+CREATE INDEX IF NOT EXISTS idx_l3_vault_items_expires
+  ON l3_vault_items(expires_at);
+
+CREATE TABLE IF NOT EXISTS l3_vault_chunks (
+  id TEXT PRIMARY KEY,
+  item_id TEXT NOT NULL REFERENCES l3_vault_items(id) ON DELETE CASCADE,
+  chunk_index INTEGER NOT NULL,
+  domain TEXT NOT NULL,
+  privacy_tier TEXT NOT NULL,
+  occurred_at TEXT NOT NULL,
+  content TEXT NOT NULL,
+  content_hash TEXT NOT NULL,
+  token_est INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL,
+  UNIQUE (item_id, chunk_index)
+);
+
+CREATE INDEX IF NOT EXISTS idx_l3_vault_chunks_filter
+  ON l3_vault_chunks(domain, privacy_tier, occurred_at DESC);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS l3_vault_chunks_fts USING fts5(
+  content,
+  content='l3_vault_chunks',
+  content_rowid='rowid',
+  tokenize='trigram'
+);
+
+CREATE TRIGGER IF NOT EXISTS l3_vault_chunks_ai AFTER INSERT ON l3_vault_chunks BEGIN
+  INSERT INTO l3_vault_chunks_fts(rowid, content)
+  VALUES (new.rowid, new.content);
+END;
+
+CREATE TRIGGER IF NOT EXISTS l3_vault_chunks_ad AFTER DELETE ON l3_vault_chunks BEGIN
+  INSERT INTO l3_vault_chunks_fts(l3_vault_chunks_fts, rowid, content)
+  VALUES ('delete', old.rowid, old.content);
+END;
+
+CREATE TRIGGER IF NOT EXISTS l3_vault_chunks_au AFTER UPDATE ON l3_vault_chunks BEGIN
+  INSERT INTO l3_vault_chunks_fts(l3_vault_chunks_fts, rowid, content)
+  VALUES ('delete', old.rowid, old.content);
+  INSERT INTO l3_vault_chunks_fts(rowid, content)
+  VALUES (new.rowid, new.content);
+END;
+
+CREATE TABLE IF NOT EXISTS l3_vault_embeddings (
+  chunk_id TEXT PRIMARY KEY REFERENCES l3_vault_chunks(id) ON DELETE CASCADE,
+  model TEXT NOT NULL,
+  dims INTEGER NOT NULL,
+  quantization TEXT NOT NULL DEFAULT 'int8',
+  content_hash TEXT NOT NULL,
+  vector BLOB NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS forget_blocklist (
+  id TEXT PRIMARY KEY,
+  source_uri TEXT,
+  external_key TEXT,
+  reason TEXT,
+  created_at TEXT NOT NULL
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_forget_blocklist_uri
+  ON forget_blocklist(source_uri) WHERE source_uri IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_forget_blocklist_ext
+  ON forget_blocklist(external_key) WHERE external_key IS NOT NULL;
 `;
 
 /**

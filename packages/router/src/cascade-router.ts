@@ -1,12 +1,15 @@
+import type { PrivacyTier } from "@pa/protocol";
 import type { LocalMlxProvider } from "@pa/workers";
 
-export type CascadeTier = "local_mlx" | "cloud_fast" | "cloud_frontier";
+export type CascadeTier =
+  "local_mlx" | "cloud_fast" | "cloud_frontier" | "blocked_local_unavailable";
 
 export interface CascadeInput {
   userMessage: string;
   isHeartbeat?: boolean;
   isRework?: boolean;
   previousToolCalls?: number;
+  retrievedTiers?: PrivacyTier[];
 }
 
 export interface CascadeDecision {
@@ -15,6 +18,7 @@ export interface CascadeDecision {
   difficultyScore: number;
   reasons: string[];
   localAvailable: boolean;
+  blocked?: boolean;
 }
 
 export interface CascadeRouterOptions {
@@ -154,6 +158,34 @@ export class CascadeRouter {
       } catch {
         localAvailable = false;
       }
+    }
+
+    const hasLocalOnlyTaint = Boolean(
+      input.retrievedTiers?.some(
+        (tier) => tier === "local_only_sensitive" || tier === "never_ingest",
+      ),
+    );
+    if (hasLocalOnlyTaint) {
+      reasons.push("local_only_memory_taint");
+      if (localAvailable) {
+        return {
+          tier: "local_mlx",
+          modelId: this.localModel,
+          difficultyScore: scored.score,
+          reasons,
+          localAvailable: true,
+        };
+      }
+      // Fail closed: NEVER send local_only_sensitive memory to cloud models.
+      reasons.push("local_unavailable_blocked");
+      return {
+        tier: "blocked_local_unavailable",
+        modelId: "",
+        difficultyScore: scored.score,
+        reasons,
+        localAvailable: false,
+        blocked: true,
+      };
     }
 
     const isShortPiiTurn =

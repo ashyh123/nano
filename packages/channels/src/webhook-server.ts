@@ -4,17 +4,24 @@ import type { AddressInfo } from "node:net";
 import {
   type AutonomyLevel,
   AutonomyLevelSchema,
+  type PrivacyTier,
+  PrivacyTierSchema,
+  type QqWebhookPayload,
+  QqWebhookPayloadSchema,
   type SednaWebhookEvent,
   SednaWebhookEventSchema,
+  VaultDomainSchema,
 } from "@pa/protocol";
 import { z } from "zod";
 import { SednaWebhookVerifier } from "./adapter.js";
 import { renderMissionControlHtml } from "./mission-control-html.js";
+import { verifyOneBotSha1Signature } from "./qq-webhook.js";
 
 export const DEFAULT_WEBHOOK_HOST = "127.0.0.1";
 export const DEFAULT_WEBHOOK_MAX_BODY_BYTES = 1_048_576;
 export const DEFAULT_FEISHU_WEBHOOK_PATH = "/webhooks/feishu";
 export const DEFAULT_INGEST_PATH = "/ingest";
+export const DEFAULT_QQ_INGEST_PATH = "/ingest/qq";
 export const MISSION_PAGE_PATH = "/mission";
 export const MISSION_API_PREFIX = "/api/mission";
 export const QUICK_CAPTURE_PATH = "/api/capture";
@@ -29,12 +36,19 @@ export const QuickCapturePayloadSchema = z.object({
   filePath: z.string().min(1).optional(),
   mirrorToFeishu: z.boolean().optional(),
   sessionKey: z.string().min(1).optional(),
+  mode: z.enum(["ask", "store"]).default("ask"),
+  domain: VaultDomainSchema.optional(),
+  privacyTier: PrivacyTierSchema.optional(),
+  tags: z.array(z.string()).max(16).optional(),
 });
 export type QuickCapturePayload = z.infer<typeof QuickCapturePayloadSchema>;
 
 export interface QuickCaptureResult {
   ok: boolean;
+  mode?: "ask" | "store";
   reply?: string;
+  itemId?: string;
+  status?: string;
   sessionKey?: string;
   mirroredToFeishu?: boolean;
   error?: string;
@@ -81,7 +95,14 @@ interface SseConnection {
 
 export const IngestEventSchema = z.object({
   id: z.string().min(1).optional(),
+  externalId: z.string().min(1).optional(),
   source: z.string().min(1),
+  domain: VaultDomainSchema.optional(),
+  privacyTier: PrivacyTierSchema.optional(),
+  sourceUri: z.string().max(2048).optional(),
+  author: z.string().max(256).optional(),
+  participants: z.array(z.string().max(256)).max(64).optional(),
+  occurredAt: z.string().optional(),
   title: z.string().min(1),
   body: z.string(),
   priority: z.enum(["low", "normal", "high"]).default("normal"),
@@ -90,6 +111,13 @@ export const IngestEventSchema = z.object({
   timestamp: z.string().optional(),
 });
 export type IngestEvent = z.infer<typeof IngestEventSchema>;
+
+export interface QqIngestResult {
+  status: "inserted" | "updated" | "unchanged" | "skipped_blocked" | "ignored";
+  itemId?: string;
+  reason?: string;
+  privacyTier?: PrivacyTier;
+}
 
 export function normalizeWebhookPath(
   rawPath?: string,
@@ -116,8 +144,11 @@ export interface SednaWebhookServerOptions {
   maxBodyBytes?: number;
   feishuWebhookPath?: string;
   ingestPath?: string;
+  qqIngestPath?: string;
+  qqWebhookSecret?: string;
   onSednaEvent?: (event: SednaWebhookEvent) => Promise<void> | void;
   onIngestEvent?: (event: IngestEvent) => Promise<void> | void;
+  onQqEvent?: (payload: QqWebhookPayload) => Promise<QqIngestResult> | QqIngestResult;
   onFeishuWebhook?: (
     payload: unknown,
     rawBody: Buffer,
@@ -217,9 +248,12 @@ export class SednaWebhookServer {
   private readonly maxBodyBytes: number;
   private readonly feishuWebhookPath: string;
   private readonly ingestPath: string;
+  private readonly qqIngestPath: string;
+  private readonly qqWebhookSecret: string;
   private readonly verifier: SednaWebhookVerifier;
   private readonly onSednaEvent?: (event: SednaWebhookEvent) => Promise<void> | void;
   private readonly onIngestEvent?: (event: IngestEvent) => Promise<void> | void;
+  private readonly onQqEvent?: SednaWebhookServerOptions["onQqEvent"];
   private readonly onFeishuWebhook?: SednaWebhookServerOptions["onFeishuWebhook"];
   private readonly getHealth?: () => Record<string, unknown>;
   private readonly missionToken?: string;
@@ -240,9 +274,12 @@ export class SednaWebhookServer {
     this.maxBodyBytes = options.maxBodyBytes ?? DEFAULT_WEBHOOK_MAX_BODY_BYTES;
     this.feishuWebhookPath = normalizeWebhookPath(options.feishuWebhookPath);
     this.ingestPath = normalizeWebhookPath(options.ingestPath, DEFAULT_INGEST_PATH);
+    this.qqIngestPath = normalizeWebhookPath(options.qqIngestPath, DEFAULT_QQ_INGEST_PATH);
+    this.qqWebhookSecret = options.qqWebhookSecret?.trim() || options.secret;
     this.verifier = new SednaWebhookVerifier(options.secret);
     this.onSednaEvent = options.onSednaEvent;
     this.onIngestEvent = options.onIngestEvent;
+    this.onQqEvent = options.onQqEvent;
     this.onFeishuWebhook = options.onFeishuWebhook;
     this.getHealth = options.getHealth;
     const rawMissionToken =
@@ -353,6 +390,11 @@ export class SednaWebhookServer {
 
       if (method === "POST" && pathname === this.ingestPath) {
         await this.handleIngestEvent(req, res);
+        return;
+      }
+
+      if (method === "POST" && pathname === this.qqIngestPath) {
+        await this.handleQqIngest(req, res);
         return;
       }
 
@@ -662,6 +704,54 @@ export class SednaWebhookServer {
     }
 
     sendJson(res, 202, { ok: true, id: eventId });
+  }
+
+  private async handleQqIngest(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
+    const rawBody = await readRawBody(req, this.maxBodyBytes);
+
+    const nanoHeader = req.headers["x-nano-signature-256"];
+    const sednaHeader = req.headers["x-sedna-signature-256"];
+    const sha256Header =
+      typeof nanoHeader === "string"
+        ? nanoHeader
+        : typeof sednaHeader === "string"
+          ? sednaHeader
+          : undefined;
+    const oneBotSig =
+      typeof req.headers["x-signature"] === "string" ? req.headers["x-signature"] : undefined;
+
+    const authed =
+      this.verifier.verify(rawBody, sha256Header) ||
+      verifyOneBotSha1Signature(rawBody, oneBotSig, this.qqWebhookSecret) ||
+      verifyMissionToken(req.headers["x-nano-token"], this.missionToken);
+
+    if (!authed) {
+      sendJson(res, 401, { error: "Invalid or missing signature" });
+      return;
+    }
+
+    const parsedJson = parseJsonBody(rawBody);
+    if (!parsedJson.ok) {
+      sendJson(res, 400, { error: "Malformed JSON" });
+      return;
+    }
+
+    const eventResult = QqWebhookPayloadSchema.safeParse(parsedJson.value);
+    if (!eventResult.success) {
+      sendJson(res, 400, {
+        error: "Invalid QQ webhook payload",
+        issues: eventResult.error.issues,
+      });
+      return;
+    }
+
+    if (!this.onQqEvent) {
+      sendJson(res, 202, { ok: true, status: "ignored" });
+      return;
+    }
+
+    const result = await this.onQqEvent(eventResult.data);
+    sendJson(res, 202, { ok: true, ...result });
   }
 
   private async handleFeishuWebhook(

@@ -635,6 +635,10 @@ export class L1VectorStore {
       .run(entityType, entityId);
   }
 
+  clearQueryCache(): void {
+    this.queryCache.clear();
+  }
+
   deleteMany(entityType: L1VectorEntityType, entityIds: string[]): void {
     if (entityIds.length === 0) {
       return;

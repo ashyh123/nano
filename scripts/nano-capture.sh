@@ -5,11 +5,17 @@ set -euo pipefail
 # Suitable for macOS Shortcuts, Raycast, or global hotkeys.
 # Usage:
 #   ./scripts/nano-capture.sh "remind me to review PR #42"
+#   ./scripts/nano-capture.sh --store "important personal note"
 #   echo "some note" | ./scripts/nano-capture.sh
 #   ./scripts/nano-capture.sh   # opens osascript input dialog if interactive
 
-PORT="${PA_WEBHOOK_PORT:-8787}"
+PORT="${PA_WEBHOOK_PORT:-18790}"
 ENDPOINT="http://127.0.0.1:${PORT}/api/capture"
+CAPTURE_MODE="ask"
+if [ "${1:-}" = "--store" ]; then
+  CAPTURE_MODE="store"
+  shift
+fi
 
 CAPTURE_TEXT=""
 if [ "$#" -gt 0 ]; then
@@ -34,12 +40,12 @@ if command -v osascript >/dev/null 2>&1; then
 fi
 
 MIRROR_FEISHU="${PA_CAPTURE_MIRROR_FEISHU:-}"
-export CAPTURE_TEXT ACTIVE_APP MIRROR_FEISHU
+export CAPTURE_TEXT ACTIVE_APP MIRROR_FEISHU CAPTURE_MODE
 
 if command -v python3 >/dev/null 2>&1; then
   PAYLOAD="$(python3 -c '
 import json, os
-payload = {"text": os.environ["CAPTURE_TEXT"]}
+payload = {"text": os.environ["CAPTURE_TEXT"], "mode": os.environ.get("CAPTURE_MODE", "ask")}
 app = os.environ.get("ACTIVE_APP", "").strip()
 if app:
     payload["activeApp"] = app
@@ -50,7 +56,7 @@ print(json.dumps(payload))
 ')"
 elif command -v node >/dev/null 2>&1; then
   PAYLOAD="$(node -e '
-const payload = { text: process.env.CAPTURE_TEXT };
+const payload = { text: process.env.CAPTURE_TEXT, mode: process.env.CAPTURE_MODE || "ask" };
 const app = (process.env.ACTIVE_APP || "").trim();
 if (app) payload.activeApp = app;
 const mirror = (process.env.MIRROR_FEISHU || "").trim().toLowerCase();

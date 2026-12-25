@@ -61,6 +61,7 @@ import type {
   FeishuAdapterConfig,
   TelegramAdapterConfig,
 } from "./adapter.js";
+import { syncAllBrowserProfiles } from "./browser-collector.js";
 import {
   buildDoctorCard,
   buildHelpCard,
@@ -129,6 +130,7 @@ import {
 } from "./feishu-adapter.js";
 import { HeartbeatRunner } from "./heartbeat.js";
 import { extractMediaFromReceipt, TaskProgressTracker } from "./progress-tracker.js";
+import { normalizeQqWebhookToVaultItem, parseQqAllowlist } from "./qq-webhook.js";
 import { type PopupRunner, ReminderService, runRemindCommand } from "./reminder-service.js";
 import {
   DEFAULT_SESSION_KEY,
@@ -2110,6 +2112,110 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
       return;
     }
 
+    if (line === "/vault" || line.startsWith("/vault ")) {
+      const arg = line.slice("/vault".length).trim().toLowerCase();
+      if (arg === "sync") {
+        const summaries = await syncAllBrowserProfiles(memory.vault, {
+          privacyTier: "local_only_sensitive",
+        });
+        if (summaries.length === 0) {
+          await sendReply(
+            makeSystemCard(
+              "Personal Vault 同步",
+              "未发现可同步的 Ego-lite / Sedna 浏览器 Profile。\n可通过 `PA_BROWSER_PROFILE_DIRS` 指定自定义目录。",
+            ),
+          );
+          return;
+        }
+        const lines = summaries.map((s) =>
+          [
+            `- **${s.profile}**`,
+            `历史: +${s.historyInserted} / ~${s.historyUpdated} (过滤噪音 ${s.historySkippedNoise}, 拦截 ${s.historySkippedBlocked})`,
+            `书签: +${s.bookmarksInserted} / 跳过 ${s.bookmarksUnchanged + s.bookmarksSkippedNoise}`,
+            ...(s.error ? [`⚠️ ${s.error}`] : []),
+          ].join(" | "),
+        );
+        await sendReply(
+          makeSystemCard(
+            "Personal Vault 同步完成",
+            `${lines.join("\n")}\n\n隐私级别默认锁定为 \`local_only_sensitive\`（仅本地 FTS5 / 本地 MLX，绝不发送云端）。`,
+          ),
+        );
+        return;
+      }
+
+      const stats = memory.vault.getStats();
+      const sourceLines =
+        stats.bySource.length > 0
+          ? stats.bySource
+              .slice(0, 12)
+              .map(
+                (s) =>
+                  `- \`${s.sourceId}\` (${s.domain} · \`${s.privacyTier}\`): **${s.itemCount}** 条 (${s.bytes} B)`,
+              )
+          : ["- 暂无入库数据。发送 `/vault sync` 可增量同步 Ego-lite / Sedna 浏览器。"];
+      const tierSummary = Object.entries(stats.byPrivacyTier)
+        .map(([k, v]) => `\`${k}\`: ${v}`)
+        .join(", ");
+      await sendReply(
+        makeSystemCard(
+          "Personal Vault 概览",
+          [
+            `总计: **${stats.totalItems}** 条 / **${stats.totalChunks}** 切片 / **${stats.totalEmbeddings}** 量化向量 / **${stats.totalBytes}** B`,
+            ...(tierSummary ? [`隐私分布: ${tierSummary}`] : []),
+            "",
+            ...sourceLines,
+          ].join("\n"),
+        ),
+      );
+      return;
+    }
+
+    if (line === "/forget" || line.startsWith("/forget ")) {
+      const arg = line.slice("/forget".length).trim();
+      if (!arg) {
+        await sendReply(
+          makeSystemCard(
+            "用法提示",
+            "先预览再确认删除：\n- 预览: `/forget <关键词|sourceId|itemId>`\n- 执行: `/forget --confirm <关键词|sourceId|itemId>`",
+          ),
+        );
+        return;
+      }
+      const isConfirm = arg.startsWith("--confirm ");
+      const selector = isConfirm ? arg.slice("--confirm ".length).trim() : arg;
+      if (!selector) {
+        await sendReply(makeSystemCard("用法提示", "请提供要遗忘的关键词、sourceId 或 itemId。"));
+        return;
+      }
+      const res = memory.forget({
+        selector,
+        mode: isConfirm ? "execute" : "dry_run",
+      });
+      const detail = [
+        `目标: \`${selector}\``,
+        `- Vault: **${res.vaultItems}** 条 (${res.vaultChunks} 切片)`,
+        `- L1 叙事/主题/槽位: **${res.l1Narratives}** / **${res.l1Topics}** / **${res.l1Slots}**`,
+        `- L1.5 图谱边/实体: **${res.l1GraphEdges}** / **${res.l1GraphEntities}**`,
+        `- 向量清理: **${res.l1Embeddings}**`,
+        `- L0 提案 / Dream 快照清理: **${res.l0Proposals}** / **${res.dreamSnapshotsScrubbed}**`,
+        `- 防复活黑名单新增: **${res.blockedEntriesAdded}**`,
+      ].join("\n");
+      if (!isConfirm) {
+        await sendReply(
+          makeSystemCard(
+            res.totalAffected > 0 ? "遗忘预览（未删除）" : "未找到匹配记忆",
+            res.totalAffected > 0
+              ? `${detail}\n\n确认永久删除并加入防复活黑名单，请发送：\n\`/forget --confirm ${selector}\``
+              : detail,
+          ),
+        );
+        return;
+      }
+      await sendReply(makeSystemCard("已完成全链路遗忘", detail));
+      return;
+    }
+
     if (line === "/mission" || line.startsWith("/mission ")) {
       const arg = line.slice("/mission".length).trim();
       const tokens = arg.length > 0 ? arg.split(/\s+/) : [];
@@ -2902,12 +3008,51 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
       secret: webhookSecret,
       onSednaEvent: handleSednaWebhookEvent,
       onIngestEvent: async (event: IngestEvent) => {
-        const summary = `[${event.source}] ${event.title}\n${event.body}`.slice(0, 900);
-        const importance = event.priority === "high" ? 2.0 : event.priority === "low" ? 0.5 : 1.0;
-        const tags = Array.from(new Set(["ingest", event.source, ...event.tags])).slice(0, 8);
-        await memory.l1.appendNarrativeSmart(summary, tags, importance).catch((err) => {
-          log(`ingest memory write error: ${err instanceof Error ? err.message : String(err)}`);
-        });
+        const privacyTier = event.privacyTier ?? "personal_cloud_ok";
+        if (privacyTier === "never_ingest") {
+          log(`ingest skipped (never_ingest) source=${event.source} title=${event.title}`);
+          return;
+        }
+
+        // Persist full body in L3 Personal Vault first (persistent dedup across restarts, no 900-char loss)
+        const vaultRes = await memory.vault
+          .ingestItem({
+            sourceId: `ingest:${event.source}`,
+            connectorKind: "webhook_ingest",
+            externalId:
+              event.externalId ??
+              event.id ??
+              `${event.source}:${event.title}:${event.timestamp ?? ""}`,
+            domain: event.domain ?? "other",
+            title: event.title,
+            rawText: event.body || event.title,
+            sourceUri: event.sourceUri,
+            author: event.author,
+            participants: event.participants ?? [],
+            tags: Array.from(new Set(["ingest", event.source, ...event.tags])).slice(0, 16),
+            meta: event.metadata ?? {},
+            privacyTier,
+            occurredAt: event.occurredAt ?? event.timestamp,
+          })
+          .catch((err) => {
+            log(`ingest vault write error: ${err instanceof Error ? err.message : String(err)}`);
+            return null;
+          });
+
+        if (vaultRes?.status === "unchanged" || vaultRes?.status === "skipped_blocked") {
+          log(`ingest vault ${vaultRes.status} source=${event.source}`);
+          return;
+        }
+
+        // Only mirror non-sensitive items into L1 Narrative Stream (cloud-visible memory).
+        if (privacyTier !== "local_only_sensitive") {
+          const summary = `[${event.source}] ${event.title}\n${event.body}`.slice(0, 900);
+          const importance = event.priority === "high" ? 2.0 : event.priority === "low" ? 0.5 : 1.0;
+          const tags = Array.from(new Set(["ingest", event.source, ...event.tags])).slice(0, 8);
+          await memory.l1.appendNarrativeSmart(summary, tags, importance).catch((err) => {
+            log(`ingest memory write error: ${err instanceof Error ? err.message : String(err)}`);
+          });
+        }
 
         const urgentBypass =
           event.metadata?.urgent === true || event.metadata?.urgentBypass === true;
@@ -3086,7 +3231,72 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
         scheduleCommandCenterRefresh();
         return { muteUntil };
       },
+      onQqEvent: async (payload) => {
+        const allowGroups = parseQqAllowlist(process.env.PA_QQ_ALLOW_GROUPS);
+        const allowUsers = parseQqAllowlist(process.env.PA_QQ_ALLOW_USERS);
+        const item = normalizeQqWebhookToVaultItem(payload, {
+          allowGroups,
+          allowUsers,
+          privacyTier: "local_only_sensitive",
+        });
+        if (!item) {
+          return { status: "ignored" as const };
+        }
+        const res = await memory.vault.ingestItem(item);
+        emitMissionEvent("mission", {
+          type: "qq_ingest",
+          sourceId: item.sourceId,
+          status: res.status,
+          privacyTier: item.privacyTier,
+        });
+        return {
+          status: res.status,
+          ...(res.itemId ? { itemId: res.itemId } : {}),
+          ...(res.reason ? { reason: res.reason } : {}),
+          privacyTier: item.privacyTier,
+        };
+      },
       onQuickCapture: async (payload: QuickCapturePayload) => {
+        if (payload.mode === "store") {
+          const privacyTier = payload.privacyTier ?? "local_only_sensitive";
+          const contextLines: string[] = [];
+          if (payload.activeApp) contextLines.push(`App: ${payload.activeApp}`);
+          if (payload.activeUrl) contextLines.push(`URL: ${payload.activeUrl}`);
+          if (payload.filePath) contextLines.push(`File: ${payload.filePath}`);
+          const rawText =
+            contextLines.length > 0
+              ? `${payload.text}\n\n${contextLines.join("\n")}`
+              : payload.text;
+          const res = await memory.vault.ingestItem({
+            sourceId: "capture:quick",
+            connectorKind: "quick_capture",
+            externalId: `cap_${randomUUID()}`,
+            domain: payload.domain ?? "notes",
+            title: payload.text.trim().slice(0, 120),
+            rawText,
+            sourceUri: payload.activeUrl ?? payload.filePath,
+            tags: Array.from(new Set(["capture", ...(payload.tags ?? [])])).slice(0, 16),
+            meta: {
+              ...(payload.activeApp ? { activeApp: payload.activeApp } : {}),
+              ...(payload.activeUrl ? { activeUrl: payload.activeUrl } : {}),
+              ...(payload.filePath ? { filePath: payload.filePath } : {}),
+            },
+            privacyTier,
+          });
+          emitMissionEvent("mission", {
+            type: "capture_store",
+            status: res.status,
+            itemId: res.itemId,
+            privacyTier,
+          });
+          return {
+            ok: true,
+            mode: "store" as const,
+            status: res.status,
+            ...(res.itemId ? { itemId: res.itemId } : {}),
+          };
+        }
+
         const sessionKey = payload.sessionKey ?? DEFAULT_SESSION_KEY;
         const contextLines: string[] = [];
         if (payload.activeApp) {
@@ -3146,6 +3356,52 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
       }),
     });
     webhookAddress = await webhookServer.start();
+  }
+
+  let browserSyncTimer: NodeJS.Timeout | undefined;
+  let browserSyncStartupTimer: NodeJS.Timeout | undefined;
+  if (process.env.PA_BROWSER_SYNC_ENABLED === "1") {
+    const rawIntervalMin = Number.parseInt(process.env.PA_BROWSER_SYNC_INTERVAL_MIN ?? "1440", 10);
+    const intervalMs =
+      Math.max(5, Number.isFinite(rawIntervalMin) ? rawIntervalMin : 1440) * 60_000;
+    const runBrowserSync = (): void => {
+      void syncAllBrowserProfiles(memory.vault, { privacyTier: "local_only_sensitive" })
+        .then((summaries) => {
+          const added = summaries.reduce(
+            (acc, s) => acc + s.historyInserted + s.bookmarksInserted,
+            0,
+          );
+          const updated = summaries.reduce((acc, s) => acc + s.historyUpdated, 0);
+          log(
+            `browser sync completed profiles=${summaries.length} inserted=${added} updated=${updated}`,
+          );
+        })
+        .catch((err) => {
+          log(`browser sync error: ${err instanceof Error ? err.message : String(err)}`);
+        });
+    };
+
+    const browserSources = memory.vault
+      .listSources()
+      .filter((s) => s.connectorKind.startsWith("chromium_"));
+    const nowMs = Date.now();
+    const needsCatchUp =
+      browserSources.length === 0 ||
+      browserSources.some((s) => {
+        if (!s.lastSyncedAt) return true;
+        const ms = Date.parse(s.lastSyncedAt);
+        return !Number.isFinite(ms) || nowMs - ms >= intervalMs;
+      });
+    if (needsCatchUp) {
+      browserSyncStartupTimer = setTimeout(() => {
+        browserSyncStartupTimer = undefined;
+        runBrowserSync();
+      }, 3_000);
+      browserSyncStartupTimer.unref?.();
+    }
+
+    browserSyncTimer = setInterval(runBrowserSync, intervalMs);
+    browserSyncTimer.unref?.();
   }
 
   const socketClient = new SocketBusClient(supervisor.socketPath);
@@ -3642,6 +3898,14 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
       commandCenter.stop();
       cronScheduler.stop();
       dreamScheduler.stop();
+      if (browserSyncStartupTimer) {
+        clearTimeout(browserSyncStartupTimer);
+        browserSyncStartupTimer = undefined;
+      }
+      if (browserSyncTimer) {
+        clearInterval(browserSyncTimer);
+        browserSyncTimer = undefined;
+      }
       if (webhookServer) {
         await webhookServer.stop();
       }

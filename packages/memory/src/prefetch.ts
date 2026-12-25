@@ -13,6 +13,7 @@ import {
   type NarrativeEntry,
   type StateSlot,
 } from "./l1-right-brain.js";
+import type { L3PersonalVault } from "./l3-vault.js";
 import { containsForbiddenPromptMarker, truncateUtf8 } from "./system-prompt-budget.js";
 
 export const PREFETCH_MAX_BYTES = 1_200;
@@ -26,6 +27,7 @@ export interface PredictivePrefetcherOptions {
   maxSlots?: number;
   maxNarratives?: number;
   maxGraphEdges?: number;
+  maxVaultSnippets?: number;
 }
 
 export interface PrefetchInput {
@@ -167,11 +169,13 @@ export class PredictivePrefetcher {
   private readonly maxSlots: number;
   private readonly maxNarratives: number;
   private readonly maxGraphEdges: number;
+  private readonly maxVaultSnippets: number;
 
   constructor(
     private readonly l1: L1RightBrain,
     options?: PredictivePrefetcherOptions,
     private readonly graph?: L1ContextGraph,
+    private readonly vault?: L3PersonalVault,
   ) {
     this.maxBytes = options?.maxBytes ?? PREFETCH_MAX_BYTES;
     this.budgetMs = options?.budgetMs ?? PREFETCH_SOFT_BUDGET_MS;
@@ -179,6 +183,7 @@ export class PredictivePrefetcher {
     this.maxSlots = options?.maxSlots ?? 6;
     this.maxNarratives = options?.maxNarratives ?? 4;
     this.maxGraphEdges = options?.maxGraphEdges ?? 3;
+    this.maxVaultSnippets = options?.maxVaultSnippets ?? 2;
   }
 
   prefetch(input: PrefetchInput): PrefetchResult {
@@ -399,6 +404,49 @@ export class PredictivePrefetcher {
         }
       } catch {
         // Non-fatal: graph lookup failures must not break turn prefetch.
+      }
+    }
+
+    // 5. L3 Personal Vault FTS5 lookup (STRICTLY maxPrivacyTier = "personal_cloud_ok")
+    if (
+      this.vault &&
+      !budgetExceeded &&
+      performance.now() - startMs < Math.max(10, this.budgetMs - 5)
+    ) {
+      try {
+        const vaultHits = this.vault.searchFtsSync(userMessage, {
+          maxPrivacyTier: "personal_cloud_ok",
+          limit: this.maxVaultSnippets,
+        });
+        for (const hit of vaultHits) {
+          if (isOverBudget()) {
+            budgetExceeded = true;
+            break;
+          }
+          const normalizedSnippet = normalizeWhitespace(hit.snippet);
+          if (
+            normalizedPinned &&
+            normalizedSnippet &&
+            normalizedPinned.includes(normalizedSnippet)
+          ) {
+            skippedDuplicates += 1;
+            continue;
+          }
+          const prefix = hit.title ? `${hit.title}: ` : "";
+          const line = formatSafeLine(`- [vault:${hit.domain}] ${prefix}${hit.snippet}`, 220);
+          const prov = MemoryProvenanceSchema.parse({
+            layer: "L3_VAULT",
+            refId: hit.itemId,
+            label: `${hit.domain}:${hit.title || hit.sourceId}`.slice(0, 80),
+            score: hit.score,
+            timestamp: hit.occurredAt,
+          });
+          if (!tryAppend(line, prov)) {
+            break;
+          }
+        }
+      } catch {
+        // Non-fatal: vault lookup failures must not break turn prefetch.
       }
     }
 

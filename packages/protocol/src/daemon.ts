@@ -209,3 +209,49 @@ export const SednaWebhookEventSchema = z.object({
   timestamp: z.string().min(1),
 });
 export type SednaWebhookEvent = z.infer<typeof SednaWebhookEventSchema>;
+
+export const OneBotMessageSegmentSchema = z.object({
+  type: z.string().min(1),
+  data: z.record(z.unknown()).default({}),
+});
+export type OneBotMessageSegment = z.infer<typeof OneBotMessageSegmentSchema>;
+
+export const OneBotMessageEventSchema = z.object({
+  post_type: z.string().default("message"),
+  message_type: z.enum(["private", "group"]).optional(),
+  sub_type: z.string().optional(),
+  message_id: z.union([z.string(), z.number()]).optional(),
+  self_id: z.union([z.string(), z.number()]).optional(),
+  user_id: z.union([z.string(), z.number()]).optional(),
+  group_id: z.union([z.string(), z.number()]).optional(),
+  raw_message: z.string().optional(),
+  message: z.union([z.string(), z.array(OneBotMessageSegmentSchema)]).optional(),
+  sender: z
+    .object({
+      user_id: z.union([z.string(), z.number()]).optional(),
+      nickname: z.string().optional(),
+      card: z.string().optional(),
+    })
+    .passthrough()
+    .optional(),
+  time: z.number().optional(),
+});
+export type OneBotMessageEvent = z.infer<typeof OneBotMessageEventSchema>;
+
+export const GenericQqWebhookEventSchema = z.object({
+  id: z.union([z.string(), z.number()]).optional(),
+  chatType: z.enum(["private", "group"]).default("private"),
+  chatId: z.union([z.string(), z.number()]).optional(),
+  senderId: z.union([z.string(), z.number()]).optional(),
+  senderName: z.string().optional(),
+  text: z.string().min(1),
+  timestamp: z.string().optional(),
+  tags: z.array(z.string()).optional(),
+});
+export type GenericQqWebhookEvent = z.infer<typeof GenericQqWebhookEventSchema>;
+
+export const QqWebhookPayloadSchema = z.union([
+  OneBotMessageEventSchema,
+  GenericQqWebhookEventSchema,
+]);
+export type QqWebhookPayload = z.infer<typeof QqWebhookPayloadSchema>;

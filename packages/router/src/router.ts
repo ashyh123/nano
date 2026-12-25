@@ -57,6 +57,8 @@ import {
   type TelemetryOperation,
   type TelemetrySpanStatus,
   type TelemetrySummary,
+  type VaultDomain,
+  VaultDomainSchema,
   type WaveStatus,
   type WaveWakeMode,
   type WorkerArtifact,
@@ -549,6 +551,11 @@ export interface ThinRouterOptions {
   completionReport?: CompletionReportConfig;
   /** Enable QuickJS WASM PTC `run_code` sandbox tool (default `true`). */
   enablePtc?: boolean;
+  /**
+   * When false (default, cloud models), PTC `vault` namespace enforces
+   * `maxPrivacyTier: "personal_cloud_ok"` and never returns `local_only_sensitive` content.
+   */
+  vaultAllowLocalOnly?: boolean;
   /** Optional limits/options passed to `runPtcCode`. */
   ptcOptions?: PtcSandboxOptions;
   /** Always surface a Dreaming diff & approval card on completion (default `false`). */
@@ -2695,6 +2702,7 @@ export class ThinRouter {
   private readonly dispatchConfirmation: DispatchConfirmationConfig;
   private readonly completionReport: CompletionReportConfig;
   private readonly enablePtc: boolean;
+  private readonly vaultAllowLocalOnly: boolean;
   private readonly ptcOptions?: PtcSandboxOptions;
   private readonly ptcSessions: PersistentPtcSessionManager;
   private readonly ptcRegistry: PtcNamespaceRegistry;
@@ -2754,6 +2762,7 @@ export class ThinRouter {
     this.dispatchConfirmation = options.dispatchConfirmation ?? {};
     this.completionReport = options.completionReport ?? {};
     this.enablePtc = options.enablePtc ?? true;
+    this.vaultAllowLocalOnly = options.vaultAllowLocalOnly ?? false;
     this.ptcOptions = options.ptcOptions;
     this.ptcSessions = new PersistentPtcSessionManager(options.ptcOptions);
     this.ptcRegistry = this.createPtcNamespaceRegistry();
@@ -3576,6 +3585,153 @@ export class ThinRouter {
               slug: skill.slug,
               output: res.value,
               ...(res.error !== undefined ? { error: res.error } : {}),
+            };
+          },
+        },
+      ],
+    });
+
+    registry.registerNamespace({
+      namespace: "vault",
+      description:
+        "Read-only L3 Personal Vault (browser history/bookmarks, QQ messages, notes, exports). Privacy-gated: cloud models never receive local_only_sensitive text.",
+      methods: [
+        {
+          name: "search",
+          signature:
+            "search(query: string, opts?: { domain?: string; sourceId?: string; since?: string; limit?: number }): Promise<{ hits: Array<{ itemId: string; sourceId: string; domain: string; title: string; snippet: string; sourceUri?: string; occurredAt: string; score: number }>; redactedLocalOnlyCount: number; privacyNote?: string }>",
+          description: "Search L3 Personal Vault with privacy-tier enforcement",
+          handler: async (query: unknown, opts?: unknown) => {
+            const q = String(query ?? "").trim();
+            if (!q) {
+              return { hits: [], redactedLocalOnlyCount: 0 };
+            }
+            const o = (opts && typeof opts === "object" ? opts : {}) as Record<string, unknown>;
+            const parsedDomain =
+              typeof o.domain === "string" ? VaultDomainSchema.safeParse(o.domain) : null;
+            const domain: VaultDomain | undefined = parsedDomain?.success
+              ? parsedDomain.data
+              : undefined;
+            const maxPrivacyTier = this.vaultAllowLocalOnly
+              ? "local_only_sensitive"
+              : "personal_cloud_ok";
+            const result = await this.memory.vault.search(q, {
+              domain,
+              sourceId: typeof o.sourceId === "string" ? o.sourceId : undefined,
+              since: typeof o.since === "string" ? o.since : undefined,
+              limit: typeof o.limit === "number" ? Math.min(20, Math.max(1, o.limit)) : 10,
+              maxPrivacyTier,
+            });
+            if (this.ptcProvenanceSink && result.hits.length > 0) {
+              this.ptcProvenanceSink(
+                result.hits.slice(0, 6).map((hit) =>
+                  MemoryProvenanceSchema.parse({
+                    layer: "L3_VAULT",
+                    refId: hit.itemId,
+                    label: `${hit.domain}:${hit.title || hit.sourceId}`.slice(0, 80),
+                    score: hit.score,
+                    timestamp: hit.occurredAt,
+                  }),
+                ),
+              );
+            }
+            return {
+              hits: result.hits.map((h) => ({
+                itemId: h.itemId,
+                sourceId: h.sourceId,
+                domain: h.domain,
+                title: h.title,
+                snippet: h.snippet,
+                ...(h.sourceUri ? { sourceUri: h.sourceUri } : {}),
+                occurredAt: h.occurredAt,
+                score: h.score,
+              })),
+              redactedLocalOnlyCount: result.redactedLocalOnlyCount,
+              ...(result.redactedLocalOnlyCount > 0
+                ? {
+                    privacyNote: `${result.redactedLocalOnlyCount} local_only_sensitive match(es) withheld from cloud model.`,
+                  }
+                : {}),
+            };
+          },
+        },
+        {
+          name: "read",
+          signature:
+            "read(itemId: string, opts?: { offset?: number; maxBytes?: number }): { found: boolean; blocked: boolean; content?: string; title?: string; sourceId?: string; domain?: string; privacyTier?: string; reason?: string; truncated?: boolean }",
+          description: "Read a bounded slice of a vault item with privacy-tier enforcement",
+          handler: (itemId: unknown, opts?: unknown) => {
+            const o = (opts && typeof opts === "object" ? opts : {}) as Record<string, unknown>;
+            const maxPrivacyTier = this.vaultAllowLocalOnly
+              ? "local_only_sensitive"
+              : "personal_cloud_ok";
+            const res = this.memory.vault.readItem(String(itemId ?? ""), {
+              offset: typeof o.offset === "number" ? o.offset : 0,
+              maxBytes: typeof o.maxBytes === "number" ? o.maxBytes : 4096,
+              maxPrivacyTier,
+            });
+            if (!res.found) {
+              return { found: false, blocked: false };
+            }
+            if (res.blocked) {
+              return {
+                found: true,
+                blocked: true,
+                privacyTier: res.privacyTier,
+                reason: res.reason,
+              };
+            }
+            if (this.ptcProvenanceSink) {
+              this.ptcProvenanceSink([
+                MemoryProvenanceSchema.parse({
+                  layer: "L3_VAULT",
+                  refId: res.item.id,
+                  label: `${res.item.domain}:${res.item.title || res.item.sourceId}`.slice(0, 80),
+                  timestamp: res.item.occurredAt,
+                }),
+              ]);
+            }
+            return {
+              found: true,
+              blocked: false,
+              title: res.item.title,
+              sourceId: res.item.sourceId,
+              domain: res.item.domain,
+              privacyTier: res.item.privacyTier,
+              content: res.content,
+              truncated: res.truncated,
+            };
+          },
+        },
+        {
+          name: "sources",
+          signature:
+            "sources(): Array<{ id: string; connectorKind: string; domain: string; defaultPrivacyTier: string; lastSyncedAt?: string; status: string }>",
+          description: "List registered Personal Vault sources and sync watermarks",
+          handler: () =>
+            this.memory.vault.listSources().map((s) => ({
+              id: s.id,
+              connectorKind: s.connectorKind,
+              domain: s.domain,
+              defaultPrivacyTier: s.defaultPrivacyTier,
+              ...(s.lastSyncedAt ? { lastSyncedAt: s.lastSyncedAt } : {}),
+              status: s.status,
+            })),
+        },
+        {
+          name: "stats",
+          signature:
+            "stats(): { totalItems: number; totalChunks: number; totalEmbeddings: number; totalBytes: number; byDomain: Record<string, number>; byPrivacyTier: Record<string, number> }",
+          description: "Return metadata-only Personal Vault counts (safe for cloud models)",
+          handler: () => {
+            const st = this.memory.vault.getStats();
+            return {
+              totalItems: st.totalItems,
+              totalChunks: st.totalChunks,
+              totalEmbeddings: st.totalEmbeddings,
+              totalBytes: st.totalBytes,
+              byDomain: st.byDomain,
+              byPrivacyTier: st.byPrivacyTier,
             };
           },
         },
