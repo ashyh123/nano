@@ -6,6 +6,7 @@ import { DatabaseSync } from "node:sqlite";
 import { MemoryStore } from "@pa/memory";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { isNoisyOrSensitiveBrowserUrl, syncBrowserProfile } from "./browser-collector.js";
+import { syncQqViaSsh } from "./qq-ssh-collector.js";
 import { cleanCqCodes, normalizeQqWebhookToVaultItem } from "./qq-webhook.js";
 import { SednaWebhookServer } from "./webhook-server.js";
 
@@ -266,5 +267,82 @@ describe("Browser Collector (Ego-lite/Sedna) & QQ OneBot Webhook", () => {
     } finally {
       await server.stop();
     }
+  });
+
+  it("syncs QQ messages read-only via SSH collector with initial tail, incremental seq cursor, allowlist, and local_only_sensitive", async () => {
+    const calls: Array<{ afterSeq: number; initialTail: boolean }> = [];
+    const batch1 = [
+      {
+        seq: 101,
+        group_id: 2001,
+        id: "aaaaaaaaaaaaaaaaaaaaaaaa",
+        at: "2026-12-24T10:00:00.000Z",
+        role: "user",
+        user_id: 10001,
+        nick: "Alice",
+        text: "[CQ:at,qq=10002,name=Bob] 明天讨论架构",
+      },
+      {
+        seq: 102,
+        group_id: 9999,
+        id: "bbbbbbbbbbbbbbbbbbbbbbbb",
+        at: "2026-12-24T10:01:00.000Z",
+        role: "user",
+        user_id: 10003,
+        nick: "Other",
+        text: "filtered out",
+      },
+    ];
+    const batch2 = [
+      {
+        seq: 103,
+        group_id: 2001,
+        id: "cccccccccccccccccccccccc",
+        at: "2026-12-25T10:00:00.000Z",
+        role: "user",
+        user_id: 10002,
+        nick: "Bob",
+        text: "好的已收到",
+      },
+    ];
+
+    const s1 = await syncQqViaSsh(store.vault, {
+      sshHost: "qqbot-vps",
+      allowGroups: new Set(["2001"]),
+      fetchRows: async (p) => {
+        calls.push({ afterSeq: p.afterSeq, initialTail: p.initialTail });
+        return batch1;
+      },
+    });
+    expect(calls[0]).toEqual({ afterSeq: 0, initialTail: true });
+    expect(s1.inserted).toBe(1);
+    expect(s1.skippedFiltered).toBe(1);
+    expect(s1.toSeq).toBe(102);
+
+    // Cloud view must NEVER see local_only_sensitive QQ messages
+    const cloudView = await store.vault.search("讨论架构", { maxPrivacyTier: "personal_cloud_ok" });
+    expect(cloudView.hits).toHaveLength(0);
+    expect(cloudView.redactedLocalOnlyCount).toBe(1);
+
+    // Local view sees cleaned CQ text
+    const localView = await store.vault.search("讨论架构", {
+      maxPrivacyTier: "local_only_sensitive",
+    });
+    expect(localView.hits).toHaveLength(1);
+    expect(localView.hits[0]?.snippet).toContain("@Bob 明天讨论架构");
+
+    // Second run uses afterSeq = 102 and initialTail = false
+    const s2 = await syncQqViaSsh(store.vault, {
+      sshHost: "qqbot-vps",
+      allowGroups: new Set(["2001"]),
+      fetchRows: async (p) => {
+        calls.push({ afterSeq: p.afterSeq, initialTail: p.initialTail });
+        return batch2;
+      },
+    });
+    expect(calls[1]).toEqual({ afterSeq: 102, initialTail: false });
+    expect(s2.inserted).toBe(1);
+    expect(s2.fromSeq).toBe(102);
+    expect(s2.toSeq).toBe(103);
   });
 });

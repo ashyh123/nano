@@ -130,6 +130,7 @@ import {
 } from "./feishu-adapter.js";
 import { HeartbeatRunner } from "./heartbeat.js";
 import { extractMediaFromReceipt, TaskProgressTracker } from "./progress-tracker.js";
+import { syncQqViaSsh } from "./qq-ssh-collector.js";
 import { normalizeQqWebhookToVaultItem, parseQqAllowlist } from "./qq-webhook.js";
 import { type PopupRunner, ReminderService, runRemindCommand } from "./reminder-service.js";
 import {
@@ -2114,27 +2115,41 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
 
     if (line === "/vault" || line.startsWith("/vault ")) {
       const arg = line.slice("/vault".length).trim().toLowerCase();
-      if (arg === "sync") {
-        const summaries = await syncAllBrowserProfiles(memory.vault, {
-          privacyTier: "local_only_sensitive",
-        });
-        if (summaries.length === 0) {
-          await sendReply(
-            makeSystemCard(
-              "Personal Vault 同步",
-              "未发现可同步的 Ego-lite / Sedna 浏览器 Profile。\n可通过 `PA_BROWSER_PROFILE_DIRS` 指定自定义目录。",
-            ),
-          );
-          return;
+      if (arg === "sync" || arg === "sync browser" || arg === "sync qq") {
+        const lines: string[] = [];
+        if (arg === "sync" || arg === "sync browser") {
+          const summaries = await syncAllBrowserProfiles(memory.vault, {
+            privacyTier: "local_only_sensitive",
+          });
+          if (summaries.length === 0) {
+            lines.push("- **浏览器**: 未发现可同步的 Ego-lite / Sedna Profile");
+          } else {
+            for (const s of summaries) {
+              lines.push(
+                [
+                  `- **${s.profile}**`,
+                  `历史: +${s.historyInserted} / ~${s.historyUpdated} (过滤噪音 ${s.historySkippedNoise}, 拦截 ${s.historySkippedBlocked})`,
+                  `书签: +${s.bookmarksInserted} / 跳过 ${s.bookmarksUnchanged + s.bookmarksSkippedNoise}`,
+                  ...(s.error ? [`⚠️ ${s.error}`] : []),
+                ].join(" | "),
+              );
+            }
+          }
         }
-        const lines = summaries.map((s) =>
-          [
-            `- **${s.profile}**`,
-            `历史: +${s.historyInserted} / ~${s.historyUpdated} (过滤噪音 ${s.historySkippedNoise}, 拦截 ${s.historySkippedBlocked})`,
-            `书签: +${s.bookmarksInserted} / 跳过 ${s.bookmarksUnchanged + s.bookmarksSkippedNoise}`,
-            ...(s.error ? [`⚠️ ${s.error}`] : []),
-          ].join(" | "),
-        );
+        if (arg === "sync qq" || (arg === "sync" && process.env.PA_QQ_SYNC_ENABLED === "1")) {
+          const qqSummary = await syncQqViaSsh(memory.vault, {
+            allowGroups: parseQqAllowlist(process.env.PA_QQ_ALLOW_GROUPS),
+            privacyTier: "local_only_sensitive",
+          });
+          lines.push(
+            [
+              `- **QQ (${qqSummary.host})**`,
+              `拉取 ${qqSummary.fetched} | 新增 +${qqSummary.inserted} | 未变 ${qqSummary.unchanged} | 过滤 ${qqSummary.skippedFiltered}`,
+              `游标 seq: ${qqSummary.fromSeq} → ${qqSummary.toSeq}`,
+              ...(qqSummary.error ? [`⚠️ ${qqSummary.error}`] : []),
+            ].join(" | "),
+          );
+        }
         await sendReply(
           makeSystemCard(
             "Personal Vault 同步完成",
@@ -3404,6 +3419,51 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
     browserSyncTimer.unref?.();
   }
 
+  let qqSyncTimer: NodeJS.Timeout | undefined;
+  let qqSyncStartupTimer: NodeJS.Timeout | undefined;
+  if (process.env.PA_QQ_SYNC_ENABLED === "1") {
+    const qqHost = process.env.PA_QQ_SSH_HOST?.trim() || "qqbot-vps";
+    const rawQqIntervalMin = Number.parseInt(process.env.PA_QQ_SYNC_INTERVAL_MIN ?? "1440", 10);
+    const qqIntervalMs =
+      Math.max(5, Number.isFinite(rawQqIntervalMin) ? rawQqIntervalMin : 1440) * 60_000;
+    const runQqSync = (): void => {
+      void syncQqViaSsh(memory.vault, {
+        sshHost: qqHost,
+        allowGroups: parseQqAllowlist(process.env.PA_QQ_ALLOW_GROUPS),
+        privacyTier: "local_only_sensitive",
+      })
+        .then((summary) => {
+          if (summary.error) {
+            log(`qq sync error host=${summary.host}: ${summary.error}`);
+            return;
+          }
+          log(
+            `qq sync completed host=${summary.host} fetched=${summary.fetched} inserted=${summary.inserted} seq=${summary.fromSeq}->${summary.toSeq}`,
+          );
+        })
+        .catch((err) => {
+          log(`qq sync error: ${err instanceof Error ? err.message : String(err)}`);
+        });
+    };
+
+    const qqSource = memory.vault.getSource(`qq:ssh:${qqHost}`);
+    const lastQqSyncMs = qqSource?.lastSyncedAt ? Date.parse(qqSource.lastSyncedAt) : 0;
+    if (
+      !Number.isFinite(lastQqSyncMs) ||
+      lastQqSyncMs === 0 ||
+      Date.now() - lastQqSyncMs >= qqIntervalMs
+    ) {
+      qqSyncStartupTimer = setTimeout(() => {
+        qqSyncStartupTimer = undefined;
+        runQqSync();
+      }, 5_000);
+      qqSyncStartupTimer.unref?.();
+    }
+
+    qqSyncTimer = setInterval(runQqSync, qqIntervalMs);
+    qqSyncTimer.unref?.();
+  }
+
   const socketClient = new SocketBusClient(supervisor.socketPath);
   socketClient.onEvent((event) => {
     if (event.type === "wave_settled") {
@@ -3905,6 +3965,14 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
       if (browserSyncTimer) {
         clearInterval(browserSyncTimer);
         browserSyncTimer = undefined;
+      }
+      if (qqSyncStartupTimer) {
+        clearTimeout(qqSyncStartupTimer);
+        qqSyncStartupTimer = undefined;
+      }
+      if (qqSyncTimer) {
+        clearInterval(qqSyncTimer);
+        qqSyncTimer = undefined;
       }
       if (webhookServer) {
         await webhookServer.stop();

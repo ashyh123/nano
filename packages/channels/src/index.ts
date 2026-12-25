@@ -9,6 +9,7 @@ export * from "./feishu-ws.js";
 export * from "./formatter.js";
 export * from "./heartbeat.js";
 export * from "./progress-tracker.js";
+export * from "./qq-ssh-collector.js";
 export * from "./qq-webhook.js";
 export * from "./reminder-service.js";
 export * from "./router-pool.js";
