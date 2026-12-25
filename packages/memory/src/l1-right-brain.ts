@@ -974,7 +974,7 @@ export class L1RightBrain {
   readonly vectors: L1VectorStore;
 
   constructor(
-    db: Database.Database,
+    readonly db: Database.Database,
     writeBudget?: Partial<MemoryWriteBudgetConfig>,
     vectorStore?: L1VectorStore,
   ) {
@@ -1256,34 +1256,46 @@ export class L1RightBrain {
       return result;
     }
 
-    let updated = 0;
+    const candidates: Array<{
+      entityType: "slot" | "topic" | "narrative";
+      entityId: string;
+      text: string;
+    }> = [];
+
     for (const slot of this.slots.listSlots()) {
-      if (updated >= limit) {
-        return result;
-      }
-      if (await this.indexSlot(slot)) {
-        result.slots += 1;
-        updated += 1;
-      }
+      candidates.push({
+        entityType: "slot",
+        entityId: slot.key,
+        text: `${slot.key}: ${slot.value}`,
+      });
     }
 
     for (const topic of this.topics.listActive(Math.max(limit, 100))) {
-      if (updated >= limit) {
-        return result;
-      }
-      if (await this.indexTopic(topic)) {
-        result.topics += 1;
-        updated += 1;
-      }
+      const synSuffix = topic.synonyms.length > 0 ? ` (${topic.synonyms.join(", ")})` : "";
+      candidates.push({
+        entityType: "topic",
+        entityId: topic.id,
+        text: `${topic.title}: ${topic.summary}${synSuffix}`,
+      });
     }
 
     for (const entry of this.narratives.listRecent(Math.max(limit, 200))) {
-      if (updated >= limit) {
-        return result;
-      }
-      if (await this.indexNarrative(entry)) {
+      const tagSuffix = entry.tags.length > 0 ? ` [${entry.tags.join(", ")}]` : "";
+      candidates.push({
+        entityType: "narrative",
+        entityId: entry.id,
+        text: `${entry.content}${tagSuffix}`,
+      });
+    }
+
+    const updated = await this.vectors.upsertMany(candidates, { limit });
+    for (const item of updated) {
+      if (item.entityType === "slot") {
+        result.slots += 1;
+      } else if (item.entityType === "topic") {
+        result.topics += 1;
+      } else {
         result.narratives += 1;
-        updated += 1;
       }
     }
 

@@ -73,6 +73,41 @@ export const ArtifactSchema = z.object({
 });
 export type WorkerArtifact = z.infer<typeof ArtifactSchema>;
 
+export const TelemetryOperationSchema = z.enum([
+  "router_turn",
+  "worker_run",
+  "dreaming",
+  "heartbeat",
+  "embedding",
+  "tool_call",
+]);
+export type TelemetryOperation = z.infer<typeof TelemetryOperationSchema>;
+
+export const TelemetrySpanStatusSchema = z.enum(["ok", "error", "fallback", "budget_blocked"]);
+export type TelemetrySpanStatus = z.infer<typeof TelemetrySpanStatusSchema>;
+
+export const TelemetrySpanSchema = z.object({
+  spanId: z.string().min(1),
+  traceId: z.string().min(1),
+  parentSpanId: z.string().min(1).optional(),
+  operation: TelemetryOperationSchema,
+  provider: z.string().min(1).optional(),
+  model: z.string().min(1).optional(),
+  thinkingLevel: z.string().min(1).optional(),
+  inputTokens: z.number().int().nonnegative().default(0),
+  outputTokens: z.number().int().nonnegative().default(0),
+  cacheReadTokens: z.number().int().nonnegative().default(0),
+  cacheWriteTokens: z.number().int().nonnegative().default(0),
+  thinkingTokens: z.number().int().nonnegative().default(0),
+  costUsd: z.number().nonnegative().default(0),
+  latencyMs: z.number().nonnegative().default(0),
+  promptPrefixSha256: z.string().min(1).optional(),
+  status: TelemetrySpanStatusSchema,
+  metaJson: z.string().optional(),
+  createdAt: z.string().min(1),
+});
+export type TelemetrySpan = z.infer<typeof TelemetrySpanSchema>;
+
 export const TelemetrySummarySchema = z.object({
   durationMs: z.number().nonnegative(),
   model: z.string().optional(),
@@ -80,6 +115,9 @@ export const TelemetrySummarySchema = z.object({
   inputTokens: z.number().int().nonnegative().optional(),
   outputTokens: z.number().int().nonnegative().optional(),
   cacheReadTokens: z.number().int().nonnegative().optional(),
+  cacheWriteTokens: z.number().int().nonnegative().optional(),
+  thinkingTokens: z.number().int().nonnegative().optional(),
+  promptPrefixSha256: z.string().min(1).optional(),
   contextTokens: z.number().int().nonnegative().optional(),
   contextWindow: z.number().int().positive().optional(),
   toolCalls: z.number().int().nonnegative().optional(),

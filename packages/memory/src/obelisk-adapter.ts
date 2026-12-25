@@ -324,6 +324,19 @@ function normalizeObeliskSessionList(raw: unknown): L3Session[] {
   return results;
 }
 
+function normalizeSessionId(id: string): string {
+  return id.replace(/^obelisk:/, "");
+}
+
+const OBELISK_RRF_K = 60;
+
+interface MergedObeliskHit {
+  hit: ObeliskSearchHit;
+  layer: "OBELISK" | "L3_LEDGER";
+  rrfScore: number;
+  order: number;
+}
+
 function formatProvenanceLabel(title: string, snippet: string): string {
   return (snippet ? `${title}: ${snippet}` : title).slice(0, 80);
 }
@@ -408,6 +421,7 @@ export class ObeliskAdapter {
     const safeLimit = Math.max(1, Math.floor(limit));
     const binPath = await this.resolveBinPath();
 
+    let extHits: ObeliskSearchHit[] | null = null;
     if (binPath && query.length > 0) {
       try {
         const { stdout } = await this.execFileFn(
@@ -419,42 +433,83 @@ export class ObeliskAdapter {
         if (isCliErrorPayload(parsed)) {
           throw new Error(String((parsed as { error: unknown }).error));
         }
-        const hits = normalizeObeliskHits(parsed).slice(0, safeLimit);
-        return {
-          source: "obelisk",
-          hits,
-          provenance: hits.map((hit) =>
-            MemoryProvenanceSchema.parse({
-              layer: "OBELISK",
-              refId: hit.id,
-              label: formatProvenanceLabel(hit.title, hit.snippet),
-              score: hit.score,
-              timestamp: hit.createdAt,
-            }),
-          ),
-        };
+        extHits = normalizeObeliskHits(parsed).slice(0, safeLimit);
       } catch {
         // Fall through transparently to L3Ledger
+        extHits = null;
       }
     }
 
-    const sessions = this.l3.searchSessions(query, safeLimit);
-    const hits: ObeliskSearchHit[] = sessions.map((s) => ({
+    const localSessions = this.l3.searchSessions(query, safeLimit);
+    const localHits: ObeliskSearchHit[] = localSessions.map((s) => ({
       id: s.id,
       title: s.summary ?? `Session ${s.id}`,
       snippet: s.transcriptJsonl.slice(0, SNIPPET_MAX_CHARS),
       createdAt: s.createdAt,
     }));
 
-    return {
-      source: "l3_fallback",
-      hits,
-      provenance: hits.map((hit) =>
-        MemoryProvenanceSchema.parse({
+    const merged = new Map<string, MergedObeliskHit>();
+    let order = 0;
+
+    if (extHits) {
+      for (let i = 0; i < extHits.length; i++) {
+        const hit = extHits[i];
+        if (!hit) continue;
+        const key = normalizeSessionId(hit.sessionId ?? hit.id);
+        const scoreDelta = 1 / (OBELISK_RRF_K + i + 1);
+        const existing = merged.get(key);
+        if (existing) {
+          existing.rrfScore += scoreDelta;
+        } else {
+          merged.set(key, {
+            hit,
+            layer: "OBELISK",
+            rrfScore: scoreDelta,
+            order: order++,
+          });
+        }
+      }
+    }
+
+    for (let j = 0; j < localHits.length; j++) {
+      const hit = localHits[j];
+      if (!hit) continue;
+      const key = normalizeSessionId(hit.id);
+      const scoreDelta = 1 / (OBELISK_RRF_K + j + 1);
+      const existing = merged.get(key);
+      if (existing) {
+        existing.rrfScore += scoreDelta;
+      } else {
+        merged.set(key, {
+          hit,
           layer: "L3_LEDGER",
-          refId: hit.id,
-          label: formatProvenanceLabel(hit.title, hit.snippet),
-          timestamp: hit.createdAt,
+          rrfScore: scoreDelta,
+          order: order++,
+        });
+      }
+    }
+
+    const ranked = Array.from(merged.values())
+      .sort((a, b) => {
+        if (b.rrfScore !== a.rrfScore) return b.rrfScore - a.rrfScore;
+        return a.order - b.order;
+      })
+      .slice(0, safeLimit);
+
+    const hasObeliskHit = ranked.some((entry) => entry.layer === "OBELISK");
+    const source: ObeliskSource =
+      hasObeliskHit || (extHits !== null && ranked.length === 0) ? "obelisk" : "l3_fallback";
+
+    return {
+      source,
+      hits: ranked.map((entry) => entry.hit),
+      provenance: ranked.map((entry) =>
+        MemoryProvenanceSchema.parse({
+          layer: entry.layer,
+          refId: entry.hit.id,
+          label: formatProvenanceLabel(entry.hit.title, entry.hit.snippet),
+          score: entry.hit.score,
+          timestamp: entry.hit.createdAt,
         }),
       ),
     };
@@ -462,19 +517,20 @@ export class ObeliskAdapter {
 
   async drilldown(sessionId: string): Promise<ObeliskDrilldownResult> {
     const binPath = await this.resolveBinPath();
+    const rawId = normalizeSessionId(sessionId);
 
-    if (binPath && sessionId.length > 0) {
+    if (binPath && rawId.length > 0) {
       let queryDir: string | null = null;
       try {
         queryDir = await mkdtemp(join(tmpdir(), "pa-obelisk-query-"));
         const queryPath = join(queryDir, "drilldown.js");
-        await writeFile(queryPath, buildDrilldownQueryScript(sessionId), "utf8");
+        await writeFile(queryPath, buildDrilldownQueryScript(rawId), "utf8");
 
         const { stdout } = await this.execFileFn(binPath, ["--query", queryPath], {
           timeout: this.timeoutMs,
         });
         const parsed: unknown = JSON.parse(stdout);
-        const session = normalizeObeliskSession(parsed, sessionId);
+        const session = normalizeObeliskSession(parsed, rawId);
         if (session) {
           return {
             source: "obelisk",
@@ -498,7 +554,8 @@ export class ObeliskAdapter {
       }
     }
 
-    const session = this.l3.drilldown(sessionId);
+    const session =
+      this.l3.drilldown(rawId) ?? (rawId !== sessionId ? this.l3.drilldown(sessionId) : null);
     return {
       source: "l3_fallback",
       session,

@@ -46,6 +46,7 @@ END;
 CREATE TABLE IF NOT EXISTS l2_rolling_recaps (
   id TEXT PRIMARY KEY,
   session_id TEXT NOT NULL,
+  session_key TEXT,
   recap_json TEXT NOT NULL,
   created_at TEXT NOT NULL
 );
@@ -243,6 +244,33 @@ CREATE TABLE IF NOT EXISTS l1_embeddings (
 );
 
 CREATE INDEX IF NOT EXISTS idx_l1_embeddings_type ON l1_embeddings(entity_type);
+
+CREATE TABLE IF NOT EXISTS telemetry_spans (
+  span_id TEXT PRIMARY KEY,
+  trace_id TEXT NOT NULL,
+  parent_span_id TEXT,
+  operation TEXT NOT NULL,
+  provider TEXT,
+  model TEXT,
+  thinking_level TEXT,
+  input_tokens INTEGER NOT NULL DEFAULT 0,
+  output_tokens INTEGER NOT NULL DEFAULT 0,
+  cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+  cache_write_tokens INTEGER NOT NULL DEFAULT 0,
+  thinking_tokens INTEGER NOT NULL DEFAULT 0,
+  cost_usd REAL NOT NULL DEFAULT 0,
+  latency_ms REAL NOT NULL DEFAULT 0,
+  prompt_prefix_sha256 TEXT,
+  status TEXT NOT NULL,
+  meta_json TEXT,
+  created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_telemetry_spans_trace_created
+  ON telemetry_spans(trace_id, created_at);
+
+CREATE INDEX IF NOT EXISTS idx_telemetry_spans_created_op
+  ON telemetry_spans(created_at DESC, operation);
 `;
 
 const L1_VEC_TABLE_SQL = `
@@ -309,6 +337,18 @@ function migrateMemoryDb(db: Database.Database): void {
   }
   db.exec(
     "CREATE INDEX IF NOT EXISTS idx_routing_records_updated_at ON routing_records(updated_at DESC)",
+  );
+
+  const recapColumns = db.prepare("PRAGMA table_info(l2_rolling_recaps)").all() as Array<{
+    name: string;
+  }>;
+  const hasSessionKey = recapColumns.some((col) => col.name === "session_key");
+  if (!hasSessionKey) {
+    db.exec("ALTER TABLE l2_rolling_recaps ADD COLUMN session_key TEXT");
+    db.exec("UPDATE l2_rolling_recaps SET session_key = session_id WHERE session_key IS NULL");
+  }
+  db.exec(
+    "CREATE INDEX IF NOT EXISTS idx_l2_recaps_session_key ON l2_rolling_recaps(session_key, created_at DESC)",
   );
 }
 

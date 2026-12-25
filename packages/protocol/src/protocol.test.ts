@@ -30,6 +30,9 @@ import {
   RoutingRecordSchema,
   SocketEventSchema,
   StateEventSchema,
+  TelemetryOperationSchema,
+  TelemetrySpanSchema,
+  TelemetrySpanStatusSchema,
   TelemetrySummarySchema,
   WaveSettledEventSchema,
   WaveStatusSchema,
@@ -1199,6 +1202,114 @@ describe("@pa/protocol", () => {
         shown: true,
         action: "snoozed",
         snoozeMinutes: 0,
+      }),
+    ).toThrow();
+  });
+
+  it("validates TelemetrySummarySchema extended fields, TelemetrySpanSchema, and LayeredCardSchema collapsibleSections", () => {
+    const extendedSummary = TelemetrySummarySchema.parse({
+      durationMs: 420,
+      model: "gemini-2.5-pro",
+      inputTokens: 1200,
+      outputTokens: 300,
+      cacheReadTokens: 800,
+      cacheWriteTokens: 150,
+      thinkingTokens: 220,
+      promptPrefixSha256: "abc123def456",
+      costUsd: 0.005,
+    });
+    expect(extendedSummary.cacheWriteTokens).toBe(150);
+    expect(extendedSummary.thinkingTokens).toBe(220);
+    expect(extendedSummary.promptPrefixSha256).toBe("abc123def456");
+
+    expect(() => TelemetrySummarySchema.parse({ durationMs: 10, cacheWriteTokens: -1 })).toThrow();
+    expect(() => TelemetrySummarySchema.parse({ durationMs: 10, thinkingTokens: 1.5 })).toThrow();
+    expect(() =>
+      TelemetrySummarySchema.parse({ durationMs: 10, promptPrefixSha256: "" }),
+    ).toThrow();
+
+    expect(TelemetryOperationSchema.options).toEqual([
+      "router_turn",
+      "worker_run",
+      "dreaming",
+      "heartbeat",
+      "embedding",
+      "tool_call",
+    ]);
+    expect(TelemetrySpanStatusSchema.options).toEqual([
+      "ok",
+      "error",
+      "fallback",
+      "budget_blocked",
+    ]);
+
+    const span = TelemetrySpanSchema.parse({
+      spanId: "span-1",
+      traceId: "trace-1",
+      operation: "router_turn",
+      status: "ok",
+      createdAt: "2026-12-25T02:00:00.000Z",
+    });
+    expect(span.inputTokens).toBe(0);
+    expect(span.outputTokens).toBe(0);
+    expect(span.cacheReadTokens).toBe(0);
+    expect(span.cacheWriteTokens).toBe(0);
+    expect(span.thinkingTokens).toBe(0);
+    expect(span.costUsd).toBe(0);
+    expect(span.latencyMs).toBe(0);
+
+    const fullSpan = TelemetrySpanSchema.parse({
+      spanId: "span-2",
+      traceId: "trace-1",
+      parentSpanId: "span-1",
+      operation: "worker_run",
+      provider: "google",
+      model: "gemini-2.5-flash",
+      thinkingLevel: "low",
+      inputTokens: 500,
+      outputTokens: 100,
+      cacheReadTokens: 400,
+      cacheWriteTokens: 50,
+      thinkingTokens: 30,
+      costUsd: 0.0012,
+      latencyMs: 250,
+      promptPrefixSha256: "deadbeef",
+      status: "fallback",
+      metaJson: '{"attempt":2}',
+      createdAt: "2026-12-25T02:00:01.000Z",
+    });
+    expect(fullSpan.parentSpanId).toBe("span-1");
+    expect(fullSpan.status).toBe("fallback");
+
+    expect(() =>
+      TelemetrySpanSchema.parse({
+        ...span,
+        operation: "invalid_op",
+      }),
+    ).toThrow();
+
+    const cardWithSections = LayeredCardSchema.parse({
+      id: "card-sections",
+      kind: "task",
+      title: "Report",
+      body: "Summary text",
+      collapsibleSections: [
+        { title: "Details", body: "Full output" },
+        { title: "Trace", body: "Span log", expanded: false },
+      ],
+      createdAt: "2026-12-25T02:00:00.000Z",
+    });
+    expect(cardWithSections.collapsibleSections).toHaveLength(2);
+    expect(cardWithSections.collapsibleSections?.[1]?.expanded).toBe(false);
+
+    expect(() =>
+      LayeredCardSchema.parse({
+        id: "card-bad-section",
+        kind: "task",
+        title: "Report",
+        body: "Summary",
+        collapsibleSections: [{ title: "", body: "Empty title" }],
+        createdAt: "2026-12-25T02:00:00.000Z",
       }),
     ).toThrow();
   });

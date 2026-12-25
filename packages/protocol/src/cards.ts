@@ -24,6 +24,13 @@ export const CardImageSchema = z
   });
 export type CardImage = z.infer<typeof CardImageSchema>;
 
+export const CollapsibleCardSectionSchema = z.object({
+  title: z.string().min(1),
+  body: z.string(),
+  expanded: z.boolean().optional(),
+});
+export type CollapsibleCardSection = z.infer<typeof CollapsibleCardSectionSchema>;
+
 export const LayeredCardSchema = z.object({
   id: z.string().min(1),
   kind: CardKindSchema,
@@ -34,6 +41,7 @@ export const LayeredCardSchema = z.object({
   provenance: z.array(MemoryProvenanceSchema).default([]),
   actions: z.array(CardActionSchema).optional(),
   images: z.array(CardImageSchema).max(4).optional(),
+  collapsibleSections: z.array(CollapsibleCardSectionSchema).optional(),
   telemetry: TelemetrySummarySchema.optional(),
   createdAt: z.string().min(1),
 });

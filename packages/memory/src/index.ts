@@ -16,6 +16,7 @@ import { type EmbeddingProvider, L1VectorStore } from "./l1-vector.js";
 import { L2Compaction } from "./l2-compaction.js";
 import { L3Ledger } from "./l3-ledger.js";
 import { ObeliskAdapter, type ObeliskAdapterOptions } from "./obelisk-adapter.js";
+import { PredictivePrefetcher, type PredictivePrefetcherOptions } from "./prefetch.js";
 import { RoutingRecordStore } from "./routing-records.js";
 import {
   containsForbiddenPromptMarker,
@@ -23,6 +24,7 @@ import {
   renderDreamedZoneB,
   SystemPromptIntegrityError,
 } from "./system-prompt-budget.js";
+import { TelemetryLedger } from "./telemetry-ledger.js";
 
 export * from "./db.js";
 export * from "./dreaming.js";
@@ -32,8 +34,10 @@ export * from "./l1-vector.js";
 export * from "./l2-compaction.js";
 export * from "./l3-ledger.js";
 export * from "./obelisk-adapter.js";
+export * from "./prefetch.js";
 export * from "./routing-records.js";
 export * from "./system-prompt-budget.js";
+export * from "./telemetry-ledger.js";
 export type { Database };
 
 const ALLOWED_L0_FILES = new Set<string>(L0_FILE_ORDER);
@@ -51,12 +55,13 @@ export interface MemoryStoreOptions {
   obelisk?: ObeliskAdapterOptions;
   writeBudget?: Partial<MemoryWriteBudgetConfig>;
   embeddingProvider?: EmbeddingProvider | null;
+  prefetch?: PredictivePrefetcherOptions;
 }
 
 /**
  * Facade combining all four memory layers (L0 static core, L1 right brain,
  * L2 rolling compaction, L3 lossless ledger), DreamConsolidator, RoutingRecordStore,
- * and ObeliskAdapter over a single SQLite database.
+ * ObeliskAdapter, PredictivePrefetcher, and TelemetryLedger over a single SQLite database.
  */
 export class MemoryStore {
   readonly db: Database.Database;
@@ -69,6 +74,8 @@ export class MemoryStore {
   readonly routing: RoutingRecordStore;
   readonly dream: DreamConsolidator;
   readonly obelisk: ObeliskAdapter;
+  readonly prefetch: PredictivePrefetcher;
+  readonly telemetry: TelemetryLedger;
 
   constructor(options: MemoryStoreOptions) {
     this.l0Dir = options.l0Dir;
@@ -84,6 +91,8 @@ export class MemoryStore {
     this.routing = new RoutingRecordStore(this.db);
     this.dream = new DreamConsolidator(this.db, this.l1, this.l2, this.l3, this.routing);
     this.obelisk = new ObeliskAdapter(this.l3, options.obelisk);
+    this.prefetch = new PredictivePrefetcher(this.l1, options.prefetch);
+    this.telemetry = new TelemetryLedger(this.db);
   }
 
   get l0(): L0CoreResult {
@@ -186,11 +195,16 @@ export class MemoryStore {
     }
   }
 
-  renderZoneB(now: Date = new Date(), options?: { sessionId?: string }): RenderDreamedZoneBResult {
+  renderZoneB(
+    now: Date = new Date(),
+    options?: { sessionId?: string; fallbackToGlobal?: boolean },
+  ): RenderDreamedZoneBResult {
     return renderDreamedZoneB({
       slots: this.l1.slots.listSlots(),
       topics: this.l1.topics.listActive(100),
-      latestRecap: this.l2.getLatestRecap(options?.sessionId),
+      latestRecap: this.l2.getLatestRecap(options?.sessionId, {
+        fallbackToGlobal: options?.fallbackToGlobal,
+      }),
       narratives: this.l1.narratives.listRecent(50),
       now,
     });
