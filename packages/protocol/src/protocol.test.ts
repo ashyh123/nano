@@ -3,18 +3,29 @@ import {
   ArtifactSchema,
   BatchDispatchSpecSchema,
   BlockEventSchema,
+  CapabilityTierSchema,
   CardImageSchema,
   CompletionReportSchema,
   CronActionKindSchema,
+  DigestItemSchema,
+  DigestItemStatusSchema,
+  DigestUrgencySchema,
   DurableTaskRecordSchema,
   DurableWaveRecordSchema,
+  EvalCaseCategorySchema,
+  EvalCaseSchema,
+  EvalCaseStatusSchema,
+  EvalRunSchema,
   ExitEventSchema,
   formatAgentRef,
+  GraphEdgeSchema,
+  GraphEntitySchema,
   HerdrAgentKindSchema,
   HerdrAgentSelectionSchema,
   HerdrOverflowReasonSchema,
   L2RollingRecapSchema,
   LayeredCardSchema,
+  MemoryLayerSchema,
   MemoryWriteBudgetConfigSchema,
   PopupDisplayActionSchema,
   PopupDisplayResultSchema,
@@ -30,10 +41,15 @@ import {
   RoutingRecordSchema,
   SocketEventSchema,
   StateEventSchema,
+  TaskJoinPolicySchema,
+  TaskRetryPolicySchema,
+  TaskVerifierGateSchema,
   TelemetryOperationSchema,
   TelemetrySpanSchema,
   TelemetrySpanStatusSchema,
   TelemetrySummarySchema,
+  UndoTransactionKindSchema,
+  UndoTransactionRecordSchema,
   WaveSettledEventSchema,
   WaveStatusSchema,
   WaveWakeModeSchema,
@@ -1312,5 +1328,128 @@ describe("@pa/protocol", () => {
         createdAt: "2026-12-25T02:00:00.000Z",
       }),
     ).toThrow();
+  });
+
+  it("validates Stage 2 memory graph, eval, digest, undo, and DAG WorkerTaskSpec schemas", () => {
+    expect(MemoryLayerSchema.options).toContain("L1_GRAPH");
+    expect(MemoryLayerSchema.parse("L1_GRAPH")).toBe("L1_GRAPH");
+
+    const entity = GraphEntitySchema.parse({
+      id: "ent-1",
+      name: "Alice",
+      createdAt: "2026-12-25T00:00:00.000Z",
+      updatedAt: "2026-12-25T00:00:00.000Z",
+    });
+    expect(entity.entityType).toBe("concept");
+    expect(entity.aliases).toEqual([]);
+
+    const edge = GraphEdgeSchema.parse({
+      id: "edge-1",
+      srcId: "ent-1",
+      predicate: "lives_in",
+      dstId: "ent-2",
+      factText: "Alice lives in Shanghai",
+      validFrom: "2026-12-25T00:00:00.000Z",
+      ingestedAt: "2026-12-25T00:00:00.000Z",
+    });
+    expect(edge.confidence).toBe(1);
+    expect(() =>
+      GraphEdgeSchema.parse({
+        ...edge,
+        confidence: 1.5,
+      }),
+    ).toThrow();
+
+    expect(EvalCaseCategorySchema.options).toEqual([
+      "triage",
+      "l1_recall",
+      "worker_first_pass",
+      "dream_conflict",
+    ]);
+    expect(EvalCaseStatusSchema.options).toEqual(["candidate", "active", "retired"]);
+
+    const evalCase = EvalCaseSchema.parse({
+      id: "eval-1",
+      category: "l1_recall",
+      signalType: "implicit_correction",
+      input: "Where does Alice live?",
+      expected: "Shanghai",
+      createdAt: "2026-12-25T00:00:00.000Z",
+      updatedAt: "2026-12-25T00:00:00.000Z",
+    });
+    expect(evalCase.status).toBe("candidate");
+
+    const evalRun = EvalRunSchema.parse({
+      id: "run-1",
+      l1RecallAt5: 0.8,
+      total: 5,
+      passed: 4,
+      createdAt: "2026-12-25T00:00:00.000Z",
+    });
+    expect(evalRun.l1RecallAt5).toBe(0.8);
+    expect(() => EvalRunSchema.parse({ ...evalRun, l1RecallAt5: 1.2 })).toThrow();
+
+    expect(DigestUrgencySchema.options).toEqual(["low", "normal", "high", "critical"]);
+    expect(DigestItemStatusSchema.options).toEqual(["pending", "delivered", "dismissed"]);
+    const digest = DigestItemSchema.parse({
+      id: "dig-1",
+      source: "github",
+      title: "PR merged",
+      body: "Stage 1 merged cleanly.",
+      createdAt: "2026-12-25T00:00:00.000Z",
+    });
+    expect(digest.urgency).toBe("normal");
+    expect(digest.score).toBe(0);
+    expect(digest.status).toBe("pending");
+
+    expect(CapabilityTierSchema.options).toEqual([
+      "read_only",
+      "reversible_local",
+      "irreversible_external",
+    ]);
+    expect(UndoTransactionKindSchema.options).toEqual(["apfs_clone", "git_commit", "macos_trash"]);
+
+    const undoTx = UndoTransactionRecordSchema.parse({
+      txId: "tx-1",
+      taskId: "task-1",
+      kind: "apfs_clone",
+      targetPath: "/tmp/file.txt",
+      snapshotPath: "/tmp/snap/file.txt",
+      createdAt: "2026-12-25T00:00:00.000Z",
+      expiresAt: "2026-12-26T00:00:00.000Z",
+    });
+    expect(undoTx.revertedAt).toBeUndefined();
+
+    expect(TaskJoinPolicySchema.options).toEqual(["all_ok", "any_ok", "all_settled"]);
+    expect(
+      TaskRetryPolicySchema.parse({ maxAttempts: 3, escalateAgent: "codex" }).backoffMs,
+    ).toBeUndefined();
+    expect(() => TaskRetryPolicySchema.parse({ maxAttempts: 0 })).toThrow();
+    expect(() => TaskRetryPolicySchema.parse({ maxAttempts: 6 })).toThrow();
+
+    const gate = TaskVerifierGateSchema.parse({
+      kind: "headless",
+      commandOrPrompt: "pnpm test",
+      maxFixCycles: 2,
+    });
+    expect(gate.kind).toBe("headless");
+    expect(() =>
+      TaskVerifierGateSchema.parse({ kind: "pi", commandOrPrompt: "check", maxFixCycles: 4 }),
+    ).toThrow();
+
+    const dagSpec = WorkerTaskSpecSchema.parse({
+      taskId: "task-dag-2",
+      workerKind: "herdr",
+      goal: "Verify build",
+      instructions: "Run tests",
+      dependsOn: ["task-dag-1"],
+      joinPolicy: "all_ok",
+      retryPolicy: { maxAttempts: 2, backoffMs: 1000, escalateAgent: "codex" },
+      verifierGate: gate,
+    });
+    expect(dagSpec.dependsOn).toEqual(["task-dag-1"]);
+    expect(dagSpec.joinPolicy).toBe("all_ok");
+    expect(dagSpec.retryPolicy?.maxAttempts).toBe(2);
+    expect(dagSpec.verifierGate?.maxFixCycles).toBe(2);
   });
 });

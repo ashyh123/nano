@@ -3,7 +3,9 @@ import { join, resolve, sep } from "node:path";
 import type { L0Proposal, MemoryWriteBudgetConfig } from "@pa/protocol";
 import type Database from "better-sqlite3";
 import { openMemoryDb } from "./db.js";
+import { DigestQueue } from "./digest-queue.js";
 import { DreamConsolidator } from "./dreaming.js";
+import { EvalFlywheel } from "./eval-flywheel.js";
 import {
   L0_FILE_ORDER,
   L0_MAX_BYTES,
@@ -11,6 +13,7 @@ import {
   type L0CoreResult,
   loadL0StaticCore,
 } from "./l0-static-core.js";
+import { L1ContextGraph } from "./l1-graph.js";
 import { L1RightBrain } from "./l1-right-brain.js";
 import { type EmbeddingProvider, L1VectorStore } from "./l1-vector.js";
 import { L2Compaction } from "./l2-compaction.js";
@@ -27,8 +30,11 @@ import {
 import { TelemetryLedger } from "./telemetry-ledger.js";
 
 export * from "./db.js";
+export * from "./digest-queue.js";
 export * from "./dreaming.js";
+export * from "./eval-flywheel.js";
 export * from "./l0-static-core.js";
+export * from "./l1-graph.js";
 export * from "./l1-right-brain.js";
 export * from "./l1-vector.js";
 export * from "./l2-compaction.js";
@@ -74,6 +80,9 @@ export class MemoryStore {
   readonly routing: RoutingRecordStore;
   readonly dream: DreamConsolidator;
   readonly obelisk: ObeliskAdapter;
+  readonly graph: L1ContextGraph;
+  readonly evals: EvalFlywheel;
+  readonly digestQueue: DigestQueue;
   readonly prefetch: PredictivePrefetcher;
   readonly telemetry: TelemetryLedger;
 
@@ -91,7 +100,10 @@ export class MemoryStore {
     this.routing = new RoutingRecordStore(this.db);
     this.dream = new DreamConsolidator(this.db, this.l1, this.l2, this.l3, this.routing);
     this.obelisk = new ObeliskAdapter(this.l3, options.obelisk);
-    this.prefetch = new PredictivePrefetcher(this.l1, options.prefetch);
+    this.graph = new L1ContextGraph(this.db);
+    this.evals = new EvalFlywheel(this.db);
+    this.digestQueue = new DigestQueue(this.db);
+    this.prefetch = new PredictivePrefetcher(this.l1, options.prefetch, this.graph);
     this.telemetry = new TelemetryLedger(this.db);
   }
 

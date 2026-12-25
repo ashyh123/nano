@@ -6,6 +6,7 @@ export const MemoryLayerSchema = z.enum([
   "L1_NARRATIVE",
   "L1_TOPIC",
   "L1_VECTOR",
+  "L1_GRAPH",
   "L2_RECAP",
   "L3_LEDGER",
   "OBELISK",
@@ -186,3 +187,85 @@ export const RoutingRecordSchema = z.object({
   completedAt: z.string().min(1).optional(),
 });
 export type RoutingRecord = z.infer<typeof RoutingRecordSchema>;
+
+export const GraphEntitySchema = z.object({
+  id: z.string().min(1),
+  name: z.string().min(1),
+  entityType: z.string().min(1).default("concept"),
+  aliases: z.array(z.string().min(1)).default([]),
+  summary: z.string().optional(),
+  createdAt: z.string().min(1),
+  updatedAt: z.string().min(1),
+});
+export type GraphEntity = z.infer<typeof GraphEntitySchema>;
+
+export const GraphEdgeSchema = z.object({
+  id: z.string().min(1),
+  srcId: z.string().min(1),
+  predicate: z.string().min(1),
+  dstId: z.string().min(1),
+  factText: z.string().min(1),
+  validFrom: z.string().min(1),
+  validTo: z.string().min(1).optional(),
+  ingestedAt: z.string().min(1),
+  supersededBy: z.string().min(1).optional(),
+  confidence: z.number().min(0).max(1).default(1),
+  sourceRef: z.string().optional(),
+});
+export type GraphEdge = z.infer<typeof GraphEdgeSchema>;
+
+export const EvalCaseCategorySchema = z.enum([
+  "triage",
+  "l1_recall",
+  "worker_first_pass",
+  "dream_conflict",
+]);
+export type EvalCaseCategory = z.infer<typeof EvalCaseCategorySchema>;
+
+export const EvalCaseStatusSchema = z.enum(["candidate", "active", "retired"]);
+export type EvalCaseStatus = z.infer<typeof EvalCaseStatusSchema>;
+
+export const EvalCaseSchema = z.object({
+  id: z.string().min(1),
+  category: EvalCaseCategorySchema,
+  status: EvalCaseStatusSchema.default("candidate"),
+  signalType: z.string().min(1),
+  sourceSessionId: z.string().optional(),
+  sourceTraceId: z.string().optional(),
+  input: z.string().min(1),
+  expected: z.string().optional(),
+  antiPattern: z.string().optional(),
+  createdAt: z.string().min(1),
+  updatedAt: z.string().min(1),
+});
+export type EvalCase = z.infer<typeof EvalCaseSchema>;
+
+export const EvalRunSchema = z.object({
+  id: z.string().min(1),
+  l1RecallAt5: z.number().min(0).max(1),
+  total: z.number().int().nonnegative(),
+  passed: z.number().int().nonnegative(),
+  detailsJson: z.string().optional(),
+  createdAt: z.string().min(1),
+});
+export type EvalRun = z.infer<typeof EvalRunSchema>;
+
+export const DigestUrgencySchema = z.enum(["low", "normal", "high", "critical"]);
+export type DigestUrgency = z.infer<typeof DigestUrgencySchema>;
+
+export const DigestItemStatusSchema = z.enum(["pending", "delivered", "dismissed"]);
+export type DigestItemStatus = z.infer<typeof DigestItemStatusSchema>;
+
+export const DigestItemSchema = z.object({
+  id: z.string().min(1),
+  source: z.string().min(1),
+  title: z.string().min(1),
+  body: z.string().min(1),
+  urgency: DigestUrgencySchema.default("normal"),
+  score: z.number().default(0),
+  metaJson: z.string().optional(),
+  status: DigestItemStatusSchema.default("pending"),
+  createdAt: z.string().min(1),
+  deliveredAt: z.string().min(1).optional(),
+});
+export type DigestItem = z.infer<typeof DigestItemSchema>;

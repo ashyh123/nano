@@ -36,6 +36,45 @@ export type WorktreeMergeStrategy = z.infer<typeof WorktreeMergeStrategySchema>;
 export const WaveWakeModeSchema = z.enum(["each", "all"]);
 export type WaveWakeMode = z.infer<typeof WaveWakeModeSchema>;
 
+export const CapabilityTierSchema = z.enum([
+  "read_only",
+  "reversible_local",
+  "irreversible_external",
+]);
+export type CapabilityTier = z.infer<typeof CapabilityTierSchema>;
+
+export const UndoTransactionKindSchema = z.enum(["apfs_clone", "git_commit", "macos_trash"]);
+export type UndoTransactionKind = z.infer<typeof UndoTransactionKindSchema>;
+
+export const UndoTransactionRecordSchema = z.object({
+  txId: z.string().min(1),
+  taskId: z.string().min(1),
+  kind: UndoTransactionKindSchema,
+  targetPath: z.string().min(1),
+  snapshotPath: z.string().min(1),
+  createdAt: z.string().min(1),
+  expiresAt: z.string().min(1),
+  revertedAt: z.string().min(1).optional(),
+});
+export type UndoTransactionRecord = z.infer<typeof UndoTransactionRecordSchema>;
+
+export const TaskJoinPolicySchema = z.enum(["all_ok", "any_ok", "all_settled"]);
+export type TaskJoinPolicy = z.infer<typeof TaskJoinPolicySchema>;
+
+export const TaskRetryPolicySchema = z.object({
+  maxAttempts: z.number().int().min(1).max(5),
+  backoffMs: z.number().int().nonnegative().optional(),
+  escalateAgent: HerdrAgentKindSchema.optional(),
+});
+export type TaskRetryPolicy = z.infer<typeof TaskRetryPolicySchema>;
+
+export const TaskVerifierGateSchema = z.object({
+  kind: z.enum(["headless", "pi"]),
+  commandOrPrompt: z.string().min(1),
+  maxFixCycles: z.number().int().min(0).max(3).optional(),
+});
+export type TaskVerifierGate = z.infer<typeof TaskVerifierGateSchema>;
+
 export const WorkerTaskSpecSchema = z.object({
   taskId: z.string().min(1),
   workerKind: WorkerKindSchema,
@@ -54,6 +93,10 @@ export const WorkerTaskSpecSchema = z.object({
   wakeMode: WaveWakeModeSchema.optional(),
   waveIndex: z.number().int().nonnegative().optional(),
   waveTotal: z.number().int().positive().optional(),
+  dependsOn: z.array(z.string().min(1)).optional(),
+  joinPolicy: TaskJoinPolicySchema.optional(),
+  retryPolicy: TaskRetryPolicySchema.optional(),
+  verifierGate: TaskVerifierGateSchema.optional(),
   metadata: z.record(z.unknown()).optional(),
 });
 export type WorkerTaskSpec = z.infer<typeof WorkerTaskSpecSchema>;

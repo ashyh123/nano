@@ -271,6 +271,135 @@ CREATE INDEX IF NOT EXISTS idx_telemetry_spans_trace_created
 
 CREATE INDEX IF NOT EXISTS idx_telemetry_spans_created_op
   ON telemetry_spans(created_at DESC, operation);
+
+CREATE TABLE IF NOT EXISTS l1_entities (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  normalized_name TEXT NOT NULL UNIQUE,
+  entity_type TEXT NOT NULL DEFAULT 'concept',
+  aliases_json TEXT NOT NULL DEFAULT '[]',
+  summary TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS l1_entities_fts USING fts5(
+  name,
+  aliases_json,
+  summary,
+  content='l1_entities',
+  content_rowid='rowid',
+  tokenize='unicode61'
+);
+
+CREATE TRIGGER IF NOT EXISTS l1_entities_ai AFTER INSERT ON l1_entities BEGIN
+  INSERT INTO l1_entities_fts(rowid, name, aliases_json, summary)
+  VALUES (new.rowid, new.name, new.aliases_json, COALESCE(new.summary, ''));
+END;
+
+CREATE TRIGGER IF NOT EXISTS l1_entities_ad AFTER DELETE ON l1_entities BEGIN
+  INSERT INTO l1_entities_fts(l1_entities_fts, rowid, name, aliases_json, summary)
+  VALUES ('delete', old.rowid, old.name, old.aliases_json, COALESCE(old.summary, ''));
+END;
+
+CREATE TRIGGER IF NOT EXISTS l1_entities_au AFTER UPDATE ON l1_entities BEGIN
+  INSERT INTO l1_entities_fts(l1_entities_fts, rowid, name, aliases_json, summary)
+  VALUES ('delete', old.rowid, old.name, old.aliases_json, COALESCE(old.summary, ''));
+  INSERT INTO l1_entities_fts(rowid, name, aliases_json, summary)
+  VALUES (new.rowid, new.name, new.aliases_json, COALESCE(new.summary, ''));
+END;
+
+CREATE TABLE IF NOT EXISTS l1_edges (
+  id TEXT PRIMARY KEY,
+  src_id TEXT NOT NULL REFERENCES l1_entities(id) ON DELETE CASCADE,
+  predicate TEXT NOT NULL,
+  dst_id TEXT NOT NULL REFERENCES l1_entities(id) ON DELETE CASCADE,
+  fact_text TEXT NOT NULL,
+  valid_from TEXT NOT NULL,
+  valid_to TEXT,
+  ingested_at TEXT NOT NULL,
+  superseded_by TEXT,
+  confidence REAL NOT NULL DEFAULT 1.0,
+  source_ref TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_l1_edges_src_valid ON l1_edges(src_id, valid_to);
+CREATE INDEX IF NOT EXISTS idx_l1_edges_dst_valid ON l1_edges(dst_id, valid_to);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS l1_edges_fts USING fts5(
+  predicate,
+  fact_text,
+  content='l1_edges',
+  content_rowid='rowid',
+  tokenize='unicode61'
+);
+
+CREATE TRIGGER IF NOT EXISTS l1_edges_ai AFTER INSERT ON l1_edges BEGIN
+  INSERT INTO l1_edges_fts(rowid, predicate, fact_text)
+  VALUES (new.rowid, new.predicate, new.fact_text);
+END;
+
+CREATE TRIGGER IF NOT EXISTS l1_edges_ad AFTER DELETE ON l1_edges BEGIN
+  INSERT INTO l1_edges_fts(l1_edges_fts, rowid, predicate, fact_text)
+  VALUES ('delete', old.rowid, old.predicate, old.fact_text);
+END;
+
+CREATE TRIGGER IF NOT EXISTS l1_edges_au AFTER UPDATE ON l1_edges BEGIN
+  INSERT INTO l1_edges_fts(l1_edges_fts, rowid, predicate, fact_text)
+  VALUES ('delete', old.rowid, old.predicate, old.fact_text);
+  INSERT INTO l1_edges_fts(rowid, predicate, fact_text)
+  VALUES (new.rowid, new.predicate, new.fact_text);
+END;
+
+CREATE TABLE IF NOT EXISTS eval_cases (
+  id TEXT PRIMARY KEY,
+  category TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'candidate',
+  signal_type TEXT NOT NULL,
+  source_session_id TEXT,
+  source_trace_id TEXT,
+  input TEXT NOT NULL,
+  expected TEXT,
+  anti_pattern TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_eval_cases_status_cat
+  ON eval_cases(status, category, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS eval_runs (
+  id TEXT PRIMARY KEY,
+  l1_recall_at_5 REAL NOT NULL,
+  total INTEGER NOT NULL,
+  passed INTEGER NOT NULL,
+  details_json TEXT,
+  created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_eval_runs_created ON eval_runs(created_at DESC);
+
+CREATE TABLE IF NOT EXISTS pa_digest_queue (
+  id TEXT PRIMARY KEY,
+  source TEXT NOT NULL,
+  title TEXT NOT NULL,
+  body TEXT NOT NULL,
+  urgency TEXT NOT NULL DEFAULT 'normal',
+  score REAL NOT NULL DEFAULT 0,
+  meta_json TEXT,
+  status TEXT NOT NULL DEFAULT 'pending',
+  created_at TEXT NOT NULL,
+  delivered_at TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_pa_digest_queue_status_score
+  ON pa_digest_queue(status, score DESC, created_at ASC);
+
+CREATE TABLE IF NOT EXISTS pa_attention_weights (
+  source TEXT PRIMARY KEY,
+  weight REAL NOT NULL,
+  updated_at TEXT NOT NULL
+);
 `;
 
 const L1_VEC_TABLE_SQL = `

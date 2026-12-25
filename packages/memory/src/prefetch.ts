@@ -6,6 +6,7 @@ import {
   TopicEntrySchema,
 } from "@pa/protocol";
 import { sanitizeFtsQuery } from "./db.js";
+import type { L1ContextGraph } from "./l1-graph.js";
 import {
   computeHalfLifeDecay,
   type L1RightBrain,
@@ -24,6 +25,7 @@ export interface PredictivePrefetcherOptions {
   maxTopics?: number;
   maxSlots?: number;
   maxNarratives?: number;
+  maxGraphEdges?: number;
 }
 
 export interface PrefetchInput {
@@ -164,16 +166,19 @@ export class PredictivePrefetcher {
   private readonly maxTopics: number;
   private readonly maxSlots: number;
   private readonly maxNarratives: number;
+  private readonly maxGraphEdges: number;
 
   constructor(
     private readonly l1: L1RightBrain,
     options?: PredictivePrefetcherOptions,
+    private readonly graph?: L1ContextGraph,
   ) {
     this.maxBytes = options?.maxBytes ?? PREFETCH_MAX_BYTES;
     this.budgetMs = options?.budgetMs ?? PREFETCH_SOFT_BUDGET_MS;
     this.maxTopics = options?.maxTopics ?? 5;
     this.maxSlots = options?.maxSlots ?? 6;
     this.maxNarratives = options?.maxNarratives ?? 4;
+    this.maxGraphEdges = options?.maxGraphEdges ?? 3;
   }
 
   prefetch(input: PrefetchInput): PrefetchResult {
@@ -371,6 +376,30 @@ export class PredictivePrefetcher {
       // No searchable FTS tokens
     } else if (!budgetExceeded) {
       budgetExceeded = true;
+    }
+
+    // 4. L1 Context Graph 2-hop PPR lookup (non-fatal, strictly within remaining budget)
+    if (this.graph && !budgetExceeded && !isOverBudget()) {
+      try {
+        const graphHits = this.graph.searchPpr(userMessage, { limit: this.maxGraphEdges });
+        for (const hit of graphHits) {
+          if (isOverBudget()) {
+            budgetExceeded = true;
+            break;
+          }
+          const normalizedFact = normalizeWhitespace(hit.edge.factText);
+          if (normalizedPinned && normalizedFact && normalizedPinned.includes(normalizedFact)) {
+            skippedDuplicates += 1;
+            continue;
+          }
+          const line = formatSafeLine(`- [graph] ${hit.edge.factText}`, 260);
+          if (!tryAppend(line, hit.provenance)) {
+            break;
+          }
+        }
+      } catch {
+        // Non-fatal: graph lookup failures must not break turn prefetch.
+      }
     }
 
     const elapsedMs = performance.now() - startMs;
