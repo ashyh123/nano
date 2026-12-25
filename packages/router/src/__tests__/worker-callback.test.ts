@@ -485,16 +485,14 @@ describe("ThinRouter.handleWorkerCompletion", () => {
     expect(record?.outcome).toBe("failed");
   });
 
-  it("switches active tools on reused PiRouterModelBackend session and restores them afterward", async () => {
-    let activeTools = ["memory_recall", "dispatch_worker", "message_worker", "dream_status"];
+  it("keeps active tools frozen on reused PiRouterModelBackend session across turns to preserve KV cache", async () => {
+    const activeTools = ["memory_recall", "dispatch_worker", "message_worker", "dream_status"];
+    const setActiveToolsByName = vi.fn();
     const calls: string[] = [];
 
     const fakeSession = {
       getActiveToolNames: () => [...activeTools],
-      setActiveToolsByName: (names: string[]) => {
-        activeTools = [...names];
-        calls.push(`set:${names.join(",")}`);
-      },
+      setActiveToolsByName,
       prompt: async () => {
         calls.push(`prompt:${activeTools.join(",")}`);
       },
@@ -515,23 +513,21 @@ describe("ThinRouter.handleWorkerCompletion", () => {
 
     const resp = await backend.runTurn(makeCtx(["memory_recall", "dream_status"]));
     expect(resp.text).toBe("synthesized");
+    expect(setActiveToolsByName).not.toHaveBeenCalled();
     expect(activeTools).toEqual([
       "memory_recall",
       "dispatch_worker",
       "message_worker",
       "dream_status",
     ]);
-    expect(calls).toEqual([
-      "set:memory_recall,dream_status",
-      "prompt:memory_recall,dream_status",
-      "set:memory_recall,dispatch_worker,message_worker,dream_status",
-    ]);
+    expect(calls).toEqual(["prompt:memory_recall,dispatch_worker,message_worker,dream_status"]);
 
-    // Verify restoration even when prompt throws
+    // Verify tool list remains frozen even when prompt throws
     fakeSession.prompt = async () => {
       throw new Error("prompt failed");
     };
     await expect(backend.runTurn(makeCtx(["memory_recall"]))).rejects.toThrow("prompt failed");
+    expect(setActiveToolsByName).not.toHaveBeenCalled();
     expect(activeTools).toEqual([
       "memory_recall",
       "dispatch_worker",
@@ -608,7 +604,8 @@ describe("ThinRouter.handleWorkerCompletion", () => {
       },
     ]);
 
-    expect(withRouterTelemetry?.cards[0]?.telemetry).toEqual(routerTelemetry);
+    expect(withRouterTelemetry?.cards[0]?.telemetry).toMatchObject(routerTelemetry);
+    expect(withRouterTelemetry?.cards[0]?.telemetry?.promptPrefixSha256).toMatch(/^[0-9a-f]{64}$/);
     expect(withRouterTelemetry?.cards[0]?.images).toBeUndefined();
   });
 

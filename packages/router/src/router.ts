@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import type { ThinkingLevel } from "@mariozechner/pi-agent-core";
 import { type Api, type ImageContent, type Model, Type } from "@mariozechner/pi-ai";
 import {
@@ -21,6 +21,7 @@ import {
   type CompactionRecapInput,
   type DreamDiffSummary,
   type L0CoreResult,
+  type L3Session,
   type MemoryStore,
   MemoryWriteBoundError,
   type RecordCompactionResult,
@@ -52,6 +53,8 @@ import {
   type RouteType,
   type SocketEvent,
   type SystemPromptBudgetReport,
+  type TelemetryOperation,
+  type TelemetrySpanStatus,
   type TelemetrySummary,
   type WaveStatus,
   type WaveWakeMode,
@@ -69,6 +72,7 @@ import {
   type TaskSupervisor,
 } from "@pa/supervisor";
 import {
+  computeUsageCostUsd,
   createSessionTelemetryCollector,
   DEFAULT_GOOGLE_HELIUM_MODEL_ID,
   GOOGLE_GEMINI_HELIUM_MODEL,
@@ -445,9 +449,10 @@ export interface RouterTurnContext {
   zoneB?: RenderDreamedZoneBResult;
   tools: ToolDefinition[];
   /**
-   * Optional full toolset registered on initial `AgentSession` creation so
-   * per-turn tool restriction (e.g. `worker_callback`) can switch active tools
-   * via `setActiveToolsByName` and restore the full set afterward.
+   * Optional full toolset registered once on initial `AgentSession` creation.
+   * The session keeps this tool schema list frozen across user and worker callback
+   * turns to preserve KV-cache stability; disallowed tools during worker callbacks
+   * are enforced inside each tool's `execute()` handler.
    */
   registeredTools?: ToolDefinition[];
   memory: MemoryStore;
@@ -460,6 +465,8 @@ export interface RouterModelResponse {
   dispatchedTaskIds?: string[];
   /** Structured 口径/基线 fields filled by the reporting LLM. */
   completionReport?: CompletionReport;
+  /** Model provider reported by the underlying AgentSession (e.g. "google", "deepseek"). */
+  provider?: string;
   /** Per-turn telemetry collected from the underlying AgentSession. */
   telemetry?: TelemetrySummary;
 }
@@ -522,6 +529,10 @@ export interface ThinRouterOptions {
     epoch?: number;
   }) => void;
   calmGuard?: CalmGuard;
+  /** Optional daily USD spend cap passed to default CalmGuard (falls back to PA_DAILY_BUDGET_USD). */
+  dailyBudgetUsd?: number;
+  /** Optional per-turn tool call cap passed to default CalmGuard (falls back to PA_MAX_TOOL_CALLS_PER_TURN or 20). */
+  maxToolCallsPerTurn?: number;
   maxOnlineWritesPerTurn?: number;
   sessionId?: string;
   channel?: string;
@@ -710,6 +721,8 @@ export interface PiRouterModelBackendOptions {
   sessionDir?: string;
   persistSession?: boolean;
   memory?: MemoryStore;
+  /** Stable router session key used to scope L2 compaction recaps. */
+  sessionKey?: string;
   onCompactionComplete?: (result: RecordCompactionResult) => void;
 }
 
@@ -779,6 +792,7 @@ export class PiRouterModelBackend implements RouterModelBackend {
   private readonly persistSession: boolean;
   private readonly memory?: MemoryStore;
   private readonly onCompactionComplete?: (result: RecordCompactionResult) => void;
+  private sessionKey?: string;
   private activeSession?: AgentSession;
   private primaryModel?: Model<Api>;
   private fallbackModels: Model<Api>[] = [];
@@ -796,7 +810,15 @@ export class PiRouterModelBackend implements RouterModelBackend {
     this.sessionDir = options.sessionDir;
     this.persistSession = options.persistSession ?? Boolean(options.sessionDir);
     this.memory = options.memory;
+    this.sessionKey = options.sessionKey;
     this.onCompactionComplete = options.onCompactionComplete;
+  }
+
+  /**
+   * Updates the stable router session key used when saving L2 compaction recaps.
+   */
+  setSessionKey(sessionKey: string): void {
+    this.sessionKey = sessionKey;
   }
 
   private createSessionManager(): SessionManager {
@@ -864,7 +886,12 @@ export class PiRouterModelBackend implements RouterModelBackend {
     const memoryStore = this.memory ?? ctx.memory;
     // Capture Zone A + Zone B ONCE per session for KV-cache stability
     this.pinnedL0 = ctx.l0 ?? memoryStore.l0;
-    this.pinnedZoneB = ctx.zoneB ?? memoryStore.renderZoneB();
+    this.pinnedZoneB =
+      ctx.zoneB ??
+      memoryStore.renderZoneB(
+        undefined,
+        this.sessionKey ? { sessionId: this.sessionKey } : undefined,
+      );
 
     const routerExtension: ExtensionFactory = (pi) => {
       pi.on("before_agent_start", () => {
@@ -887,6 +914,7 @@ export class PiRouterModelBackend implements RouterModelBackend {
           const entries = this.pendingBranchEntries;
           const result = memoryStore.l2.recordCompaction({
             sessionId,
+            sessionKey: this.sessionKey ?? sessionId,
             channel: "router",
             transcriptJsonl: serializeSessionEntries(entries),
             recap: buildAutoCompactionRecap(entries, event.compactionEntry.summary, sessionId),
@@ -925,15 +953,9 @@ export class PiRouterModelBackend implements RouterModelBackend {
 
   async runTurn(ctx: RouterTurnContext): Promise<RouterModelResponse> {
     const session = await this.ensureSession(ctx);
-    const previousActiveTools = session.getActiveToolNames();
-    const desiredToolNames = ctx.tools.map((t) => t.name);
-    const needsToolSwitch =
-      desiredToolNames.length !== previousActiveTools.length ||
-      desiredToolNames.some((name, idx) => name !== previousActiveTools[idx]);
-
-    if (needsToolSwitch) {
-      session.setActiveToolsByName(desiredToolNames);
-    }
+    // Keep the registered tool schema list 100% frozen across user and worker callback
+    // turns to avoid busting the prompt KV cache via `setActiveToolsByName`.
+    // Worker callback tool restrictions are enforced inside tool `execute()` handlers.
     const startedAt = Date.now();
     const collector = createSessionTelemetryCollector(session);
     try {
@@ -1014,16 +1036,18 @@ export class PiRouterModelBackend implements RouterModelBackend {
       const text = session.getLastAssistantText() ?? "";
       const completionReport = extractCompletionReportFromText(text);
       const telemetry = collector.finish(startedAt);
+      const provider =
+        (typeof session.model?.provider === "string" && session.model.provider.trim().length > 0
+          ? session.model.provider.trim()
+          : undefined) ?? this.primaryModel?.provider;
       return {
         text,
         ...(completionReport ? { completionReport } : {}),
+        ...(provider ? { provider } : {}),
         telemetry,
       };
     } finally {
       collector.dispose();
-      if (needsToolSwitch) {
-        session.setActiveToolsByName(previousActiveTools);
-      }
     }
   }
 
@@ -1057,6 +1081,7 @@ export class PiRouterModelBackend implements RouterModelBackend {
       if (this.memory) {
         const record = this.memory.l2.recordCompaction({
           sessionId,
+          sessionKey: this.sessionKey ?? sessionId,
           channel: "router",
           transcriptJsonl: serializeSessionEntries(entries),
           recap: buildAutoCompactionRecap(entries, compactionResult.summary, sessionId),
@@ -1085,7 +1110,10 @@ export class PiRouterModelBackend implements RouterModelBackend {
   }
 }
 
-function makeToolTextResult<TDetails = unknown>(
+export const LEDGER_SEARCH_SNIPPET_MAX_CHARS = 200;
+export const LEDGER_DRILLDOWN_MAX_BYTES = 4_096;
+
+function makeCompactToolJsonResult<TDetails = unknown>(
   data: unknown,
   details?: TDetails,
 ): { content: Array<{ type: "text"; text: string }>; details: TDetails } {
@@ -1093,20 +1121,116 @@ function makeToolTextResult<TDetails = unknown>(
     content: [
       {
         type: "text",
-        text: typeof data === "string" ? data : JSON.stringify(data, null, 2),
+        text: typeof data === "string" ? data : JSON.stringify(data),
       },
     ],
     details: (details ?? data) as TDetails,
   };
 }
 
-function makeCompactToolJsonResult<TDetails = unknown>(
-  data: TDetails,
-): { content: Array<{ type: "text"; text: string }>; details: TDetails } {
-  return {
-    content: [{ type: "text", text: JSON.stringify(data) }],
-    details: data,
-  };
+function buildLedgerSessionSnippet(
+  summary: string | null,
+  transcriptJsonl: string,
+  maxChars: number = LEDGER_SEARCH_SNIPPET_MAX_CHARS,
+): string {
+  const source = (summary?.trim() || transcriptJsonl.replace(/\s+/g, " ").trim()) ?? "";
+  if (source.length <= maxChars) {
+    return source;
+  }
+  return `${source.slice(0, Math.max(0, maxChars - 1))}…`;
+}
+
+function sliceUtf8ToBytes(value: string, maxBytes: number): string {
+  if (maxBytes <= 0 || value.length === 0) {
+    return "";
+  }
+  if (Buffer.byteLength(value, "utf8") <= maxBytes) {
+    return value;
+  }
+  let lo = 0;
+  let hi = value.length;
+  while (lo < hi) {
+    const mid = Math.ceil((lo + hi) / 2);
+    const slice = value.slice(0, mid);
+    if (Buffer.byteLength(slice, "utf8") <= maxBytes) {
+      lo = mid;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  let out = value.slice(0, lo);
+  // Avoid leaving a dangling high surrogate at the cut boundary
+  if (out.length > 0) {
+    const lastCode = out.charCodeAt(out.length - 1);
+    if (lastCode >= 0xd800 && lastCode <= 0xdbff) {
+      out = out.slice(0, -1);
+    }
+  }
+  return out;
+}
+
+function capLedgerDrilldownPayload(
+  session: L3Session | null,
+  maxBytes: number = LEDGER_DRILLDOWN_MAX_BYTES,
+):
+  | L3Session
+  | {
+      id: string;
+      channel: string | null;
+      summary: string | null;
+      transcriptJsonl: string;
+      createdAt: string;
+      truncated: true;
+      originalTranscriptBytes: number;
+    }
+  | null {
+  if (!session) {
+    return null;
+  }
+  if (Buffer.byteLength(JSON.stringify(session), "utf8") <= maxBytes) {
+    return session;
+  }
+
+  const originalTranscriptBytes = Buffer.byteLength(session.transcriptJsonl, "utf8");
+  const marker = "\n...[truncated to 4KB]";
+  const build = (transcriptSlice: string, summary: string | null) => ({
+    id: session.id,
+    channel: session.channel,
+    summary,
+    transcriptJsonl: `${transcriptSlice}${marker}`,
+    createdAt: session.createdAt,
+    truncated: true as const,
+    originalTranscriptBytes,
+  });
+
+  const safeSummary =
+    session.summary &&
+    Buffer.byteLength(JSON.stringify(build("", session.summary)), "utf8") > maxBytes
+      ? `${sliceUtf8ToBytes(session.summary, 256)}…`
+      : session.summary;
+
+  const overheadBytes = Buffer.byteLength(JSON.stringify(build("", safeSummary)), "utf8");
+  const availableBytes = Math.max(0, maxBytes - overheadBytes);
+  let lo = 0;
+  let hi = session.transcriptJsonl.length;
+  while (lo < hi) {
+    const mid = Math.ceil((lo + hi) / 2);
+    const candidate = session.transcriptJsonl.slice(0, mid);
+    if (Buffer.byteLength(JSON.stringify(build(candidate, safeSummary)), "utf8") <= maxBytes) {
+      lo = mid;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  // If availableBytes was too tight, ensure valid surrogate cut
+  let sliced = availableBytes > 0 ? session.transcriptJsonl.slice(0, lo) : "";
+  if (sliced.length > 0) {
+    const lastCode = sliced.charCodeAt(sliced.length - 1);
+    if (lastCode >= 0xd800 && lastCode <= 0xdbff) {
+      sliced = sliced.slice(0, -1);
+    }
+  }
+  return build(sliced, safeSummary);
 }
 
 function buildWorktreePendingMergeActions(taskId: string): CardAction[] {
@@ -2528,7 +2652,10 @@ export class ThinRouter {
   private activeTurnCount = 0;
   private turnQueue: Promise<unknown> = Promise.resolve();
   private turnUsedMemoryRecall = false;
+  private turnToolCalls = 0;
   private inWorkerCallback = false;
+  private cachedPromptPrefixKey?: string;
+  private cachedPromptPrefixSha256?: string;
   private readonly turnProvenance: MemoryProvenance[] = [];
   private readonly turnDispatchedTaskIds: string[] = [];
   private readonly turnDispatchedGoals = new Map<string, string>();
@@ -2554,7 +2681,14 @@ export class ThinRouter {
     this.memory = options.memory;
     this.supervisor = options.supervisor;
     this.reminders = options.reminders;
-    this.calm = options.calmGuard ?? new CalmGuard();
+    this.calm =
+      options.calmGuard ??
+      new CalmGuard({
+        ...(options.dailyBudgetUsd !== undefined ? { dailyBudgetUsd: options.dailyBudgetUsd } : {}),
+        ...(options.maxToolCallsPerTurn !== undefined
+          ? { maxToolCallsPerTurn: options.maxToolCallsPerTurn }
+          : {}),
+      });
     this.l0Snapshot = options.memory.l0;
     this.onCard = options.onCard;
     this.onActivity = options.onActivity;
@@ -2576,6 +2710,7 @@ export class ThinRouter {
         sessionDir: options.sessionDir,
         persistSession: options.persistSession,
         memory: options.memory,
+        sessionKey: this.sessionId,
         onCompactionComplete: (compaction) => {
           this.emitCompactionCard(compaction);
         },
@@ -2634,8 +2769,13 @@ export class ThinRouter {
     }
     this.asyncDeliveryEpoch += 1;
     this.sessionId = `router-${randomUUID().slice(0, 8)}`;
+    if (this.backend instanceof PiRouterModelBackend) {
+      this.backend.setSessionKey(this.sessionId);
+    }
     this.pinnedZoneB = this.memory.renderZoneB(undefined, { sessionId: this.sessionId });
     this.pendingMemoryRefresh = false;
+    this.cachedPromptPrefixKey = undefined;
+    this.cachedPromptPrefixSha256 = undefined;
   }
 
   hasPendingMemoryRefresh(): boolean {
@@ -2871,6 +3011,68 @@ export class ThinRouter {
     return this.assembleBudgetedSystemPrompt(extraContext).assembled.report;
   }
 
+  private getPromptPrefixSha256(systemPrompt: string): string {
+    if (this.cachedPromptPrefixKey === systemPrompt && this.cachedPromptPrefixSha256) {
+      return this.cachedPromptPrefixSha256;
+    }
+    const sha = createHash("sha256").update(systemPrompt, "utf8").digest("hex");
+    this.cachedPromptPrefixKey = systemPrompt;
+    this.cachedPromptPrefixSha256 = sha;
+    return sha;
+  }
+
+  private recordTurnTelemetrySpan(input: {
+    traceId: string;
+    operation: TelemetryOperation;
+    status: TelemetrySpanStatus;
+    latencyMs: number;
+    promptPrefixSha256: string;
+    provider?: string;
+    telemetry?: TelemetrySummary;
+    createdAt: string;
+    meta?: Record<string, unknown>;
+  }): void {
+    try {
+      const t = input.telemetry;
+      const inputTokens = t?.inputTokens ?? 0;
+      const outputTokens = t?.outputTokens ?? 0;
+      const cacheReadTokens = t?.cacheReadTokens ?? 0;
+      const cacheWriteTokens = t?.cacheWriteTokens ?? 0;
+      const thinkingTokens = t?.thinkingTokens ?? 0;
+      const costUsd =
+        t?.costUsd ??
+        computeUsageCostUsd(t?.model, {
+          inputTokens,
+          outputTokens,
+          cacheReadTokens,
+          cacheWriteTokens,
+          thinkingTokens,
+        }) ??
+        0;
+      this.memory.telemetry.recordSpan({
+        spanId: randomUUID(),
+        traceId: input.traceId,
+        operation: input.operation,
+        ...(input.provider ? { provider: input.provider } : {}),
+        ...(t?.model ? { model: t.model } : {}),
+        ...(t?.thinkingLevel ? { thinkingLevel: t.thinkingLevel } : {}),
+        inputTokens,
+        outputTokens,
+        cacheReadTokens,
+        cacheWriteTokens,
+        thinkingTokens,
+        costUsd,
+        latencyMs: t?.durationMs ?? input.latencyMs,
+        promptPrefixSha256: input.promptPrefixSha256,
+        status: input.status,
+        ...(input.meta ? { metaJson: JSON.stringify(input.meta) } : {}),
+        createdAt: input.createdAt,
+      });
+    } catch (err) {
+      console.warn(`[router] Failed to persist telemetry span: ${formatSafeErrorReason(err)}`);
+    }
+  }
+
   /**
    * Creates the lean Router toolset registered with Pi `createAgentSession`.
    */
@@ -2891,12 +3093,20 @@ export class ThinRouter {
           slotPrefix: params.slotPrefix,
         });
         this.turnProvenance.push(...result.provenance);
-        return makeToolTextResult({
-          slots: result.slots,
-          topics: result.topics,
-          narratives: result.narratives,
-          provenance: result.provenance,
-        });
+        // Keep provenance in `details` for card rendering while omitting duplicate array from LLM text.
+        return makeCompactToolJsonResult(
+          {
+            slots: result.slots,
+            topics: result.topics,
+            narratives: result.narratives,
+          },
+          {
+            slots: result.slots,
+            topics: result.topics,
+            narratives: result.narratives,
+            provenance: result.provenance,
+          },
+        );
       },
     });
 
@@ -2921,20 +3131,20 @@ export class ThinRouter {
             params.key.length === 0 ||
             typeof params.value !== "string"
           ) {
-            return makeToolTextResult({
+            return makeCompactToolJsonResult({
               error: "INVALID_PARAMS",
               message: "kind='slot' requires key and value",
             });
           }
         } else if (params.kind === "narrative") {
           if (typeof params.content !== "string" || params.content.length === 0) {
-            return makeToolTextResult({
+            return makeCompactToolJsonResult({
               error: "INVALID_PARAMS",
               message: "kind='narrative' requires content",
             });
           }
         } else {
-          return makeToolTextResult({
+          return makeCompactToolJsonResult({
             error: "INVALID_PARAMS",
             message: "kind must be 'slot' or 'narrative'",
           });
@@ -2967,7 +3177,7 @@ export class ThinRouter {
                 timestamp: slot.updatedAt,
               }),
             );
-            return makeToolTextResult(slot);
+            return makeCompactToolJsonResult(slot);
           }
           const result = await this.memory.l1.appendNarrativeSmart(
             params.content as string,
@@ -2983,7 +3193,7 @@ export class ThinRouter {
               timestamp: result.entry.createdAt,
             }),
           );
-          return makeToolTextResult({
+          return makeCompactToolJsonResult({
             ...result.entry,
             action: result.action,
             ...(result.mergedFromId ? { mergedFromId: result.mergedFromId } : {}),
@@ -3004,7 +3214,7 @@ export class ThinRouter {
               maxBytes: err.maxBytes,
               remainingWritesThisTurn: this.writeBudgetTracker.remaining(),
             };
-            return makeToolTextResult(payload);
+            return makeCompactToolJsonResult(payload);
           }
           throw err;
         }
@@ -3021,7 +3231,7 @@ export class ThinRouter {
         const status = this.memory.dream.getStatus();
         const latestDiff = this.memory.dream.getLatestDiff();
         const pendingL0Proposals = this.memory.dream.listPendingL0Proposals();
-        return makeToolTextResult({
+        return makeCompactToolJsonResult({
           status,
           latestDiff,
           pendingL0Proposals,
@@ -3041,7 +3251,7 @@ export class ThinRouter {
       execute: async (_toolCallId, params) => {
         const result = await this.memory.obelisk.search(params.query, params.limit);
         this.turnProvenance.push(...result.provenance);
-        return makeToolTextResult(result);
+        return makeCompactToolJsonResult(result);
       },
     });
 
@@ -3068,11 +3278,18 @@ export class ThinRouter {
               }),
             );
           }
-          return makeToolTextResult(sessions);
+          const compactSessions = sessions.map((s) => ({
+            id: s.id,
+            channel: s.channel,
+            summary: s.summary,
+            snippet: buildLedgerSessionSnippet(s.summary, s.transcriptJsonl),
+            createdAt: s.createdAt,
+          }));
+          return makeCompactToolJsonResult(compactSessions);
         }
         if (params.action === "drilldown") {
           if (typeof params.sessionId !== "string" || params.sessionId.length === 0) {
-            return makeToolTextResult({
+            return makeCompactToolJsonResult({
               error: "INVALID_PARAMS",
               message: "action='drilldown' requires sessionId",
             });
@@ -3088,9 +3305,9 @@ export class ThinRouter {
               }),
             );
           }
-          return makeToolTextResult(session);
+          return makeCompactToolJsonResult(capLedgerDrilldownPayload(session));
         }
-        return makeToolTextResult({
+        return makeCompactToolJsonResult({
           error: "INVALID_PARAMS",
           message: "action must be 'search' or 'drilldown'",
         });
@@ -3120,7 +3337,7 @@ export class ThinRouter {
           inTurn: true,
         });
         if (!safety.ok) {
-          return makeToolTextResult(
+          return makeCompactToolJsonResult(
             safety.error === "SELF_TERMINATION_BLOCKED"
               ? {
                   error: safety.error,
@@ -3181,7 +3398,7 @@ export class ThinRouter {
         this.onTaskDispatched?.(record, dispatchedSpec, this.asyncDeliveryEpoch);
         this.turnDispatchedTaskIds.push(record.taskId);
         this.turnDispatchedGoals.set(record.taskId, spec.goal);
-        return makeToolTextResult({
+        return makeCompactToolJsonResult({
           ...record,
           nextStep:
             "Task dispatched asynchronously. End this turn now and reply to the user. Do NOT call inspect_worker to wait — completion is pushed automatically.",
@@ -3215,7 +3432,7 @@ export class ThinRouter {
           },
           { inTurn: true },
         );
-        return makeToolTextResult({
+        return makeCompactToolJsonResult({
           ...(result.waveId ? { waveId: result.waveId } : {}),
           wakeMode: result.wakeMode,
           taskIds: result.taskIds,
@@ -3269,7 +3486,7 @@ export class ThinRouter {
           reason: `resume_blocked_task:${taskId}`,
           outcome: "completed",
         });
-        return makeToolTextResult(task ?? { taskId, resumed: true });
+        return makeCompactToolJsonResult(task ?? { taskId, resumed: true });
       },
     });
 
@@ -3292,7 +3509,7 @@ export class ThinRouter {
           params.text,
           params.mode ?? "steer",
         );
-        return makeToolTextResult(message);
+        return makeCompactToolJsonResult(message);
       },
     });
 
@@ -3325,7 +3542,7 @@ export class ThinRouter {
 
         // Layer 1: second identical inspect_worker call for the same taskId/query within one turn.
         if (prior && prior.lastTurn === this.turnCounter) {
-          return makeToolTextResult({
+          return makeCompactToolJsonResult({
             taskId,
             throttled: true,
             reason: "already_inspected_this_turn",
@@ -3340,7 +3557,7 @@ export class ThinRouter {
           const currentCount =
             turnTracker && turnTracker.turn === this.turnCounter ? turnTracker.count : 0;
           if (currentCount >= 3) {
-            return makeToolTextResult({
+            return makeCompactToolJsonResult({
               taskId,
               throttled: true,
               reason: "drilldown_turn_limit",
@@ -3352,7 +3569,7 @@ export class ThinRouter {
 
         // Layer 2: cooldown window (< 30s since last identical inspection).
         if (prior && now - prior.lastAt < INSPECT_COOLDOWN_MS) {
-          return makeToolTextResult({
+          return makeCompactToolJsonResult({
             taskId,
             throttled: true,
             reason: "cooldown",
@@ -3379,7 +3596,7 @@ export class ThinRouter {
             lastAt: now,
             lastFingerprint: fingerprint,
           });
-          return makeToolTextResult({
+          return makeCompactToolJsonResult({
             taskId: snapshot.taskId,
             status: snapshot.status,
             unchanged: true,
@@ -3396,7 +3613,7 @@ export class ThinRouter {
           lastAt: now,
           lastFingerprint: fingerprint,
         });
-        return makeToolTextResult(snapshot);
+        return makeCompactToolJsonResult(snapshot);
       },
     });
 
@@ -3416,7 +3633,7 @@ export class ThinRouter {
       }),
       execute: async (_toolCallId, params) => {
         if (this.inWorkerCallback && params.action !== "list") {
-          return makeToolTextResult({
+          return makeCompactToolJsonResult({
             error: "CALLBACK_READ_ONLY",
             message: "Only action='list' is allowed during worker callbacks",
           });
@@ -3444,7 +3661,7 @@ export class ThinRouter {
         }
         if (params.action === "merge" || params.action === "discard") {
           if (typeof params.taskId !== "string" || params.taskId.trim().length === 0) {
-            return makeToolTextResult({
+            return makeCompactToolJsonResult({
               error: "INVALID_PARAMS",
               message: `action='${params.action}' requires taskId`,
             });
@@ -3455,14 +3672,14 @@ export class ThinRouter {
               ...(params.strategy !== undefined ? { strategy: params.strategy } : {}),
               ...(params.cleanup !== undefined ? { cleanup: params.cleanup } : {}),
             });
-            return makeToolTextResult(result);
+            return makeCompactToolJsonResult(result);
           }
           const result = await this.supervisor.discardWorktree(taskId, {
             ...(params.force !== undefined ? { force: params.force } : {}),
           });
-          return makeToolTextResult(result);
+          return makeCompactToolJsonResult(result);
         }
-        return makeToolTextResult({
+        return makeCompactToolJsonResult({
           error: "INVALID_PARAMS",
           message: "action must be 'list', 'merge', or 'discard'",
         });
@@ -3521,7 +3738,7 @@ export class ThinRouter {
               typeof params.message !== "string" ||
               params.message.length === 0
             ) {
-              return makeToolTextResult({
+              return makeCompactToolJsonResult({
                 error: "INVALID_PARAMS",
                 message: "action='schedule' requires when and message",
               });
@@ -3539,36 +3756,36 @@ export class ThinRouter {
                 ...(params.syncFeishu !== undefined ? { syncFeishu: params.syncFeishu } : {}),
                 ...(params.sound !== undefined ? { sound: params.sound } : {}),
               });
-              return makeToolTextResult(reminder);
+              return makeCompactToolJsonResult(reminder);
             } catch (err) {
-              return makeToolTextResult({
+              return makeCompactToolJsonResult({
                 error: "REMINDER_ERROR",
                 message: err instanceof Error ? err.message : String(err),
               });
             }
           }
           if (params.action === "list") {
-            return makeToolTextResult({
+            return makeCompactToolJsonResult({
               reminders: reminders.listReminders({ includeDisabled: params.includeDisabled }),
             });
           }
           if (params.action === "cancel") {
             if (typeof params.idOrName !== "string" || params.idOrName.trim().length === 0) {
-              return makeToolTextResult({
+              return makeCompactToolJsonResult({
                 error: "INVALID_PARAMS",
                 message: "action='cancel' requires idOrName",
               });
             }
             const reminder = reminders.cancelReminder(params.idOrName);
             if (!reminder) {
-              return makeToolTextResult({
+              return makeCompactToolJsonResult({
                 cancelled: false,
                 error: `Reminder not found: ${params.idOrName}`,
               });
             }
-            return makeToolTextResult({ cancelled: true, reminder });
+            return makeCompactToolJsonResult({ cancelled: true, reminder });
           }
-          return makeToolTextResult({
+          return makeCompactToolJsonResult({
             error: "INVALID_PARAMS",
             message: "action must be 'schedule', 'list', or 'cancel'",
           });
@@ -3768,13 +3985,36 @@ export class ThinRouter {
           };
 
           const result = await runPtcCode(params.code, bindings, this.ptcOptions);
-          return makeToolTextResult(result);
+          return makeCompactToolJsonResult(result);
         },
       });
       tools.push(runCodeTool);
     }
 
-    return tools;
+    const allowedCallbackTools = [...WORKER_CALLBACK_TOOL_NAMES];
+    return tools.map((tool) => {
+      const originalExecute = tool.execute;
+      return {
+        ...tool,
+        execute: async (...args: Parameters<ToolDefinition["execute"]>) => {
+          if (this.inWorkerCallback && !WORKER_CALLBACK_TOOL_NAMES.has(tool.name)) {
+            return makeCompactToolJsonResult({
+              error: "tool_disabled_during_worker_callback",
+              allowedTools: allowedCallbackTools,
+            });
+          }
+          const limitCheck = this.calm.checkToolCallLimit(this.turnToolCalls + 1);
+          if (limitCheck.exceeded) {
+            return makeCompactToolJsonResult({
+              error: "max_tool_calls_per_turn_exceeded",
+              limit: limitCheck.limit,
+            });
+          }
+          this.turnToolCalls += 1;
+          return originalExecute.apply(tool, args);
+        },
+      };
+    });
   }
 
   private consumePendingWorkerUpdates(taskIds: readonly string[]): void {
@@ -3919,6 +4159,7 @@ export class ThinRouter {
     this.refreshMemorySnapshotIfIdle();
     this.writeBudgetTracker.resetTurn();
     this.turnUsedMemoryRecall = false;
+    this.turnToolCalls = 0;
     this.turnProvenance.length = 0;
     this.turnDispatchedTaskIds.length = 0;
     this.turnDispatchedGoals.clear();
@@ -3927,9 +4168,16 @@ export class ThinRouter {
     this.turnCounter += 1;
 
     const startedAt = Date.now();
+    const traceId =
+      isWorkerCallback && options?.primaryTaskId ? `task-${options.primaryTaskId}` : randomUUID();
+    const operation: TelemetryOperation =
+      this.channel === "heartbeat" || this.sessionId.startsWith("heartbeat")
+        ? "heartbeat"
+        : "router_turn";
     const systemPromptPrefix = this.buildSystemPromptPrefix();
     const { assembled, zoneB } = this.assembleBudgetedSystemPrompt();
     const systemPrompt = assembled.text;
+    const promptPrefixSha256 = this.getPromptPrefixSha256(systemPrompt);
     const allTools = this.createRouterTools();
     const tools = isWorkerCallback
       ? allTools.filter((tool) => WORKER_CALLBACK_TOOL_NAMES.has(tool.name))
@@ -3950,6 +4198,54 @@ export class ThinRouter {
         ...drainedUpdates.map((u) => `- ${u.taskId} [${u.workerKind}] ${u.outcome}: ${u.summary}`),
       );
     }
+
+    // Zero-cache-break daily budget check (non-callback turns only)
+    let budgetBlocked = false;
+    if (!isWorkerCallback) {
+      try {
+        const todaySpendUsd = this.memory.telemetry.getTodaySpendUsd();
+        const budget = this.calm.evaluateBudget(todaySpendUsd);
+        if (budget.status === "soft_warn") {
+          const pct = Math.round(budget.ratio * 100);
+          console.warn(
+            `[router] Daily budget soft warning: $${todaySpendUsd.toFixed(4)} / $${budget.dailyBudgetUsd?.toFixed(4)} (${pct}%)`,
+          );
+          messageSections.push(
+            "",
+            `[Budget Notice] Daily spend is at ${pct}% ($${todaySpendUsd.toFixed(4)} / $${budget.dailyBudgetUsd?.toFixed(2)}). Keep replies concise.`,
+          );
+        } else if (budget.status === "exceeded") {
+          budgetBlocked = true;
+          console.warn(
+            `[router] Daily budget exceeded: $${todaySpendUsd.toFixed(4)} / $${budget.dailyBudgetUsd?.toFixed(4)}`,
+          );
+          messageSections.push(
+            "",
+            `[Budget Notice] Daily budget reached ($${todaySpendUsd.toFixed(4)} / $${budget.dailyBudgetUsd?.toFixed(2)}). Answer directly and concisely without expensive tool chains.`,
+          );
+        }
+      } catch (err) {
+        console.warn(`[router] Failed to evaluate daily budget: ${formatSafeErrorReason(err)}`);
+      }
+    }
+
+    // Zero-cache-break local predictive prefetch (appended to modelUserMessage; Zone A/B/C untouched)
+    const prefetchedProvenance: MemoryProvenance[] = [];
+    if (!isWorkerCallback && userMessage.trim().length > 0) {
+      try {
+        const prefetched = this.memory.prefetch.prefetch({
+          userMessage,
+          pinnedZoneB: zoneB.text,
+        });
+        if (prefetched.text.length > 0) {
+          messageSections.push("", prefetched.text);
+          prefetchedProvenance.push(...prefetched.provenance);
+        }
+      } catch (err) {
+        console.warn(`[router] Predictive prefetch failed: ${formatSafeErrorReason(err)}`);
+      }
+    }
+
     const modelUserMessage = messageSections.join("\n");
 
     let response: RouterModelResponse;
@@ -3969,6 +4265,18 @@ export class ThinRouter {
       });
     } catch (err) {
       const turnLatencyMs = Date.now() - startedAt;
+      this.recordTurnTelemetrySpan({
+        traceId,
+        operation,
+        status: "error",
+        latencyMs: turnLatencyMs,
+        promptPrefixSha256,
+        createdAt: new Date().toISOString(),
+        meta: {
+          mode,
+          error: formatSafeErrorReason(err),
+        },
+      });
       if (this.turnDispatchedRecordIds.length > 0) {
         for (const recId of this.turnDispatchedRecordIds) {
           const existing = this.memory.routing.getById(recId);
@@ -4037,8 +4345,37 @@ export class ThinRouter {
 
     const dialogueImages = isWorkerCallback ? extractCompletionCardImages(updates) : [];
     const dialogueTelemetry = isWorkerCallback
-      ? (response.telemetry ?? (updates.length === 1 ? updates[0]?.telemetry : undefined))
-      : response.telemetry;
+      ? response.telemetry
+        ? {
+            ...response.telemetry,
+            promptPrefixSha256: response.telemetry.promptPrefixSha256 ?? promptPrefixSha256,
+          }
+        : updates.length === 1
+          ? updates[0]?.telemetry
+          : undefined
+      : response.telemetry
+        ? {
+            ...response.telemetry,
+            promptPrefixSha256: response.telemetry.promptPrefixSha256 ?? promptPrefixSha256,
+          }
+        : undefined;
+
+    this.recordTurnTelemetrySpan({
+      traceId,
+      operation,
+      status: budgetBlocked ? "budget_blocked" : "ok",
+      latencyMs,
+      promptPrefixSha256,
+      provider: response.provider,
+      telemetry: response.telemetry,
+      createdAt: now,
+      meta: {
+        mode,
+        toolCalls: this.turnToolCalls,
+        ...(isWorkerCallback && options?.primaryTaskId ? { taskId: options.primaryTaskId } : {}),
+        ...(prefetchedProvenance.length > 0 ? { prefetchedRefs: prefetchedProvenance.length } : {}),
+      },
+    });
 
     const dialogueCard = LayeredCardSchema.parse({
       id: randomUUID(),
@@ -4054,7 +4391,20 @@ export class ThinRouter {
     cards.push(dialogueCard);
     this.emitCard(dialogueCard);
 
-    const allProvenance = [...this.turnProvenance, ...(response.provenance ?? [])];
+    const seenProvKeys = new Set<string>();
+    const allProvenance: MemoryProvenance[] = [];
+    for (const item of [
+      ...this.turnProvenance,
+      ...(response.provenance ?? []),
+      ...prefetchedProvenance,
+    ]) {
+      const key = `${item.layer}:${item.refId}`;
+      if (seenProvKeys.has(key)) {
+        continue;
+      }
+      seenProvKeys.add(key);
+      allProvenance.push(item);
+    }
     if (allProvenance.length > 0) {
       const memoryCard = LayeredCardSchema.parse({
         id: randomUUID(),
@@ -4902,6 +5252,7 @@ export class ThinRouter {
   compactSession(input: CompactSessionInput): RecordCompactionResult {
     const result = this.memory.l2.recordCompaction({
       sessionId: input.sessionId,
+      sessionKey: input.sessionId,
       channel: input.channel,
       transcriptJsonl: input.transcriptJsonl,
       recap: input.recap,

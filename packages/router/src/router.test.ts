@@ -1686,8 +1686,8 @@ describe("ThinRouter", () => {
 
     const turn1 = await router.handleMessage("Write too many notes");
     expect(turn1.reply).toBe("Done with bounded writes.");
-    expect(toolOutputs[0]).toContain('"key": "k1"');
-    expect(toolOutputs[1]).toContain('"content": "note 1"');
+    expect(toolOutputs[0]).toContain('"key":"k1"');
+    expect(toolOutputs[1]).toContain('"content":"note 1"');
     expect(toolOutputs[2]).toContain("MEMORY_WRITE_BOUND");
     expect(toolOutputs[2]).toContain("WRITE_BUDGET_EXCEEDED");
     expect(toolOutputs[3]).toContain("MEMORY_WRITE_BOUND");
@@ -1696,8 +1696,8 @@ describe("ThinRouter", () => {
     // Next turn resets the budget
     toolOutputs.length = 0;
     await router.handleMessage("Second turn");
-    expect(toolOutputs[0]).toContain('"key": "k1"');
-    expect(toolOutputs[1]).toContain('"content": "note 1"');
+    expect(toolOutputs[0]).toContain('"key":"k1"');
+    expect(toolOutputs[1]).toContain('"content":"note 1"');
   });
 
   it("auto-instruments routing records and enforces circuit breaker on dispatch", async () => {

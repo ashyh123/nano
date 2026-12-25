@@ -3,14 +3,58 @@ export interface CalmPolicy {
   failureThreshold: number;
   failureWindowMs: number;
   cooldownMs: number;
+  /** Optional daily USD spend budget (disabled when undefined or <= 0). */
+  dailyBudgetUsd?: number;
+  /** Max tool calls allowed per Router turn (default 20). */
+  maxToolCallsPerTurn: number;
 }
+
+export const DEFAULT_MAX_TOOL_CALLS_PER_TURN = 20;
 
 export const DEFAULT_CALM_POLICY: Readonly<CalmPolicy> = {
   stateDebounceMs: 3000,
   failureThreshold: 3,
   failureWindowMs: 300_000,
   cooldownMs: 60_000,
+  maxToolCallsPerTurn: DEFAULT_MAX_TOOL_CALLS_PER_TURN,
 };
+
+export type BudgetStatus = "ok" | "soft_warn" | "exceeded";
+
+export interface BudgetEvaluation {
+  status: BudgetStatus;
+  ratio: number;
+  dailyBudgetUsd?: number;
+}
+
+export interface ToolCallLimitCheck {
+  exceeded: boolean;
+  limit: number;
+}
+
+export function parseDailyBudgetUsd(env: NodeJS.ProcessEnv = process.env): number | undefined {
+  const raw = env.PA_DAILY_BUDGET_USD?.trim();
+  if (!raw) {
+    return undefined;
+  }
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed) || parsed <= 0) {
+    return undefined;
+  }
+  return parsed;
+}
+
+export function parseMaxToolCallsPerTurn(env: NodeJS.ProcessEnv = process.env): number {
+  const raw = env.PA_MAX_TOOL_CALLS_PER_TURN?.trim();
+  if (!raw) {
+    return DEFAULT_MAX_TOOL_CALLS_PER_TURN;
+  }
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed) || parsed <= 0) {
+    return DEFAULT_MAX_TOOL_CALLS_PER_TURN;
+  }
+  return Math.max(1, Math.floor(parsed));
+}
 
 export interface BackgroundEventInput {
   kind: "dreaming" | "need_input_auto" | "heartbeat" | "cron";
@@ -54,11 +98,25 @@ export class CalmGuard {
   private readonly seenTaskOutcomes = new Set<string>();
 
   constructor(policy?: Partial<CalmPolicy>) {
+    const rawDailyBudget =
+      policy && "dailyBudgetUsd" in policy ? policy.dailyBudgetUsd : parseDailyBudgetUsd();
+    const dailyBudgetUsd =
+      rawDailyBudget !== undefined && Number.isFinite(rawDailyBudget) && rawDailyBudget > 0
+        ? rawDailyBudget
+        : undefined;
+    const rawMaxToolCalls = policy?.maxToolCallsPerTurn ?? parseMaxToolCallsPerTurn();
+    const maxToolCallsPerTurn =
+      Number.isFinite(rawMaxToolCalls) && rawMaxToolCalls > 0
+        ? Math.max(1, Math.floor(rawMaxToolCalls))
+        : DEFAULT_MAX_TOOL_CALLS_PER_TURN;
+
     this.policy = {
       stateDebounceMs: policy?.stateDebounceMs ?? DEFAULT_CALM_POLICY.stateDebounceMs,
       failureThreshold: policy?.failureThreshold ?? DEFAULT_CALM_POLICY.failureThreshold,
       failureWindowMs: policy?.failureWindowMs ?? DEFAULT_CALM_POLICY.failureWindowMs,
       cooldownMs: policy?.cooldownMs ?? DEFAULT_CALM_POLICY.cooldownMs,
+      ...(dailyBudgetUsd !== undefined ? { dailyBudgetUsd } : {}),
+      maxToolCallsPerTurn,
     };
   }
 
@@ -255,6 +313,37 @@ export class CalmGuard {
       open: false,
       failures: entry.failureTimestamps.length,
       retryAfterMs: 0,
+    };
+  }
+
+  /**
+   * Evaluates today's USD spend against `policy.dailyBudgetUsd`.
+   * Soft-warns at 80% and marks exceeded at 100%. Disabled when unset or <= 0.
+   */
+  evaluateBudget(todaySpendUsd: number): BudgetEvaluation {
+    const dailyBudgetUsd = this.policy.dailyBudgetUsd;
+    if (dailyBudgetUsd === undefined || dailyBudgetUsd <= 0) {
+      return { status: "ok", ratio: 0 };
+    }
+    const spend = Number.isFinite(todaySpendUsd) ? Math.max(0, todaySpendUsd) : 0;
+    const ratio = spend / dailyBudgetUsd;
+    if (ratio >= 1) {
+      return { status: "exceeded", ratio, dailyBudgetUsd };
+    }
+    if (ratio >= 0.8) {
+      return { status: "soft_warn", ratio, dailyBudgetUsd };
+    }
+    return { status: "ok", ratio, dailyBudgetUsd };
+  }
+
+  /**
+   * Checks whether `count` tool calls exceeds `policy.maxToolCallsPerTurn`.
+   */
+  checkToolCallLimit(count: number): ToolCallLimitCheck {
+    const limit = this.policy.maxToolCallsPerTurn;
+    return {
+      exceeded: count > limit,
+      limit,
     };
   }
 
