@@ -4,7 +4,6 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
-import { EventDispatcher, LoggerLevel, WSClient } from "@larksuiteoapi/node-sdk";
 import {
   type CardKind,
   type LayeredCard,
@@ -20,6 +19,7 @@ import {
   type FeishuAdapterConfig,
   FeishuAdapterConfigSchema,
 } from "./adapter.js";
+import { FeishuEventDispatcher, FeishuLoggerLevel, FeishuWsClient } from "./feishu-ws.js";
 import { normalizeWebhookPath } from "./webhook-server.js";
 
 const execFileAsync = promisify(execFile);
@@ -325,17 +325,23 @@ export interface FeishuSdkMessageGetClient {
 }
 
 export interface FeishuWsClientLike {
-  start(params: { eventDispatcher: EventDispatcher }): Promise<void>;
+  start(params: { eventDispatcher: FeishuEventDispatcher }): Promise<void>;
   close?(params?: { force?: boolean }): void | Promise<void>;
   stop?(): void | Promise<void>;
-  getConnectionStatus?(): { state?: string; reconnectAttempts?: number };
+  getConnectionStatus?(): {
+    state?: string;
+    connected?: boolean;
+    connecting?: boolean;
+    reconnectAttempts?: number;
+    lastPongAt?: number | null;
+  };
   im?: FeishuSdkMessageGetClient["im"];
 }
 
 export interface FeishuWsClientFactoryParams {
   appId: string;
   appSecret: string;
-  loggerLevel: LoggerLevel;
+  loggerLevel: number;
   wsConfig: { pingTimeout: number };
   onReady: () => void;
   onError: (err: Error) => void;
@@ -1443,7 +1449,7 @@ export class FeishuAdapter implements ChannelAdapter {
   private inFlightTokenPromise: Promise<string> | null = null;
   private lastReceiveId: string | undefined;
   private wsClient: FeishuWsClientLike | null = null;
-  private eventDispatcher: EventDispatcher | null = null;
+  private eventDispatcher: FeishuEventDispatcher | null = null;
   private wsWatchdogTimer: ReturnType<typeof setInterval> | null = null;
   private wsState: FeishuWsHealth["state"] = "idle";
   private wsErrorCount = 0;
@@ -1535,13 +1541,13 @@ export class FeishuAdapter implements ChannelAdapter {
     this.handlers.push(handler);
   }
 
-  private createEventDispatcher(): EventDispatcher {
-    const eventDispatcher = new EventDispatcher({
+  private createEventDispatcher(): FeishuEventDispatcher {
+    const eventDispatcher = new FeishuEventDispatcher({
       ...(this.config.verificationToken
         ? { verificationToken: this.config.verificationToken }
         : {}),
       ...(this.config.encryptKey ? { encryptKey: this.config.encryptKey } : {}),
-      loggerLevel: LoggerLevel.error,
+      loggerLevel: FeishuLoggerLevel.error,
     });
 
     eventDispatcher.register({
@@ -1568,12 +1574,12 @@ export class FeishuAdapter implements ChannelAdapter {
     return eventDispatcher;
   }
 
-  private async startWsClient(eventDispatcher: EventDispatcher): Promise<void> {
+  private async startWsClient(eventDispatcher: FeishuEventDispatcher): Promise<void> {
     let wsClient: FeishuWsClientLike | null = null;
     const wsParams: FeishuWsClientFactoryParams = {
       appId: this.config.appId,
       appSecret: this.config.appSecret,
-      loggerLevel: LoggerLevel.error,
+      loggerLevel: FeishuLoggerLevel.error,
       wsConfig: { pingTimeout: 30 },
       onReady: () => {
         if (!this.running || this.wsClient !== wsClient) {
@@ -1603,7 +1609,7 @@ export class FeishuAdapter implements ChannelAdapter {
         this.reconnectCount += 1;
       },
     };
-    wsClient = this.wsClientFactory ? this.wsClientFactory(wsParams) : new WSClient(wsParams);
+    wsClient = this.wsClientFactory ? this.wsClientFactory(wsParams) : new FeishuWsClient(wsParams);
     this.wsClient = wsClient;
     try {
       await wsClient.start({ eventDispatcher });

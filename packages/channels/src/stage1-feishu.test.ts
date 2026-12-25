@@ -1,11 +1,11 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import type { EventDispatcher } from "@larksuiteoapi/node-sdk";
 import type { ExitEvent, LayeredCard, ProgressEvent, StateEvent } from "@pa/protocol";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ChannelInboundMessage } from "./adapter.js";
 import { FeishuAdapter, formatFeishuInteractiveCard } from "./feishu-adapter.js";
+import type { FeishuEventDispatcher } from "./feishu-ws.js";
 import { TaskProgressTracker } from "./progress-tracker.js";
 
 function jsonResponse(body: unknown, status = 200): Response {
@@ -285,7 +285,7 @@ describe("Stage 1 Feishu CardKit 2.0 + Voice + Merge-Forward", () => {
     const audioBytes = Buffer.from("fake-opus-audio-bytes");
 
     // 1. Injected custom transcriber
-    let capturedDispatcher: EventDispatcher | null = null;
+    let capturedDispatcher: FeishuEventDispatcher | null = null;
     const customReceived: ChannelInboundMessage[] = [];
     const customAdapter = new FeishuAdapter({
       config: { appId: "cli_aud_1", appSecret: "sec-aud-1" },
@@ -320,7 +320,7 @@ describe("Stage 1 Feishu CardKit 2.0 + Voice + Merge-Forward", () => {
       customReceived.push(msg);
     });
     await customAdapter.start();
-    const receiveCustom = (capturedDispatcher as unknown as EventDispatcher).handles.get(
+    const receiveCustom = (capturedDispatcher as unknown as FeishuEventDispatcher).handles.get(
       "im.message.receive_v1",
     );
     await receiveCustom?.({

@@ -1392,7 +1392,7 @@ export async function buildDoctorCard(options: BuildDoctorCardOptions): Promise<
         "**定时与记忆**",
         `- 启用提醒: ${enabledReminders} | Cron 任务: ${cronCount}`,
         `- Dreaming: 最近运行 ${lastRunDate} | 待审批 L0 提案: ${dream.pendingL0ProposalCount}${proposalHint}`,
-        `- L1 Vector: sqlite-vec=${vecStats.vec0Available ? "ready" : "fallback"} | model=${vecProvider} | indexed=${vecStats.indexedCount}`,
+        `- L1 Vector: engine=${vecStats.vec0Available ? "sqlite-vec" : "pure-ts"} | model=${vecProvider} | indexed=${vecStats.indexedCount}`,
       ].join("\n"),
     );
   } catch (err) {

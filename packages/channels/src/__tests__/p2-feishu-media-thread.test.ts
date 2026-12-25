@@ -1,7 +1,6 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import type { EventDispatcher } from "@larksuiteoapi/node-sdk";
 import type { LayeredCard, TelemetrySummary } from "@pa/protocol";
 import type { RouterModelBackend } from "@pa/router";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -13,6 +12,7 @@ import {
   FeishuAdapter,
   formatTelemetryFooter,
 } from "../feishu-adapter.js";
+import type { FeishuEventDispatcher } from "../feishu-ws.js";
 import { extractMediaFromReceipt, TaskProgressTracker } from "../progress-tracker.js";
 
 const testSocketDir = process.env.PA_TEST_SOCKET_DIR ?? "/tmp";
@@ -421,7 +421,7 @@ describe("P2 Feishu thread replies & fallback", () => {
       fetchImpl: fetchMock,
     });
 
-    let capturedDispatcher: EventDispatcher | null = null;
+    let capturedDispatcher: FeishuEventDispatcher | null = null;
     const inbound: ChannelInboundMessage[] = [];
     autoAdapter.onMessage((msg) => {
       inbound.push(msg);
@@ -441,7 +441,7 @@ describe("P2 Feishu thread replies & fallback", () => {
       inbound.push(msg);
     });
     await wsAdapter.start();
-    const receiveHandler = (capturedDispatcher as unknown as EventDispatcher).handles.get(
+    const receiveHandler = (capturedDispatcher as unknown as FeishuEventDispatcher).handles.get(
       "im.message.receive_v1",
     );
     await receiveHandler?.({

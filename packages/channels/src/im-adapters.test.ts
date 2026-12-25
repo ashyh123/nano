@@ -2,7 +2,6 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import type { EventDispatcher } from "@larksuiteoapi/node-sdk";
 import type { BlockEvent, ExitEvent, LayeredCard, ProgressEvent, StateEvent } from "@pa/protocol";
 import type { RouterModelBackend } from "@pa/router";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -20,6 +19,7 @@ import {
   sanitizeFeishuCardMarkdown,
   splitFeishuCardBody,
 } from "./feishu-adapter.js";
+import type { FeishuEventDispatcher } from "./feishu-ws.js";
 import { formatElapsed, TaskProgressTracker, workerRoleLabel } from "./progress-tracker.js";
 import { formatTelegramCard, TelegramAdapter } from "./telegram-adapter.js";
 
@@ -678,7 +678,7 @@ describe("FeishuAdapter", () => {
   });
 
   it("accepts null optional fields in Feishu receive payloads and deduplicates repeated message_id", async () => {
-    let capturedDispatcher: EventDispatcher | null = null;
+    let capturedDispatcher: FeishuEventDispatcher | null = null;
     const adapter = new FeishuAdapter({
       config: { appId: "cli_null_test", appSecret: "null-secret" },
       fetchImpl: async () => jsonResponse({ code: 0 }),
@@ -696,7 +696,7 @@ describe("FeishuAdapter", () => {
     });
 
     await adapter.start();
-    const receiveHandler = (capturedDispatcher as unknown as EventDispatcher).handles.get(
+    const receiveHandler = (capturedDispatcher as unknown as FeishuEventDispatcher).handles.get(
       "im.message.receive_v1",
     );
 
@@ -732,8 +732,8 @@ describe("FeishuAdapter", () => {
   });
 
   it("connects via WebSocket by default, normalizes SDK events, strips mentions, tracks lastReceiveId, and closes cleanly", async () => {
-    let capturedDispatcher: EventDispatcher | null = null;
-    const startSpy = vi.fn(async (params: { eventDispatcher: EventDispatcher }) => {
+    let capturedDispatcher: FeishuEventDispatcher | null = null;
+    const startSpy = vi.fn(async (params: { eventDispatcher: FeishuEventDispatcher }) => {
       capturedDispatcher = params.eventDispatcher;
     });
     const closeSpy = vi.fn();
@@ -786,7 +786,7 @@ describe("FeishuAdapter", () => {
     expect(startSpy).toHaveBeenCalledTimes(1);
     expect(capturedDispatcher).not.toBeNull();
 
-    const handles = (capturedDispatcher as unknown as EventDispatcher).handles;
+    const handles = (capturedDispatcher as unknown as FeishuEventDispatcher).handles;
     const receiveHandler = handles.get("im.message.receive_v1");
     const cardActionHandler = handles.get("card.action.trigger");
     expect(typeof receiveHandler).toBe("function");
@@ -1148,7 +1148,7 @@ describe("FeishuAdapter", () => {
     };
 
     try {
-      let capturedDispatcher: EventDispatcher | null = null;
+      let capturedDispatcher: FeishuEventDispatcher | null = null;
       const adapter = new FeishuAdapter({
         config: { appId: "cli_media", appSecret: "sec-media" },
         apiBaseUrl: "https://feishu.test.local",
@@ -1168,7 +1168,7 @@ describe("FeishuAdapter", () => {
       });
 
       await adapter.start();
-      const receiveHandler = (capturedDispatcher as unknown as EventDispatcher).handles.get(
+      const receiveHandler = (capturedDispatcher as unknown as FeishuEventDispatcher).handles.get(
         "im.message.receive_v1",
       );
       await receiveHandler?.({
@@ -1233,7 +1233,7 @@ describe("FeishuAdapter", () => {
     };
 
     try {
-      let capturedDispatcher: EventDispatcher | null = null;
+      let capturedDispatcher: FeishuEventDispatcher | null = null;
       const adapter = new FeishuAdapter({
         config: { appId: "cli_img", appSecret: "sec-img" },
         apiBaseUrl: "https://feishu.test.local",
@@ -1253,7 +1253,7 @@ describe("FeishuAdapter", () => {
       });
 
       await adapter.start();
-      const receiveHandler = (capturedDispatcher as unknown as EventDispatcher).handles.get(
+      const receiveHandler = (capturedDispatcher as unknown as FeishuEventDispatcher).handles.get(
         "im.message.receive_v1",
       );
       await receiveHandler?.({
@@ -1300,7 +1300,7 @@ describe("FeishuAdapter", () => {
     };
 
     try {
-      let capturedDispatcher: EventDispatcher | null = null;
+      let capturedDispatcher: FeishuEventDispatcher | null = null;
       const adapter = new FeishuAdapter({
         config: { appId: "cli_403", appSecret: "sec-403" },
         apiBaseUrl: "https://feishu.test.local",
@@ -1321,7 +1321,7 @@ describe("FeishuAdapter", () => {
       });
 
       await adapter.start();
-      const receiveHandler = (capturedDispatcher as unknown as EventDispatcher).handles.get(
+      const receiveHandler = (capturedDispatcher as unknown as FeishuEventDispatcher).handles.get(
         "im.message.receive_v1",
       );
       await receiveHandler?.({
@@ -1501,7 +1501,7 @@ describe("FeishuAdapter", () => {
     fs.writeFileSync(path.join(l0Dir, "profile.md"), "# Profile\nTest", "utf8");
     fs.writeFileSync(path.join(l0Dir, "rules.md"), "# Rules\nTest", "utf8");
 
-    const wsStart = vi.fn(async (_params: { eventDispatcher: EventDispatcher }) => {});
+    const wsStart = vi.fn(async (_params: { eventDispatcher: FeishuEventDispatcher }) => {});
     const wsClose = vi.fn();
     const sentTargets: string[] = [];
 
@@ -2491,7 +2491,7 @@ describe("FeishuAdapter", () => {
     };
 
     try {
-      let capturedDispatcher: EventDispatcher | null = null;
+      let capturedDispatcher: FeishuEventDispatcher | null = null;
       const adapter = new FeishuAdapter({
         config: { appId: "cli_file", appSecret: "sec-file" },
         apiBaseUrl: "https://feishu.test.local",
@@ -2511,7 +2511,7 @@ describe("FeishuAdapter", () => {
       });
 
       await adapter.start();
-      const receiveHandler = (capturedDispatcher as unknown as EventDispatcher).handles.get(
+      const receiveHandler = (capturedDispatcher as unknown as FeishuEventDispatcher).handles.get(
         "im.message.receive_v1",
       );
 
@@ -2595,7 +2595,7 @@ describe("FeishuAdapter", () => {
       throw new Error("parent not found");
     });
 
-    let dispatcherWithGet: EventDispatcher | null = null;
+    let dispatcherWithGet: FeishuEventDispatcher | null = null;
     const adapterWithGet = new FeishuAdapter({
       config: { appId: "cli_quote", appSecret: "sec-quote" },
       fetchImpl: async () => jsonResponse({ code: 0 }),
@@ -2615,7 +2615,7 @@ describe("FeishuAdapter", () => {
       received.push(msg);
     });
     await adapterWithGet.start();
-    const handlerWithGet = (dispatcherWithGet as unknown as EventDispatcher).handles.get(
+    const handlerWithGet = (dispatcherWithGet as unknown as FeishuEventDispatcher).handles.get(
       "im.message.receive_v1",
     );
 
@@ -2650,7 +2650,7 @@ describe("FeishuAdapter", () => {
     await adapterWithGet.stop();
 
     // Without im.v1.message.get, skips gracefully without error
-    let dispatcherNoGet: EventDispatcher | null = null;
+    let dispatcherNoGet: FeishuEventDispatcher | null = null;
     const adapterNoGet = new FeishuAdapter({
       config: { appId: "cli_noget", appSecret: "sec-noget" },
       fetchImpl: async () => jsonResponse({ code: 0 }),
@@ -2666,7 +2666,7 @@ describe("FeishuAdapter", () => {
       receivedNoGet.push(msg);
     });
     await adapterNoGet.start();
-    const handlerNoGet = (dispatcherNoGet as unknown as EventDispatcher).handles.get(
+    const handlerNoGet = (dispatcherNoGet as unknown as FeishuEventDispatcher).handles.get(
       "im.message.receive_v1",
     );
     await handlerNoGet?.({
@@ -2689,7 +2689,7 @@ describe("FeishuAdapter", () => {
     const sentNotices: Array<{ receive_id: string; text: string }> = [];
     let shouldFailSend = false;
 
-    let capturedDispatcher: EventDispatcher | null = null;
+    let capturedDispatcher: FeishuEventDispatcher | null = null;
     const adapter = new FeishuAdapter({
       config: { appId: "cli_unsup", appSecret: "sec-unsup" },
       apiBaseUrl: "https://feishu.test.local",
@@ -2721,7 +2721,7 @@ describe("FeishuAdapter", () => {
       received.push(msg);
     });
     await adapter.start();
-    const receiveHandler = (capturedDispatcher as unknown as EventDispatcher).handles.get(
+    const receiveHandler = (capturedDispatcher as unknown as FeishuEventDispatcher).handles.get(
       "im.message.receive_v1",
     );
 
@@ -3471,7 +3471,7 @@ describe("TaskProgressTracker", () => {
 
   it("tracks Feishu WS health, resets consecutiveErrors on inbound, reconnects cleanly, and triggers watchdog", async () => {
     vi.useFakeTimers();
-    const dispatchers: EventDispatcher[] = [];
+    const dispatchers: FeishuEventDispatcher[] = [];
     const closeSpies: ReturnType<typeof vi.fn>[] = [];
     let factoryCount = 0;
 

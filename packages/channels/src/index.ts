@@ -4,6 +4,7 @@ export * from "./command-center.js";
 export * from "./cron-scheduler.js";
 export * from "./daemon.js";
 export * from "./feishu-adapter.js";
+export * from "./feishu-ws.js";
 export * from "./formatter.js";
 export * from "./heartbeat.js";
 export * from "./progress-tracker.js";
