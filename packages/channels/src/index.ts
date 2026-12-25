@@ -4,6 +4,7 @@ export * from "./cron-scheduler.js";
 export * from "./daemon.js";
 export * from "./feishu-adapter.js";
 export * from "./formatter.js";
+export * from "./heartbeat.js";
 export * from "./progress-tracker.js";
 export * from "./reminder-service.js";
 export * from "./router-pool.js";

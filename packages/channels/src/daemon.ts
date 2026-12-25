@@ -56,6 +56,7 @@ import type {
 } from "./adapter.js";
 import {
   buildDoctorCard,
+  buildHelpCard,
   buildWorkerCompletionFallbackCard,
   buildWorkerCompletionUpdate,
   computeExitReason,
@@ -97,11 +98,12 @@ import {
   type FeishuReplyInThreadMode,
   type FeishuWsClientFactory,
 } from "./feishu-adapter.js";
+import { HeartbeatRunner } from "./heartbeat.js";
 import { extractMediaFromReceipt, TaskProgressTracker } from "./progress-tracker.js";
 import { type PopupRunner, ReminderService, runRemindCommand } from "./reminder-service.js";
 import { DEFAULT_SESSION_KEY, RouterSessionPool, resolveThreadSessionKey } from "./router-pool.js";
 import { TelegramAdapter } from "./telegram-adapter.js";
-import { DEFAULT_WEBHOOK_HOST, SednaWebhookServer } from "./webhook-server.js";
+import { DEFAULT_WEBHOOK_HOST, type IngestEvent, SednaWebhookServer } from "./webhook-server.js";
 
 const DEFAULT_WEBHOOK_PORT = 18790;
 const FEISHU_LAST_TARGET_FILENAME = "feishu-last-target.json";
@@ -1251,6 +1253,36 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
 
     if (job.actionKind === "heartbeat") {
       const payload = HeartbeatPayloadSchema.parse(rawPayload);
+      const heartbeatFilePath = path.join(dataDir, "HEARTBEAT.md");
+      if (hasConfiguredLlmKey()) {
+        const hbRunner = new HeartbeatRunner({
+          heartbeatFilePath,
+          minIntervalMs: 0,
+          evaluate: async (checklist) => {
+            const prompt = [
+              "Run this proactive HEARTBEAT checklist quietly.",
+              "If nothing needs the user's attention right now, respond with exactly: HEARTBEAT_OK",
+              "Otherwise summarize only actionable items concisely in Chinese.",
+              "",
+              checklist,
+            ].join("\n");
+            const res = await routerPool.runOnSessionQueue(DEFAULT_SESSION_KEY, (r) =>
+              r.handleMessage(prompt),
+            );
+            return res.reply;
+          },
+        });
+        const hbResult = await hbRunner.run().catch(() => null);
+        if (hbResult?.status === "ok_silent") {
+          return;
+        }
+        if (hbResult?.status === "alert") {
+          options.onCard?.(hbResult.card);
+          await broadcastToIm(hbResult.card);
+          return;
+        }
+      }
+
       const tasks = supervisor.listTasks();
       const activeCount = tasks.filter(
         (t) => t.status === "running" || t.status === "blocked" || t.status === "queued",
@@ -1664,6 +1696,11 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
           createdAt: new Date().toISOString(),
         }),
       );
+      return;
+    }
+
+    if (line === "/help") {
+      await sendReply(buildHelpCard());
       return;
     }
 
@@ -2266,6 +2303,22 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
       port: webhookPort,
       secret: webhookSecret,
       onSednaEvent: handleSednaWebhookEvent,
+      onIngestEvent: async (event: IngestEvent) => {
+        const summary = `[${event.source}] ${event.title}\n${event.body}`.slice(0, 900);
+        const importance = event.priority === "high" ? 2.0 : event.priority === "low" ? 0.5 : 1.0;
+        const tags = Array.from(new Set(["ingest", event.source, ...event.tags])).slice(0, 8);
+        await memory.l1.appendNarrativeSmart(summary, tags, importance).catch((err) => {
+          log(`ingest memory write error: ${err instanceof Error ? err.message : String(err)}`);
+        });
+        if (event.priority !== "low") {
+          const card = makeSystemCard(
+            `外部事件 · ${event.source}: ${event.title}`,
+            event.body.slice(0, 2_000),
+          );
+          options.onCard?.(card);
+          await broadcastToIm(card);
+        }
+      },
       ...(feishu && feishu.getConnectionMode() === "webhook"
         ? {
             feishuWebhookPath: feishu.getWebhookPath(),

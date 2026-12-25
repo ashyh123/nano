@@ -11,7 +11,7 @@ import {
   isOneShotSchedule,
   parseReminderSchedule,
 } from "./cron-scheduler.js";
-import { SednaWebhookServer } from "./webhook-server.js";
+import { DEFAULT_INGEST_PATH, type IngestEvent, SednaWebhookServer } from "./webhook-server.js";
 
 function signSednaBody(body: string | Buffer, secret: string): string {
   const hex = crypto.createHmac("sha256", secret).update(body).digest("hex");
@@ -554,6 +554,148 @@ describe("CronScheduler", () => {
     expect(scheduler.removeJobByIdOrName("nonexistent")).toBeNull();
     expect(scheduler.listJobs()).toEqual([]);
   });
+
+  it("skips stale recurring jobs while still firing overdue one-shot reminders", async () => {
+    const dbPath = makeTempDb();
+    const base = new Date("2026-12-21T08:00:00.000Z");
+    const wakeUp = new Date("2026-12-21T22:00:00.000Z");
+    const triggered: string[] = [];
+
+    const scheduler = new CronScheduler({
+      dbPath,
+      maxStaleMs: 4 * 60 * 60 * 1000,
+      onTrigger: (job) => {
+        triggered.push(job.name);
+      },
+    });
+    schedulers.push(scheduler);
+
+    const recurring = scheduler.addJob({
+      name: "morning-briefing",
+      scheduleExpr: "daily:08:30",
+      actionKind: "router_prompt",
+      payload: { prompt: "briefing" },
+      now: base,
+    });
+    // Ensure recurring next_run_at is definitely older than 4h relative to wakeUp
+    const verifyDb = openSqliteDb(dbPath);
+    try {
+      verifyDb
+        .prepare("UPDATE pa_cron_jobs SET next_run_at = ? WHERE id = ?")
+        .run("2026-12-21T08:30:00.000Z", recurring.id);
+    } finally {
+      verifyDb.close();
+    }
+
+    scheduler.addJob({
+      name: "overdue-once",
+      scheduleExpr: "once:2026-12-21T09:00:00.000Z",
+      actionKind: "popup_reminder",
+      payload: { title: "Tax", message: "Submit" },
+      now: base,
+    });
+
+    const summaries = await scheduler.tick(wakeUp);
+    expect(triggered).toEqual(["overdue-once"]);
+    expect(summaries).toHaveLength(2);
+
+    const staleSummary = summaries.find((s) => s.jobName === "morning-briefing");
+    expect(staleSummary?.status).toBe("skipped_stale");
+    expect(Date.parse(staleSummary?.nextRunAt ?? "")).toBeGreaterThan(wakeUp.getTime());
+
+    const onceSummary = summaries.find((s) => s.jobName === "overdue-once");
+    expect(onceSummary?.status).toBe("completed");
+
+    const jobAfter = scheduler.getJobByIdOrName(recurring.id);
+    expect(jobAfter?.lastStatus).toBe("skipped_stale");
+    expect(Date.parse(jobAfter?.nextRunAt ?? "")).toBeGreaterThan(wakeUp.getTime());
+  });
+
+  it("advances next_run_at in SQLite before onTrigger finishes", async () => {
+    const dbPath = makeTempDb();
+    const base = new Date("2026-12-21T10:00:00.000Z");
+    const due = new Date("2026-12-21T10:15:00.000Z");
+    let observedNextRunAt: string | null = null;
+    let observedStatus: string | null = null;
+
+    const scheduler = new CronScheduler({
+      dbPath,
+      onTrigger: (job) => {
+        const reader = openSqliteDb(dbPath, undefined, { readonly: true });
+        try {
+          const row = reader
+            .prepare("SELECT next_run_at, last_status FROM pa_cron_jobs WHERE id = ?")
+            .get(job.id) as { next_run_at: string | null; last_status: string | null };
+          observedNextRunAt = row.next_run_at;
+          observedStatus = row.last_status;
+        } finally {
+          reader.close();
+        }
+      },
+    });
+    schedulers.push(scheduler);
+
+    scheduler.addJob({
+      name: "advance-before-run",
+      scheduleExpr: "every:15m",
+      actionKind: "heartbeat",
+      payload: {},
+      now: base,
+    });
+
+    const summaries = await scheduler.tick(due);
+    expect(summaries).toHaveLength(1);
+    expect(summaries[0]?.status).toBe("completed");
+    expect(observedNextRunAt).toBe("2026-12-21T10:30:00.000Z");
+    expect(observedStatus).toBe("running");
+  });
+
+  it("times out a hung trigger without blocking the next job", async () => {
+    const dbPath = makeTempDb();
+    const base = new Date("2026-12-21T10:00:00.000Z");
+    const due = new Date("2026-12-21T10:16:00.000Z");
+    const triggered: string[] = [];
+
+    const scheduler = new CronScheduler({
+      dbPath,
+      triggerTimeoutMs: 50,
+      onTrigger: async (job) => {
+        triggered.push(job.name);
+        if (job.name === "hung-job") {
+          await new Promise<void>(() => {
+            // intentionally never resolves
+          });
+        }
+      },
+    });
+    schedulers.push(scheduler);
+
+    scheduler.addJob({
+      name: "hung-job",
+      scheduleExpr: "every:15m",
+      actionKind: "router_prompt",
+      payload: {},
+      now: base,
+    });
+    scheduler.addJob({
+      name: "next-job",
+      scheduleExpr: "every:16m",
+      actionKind: "router_prompt",
+      payload: {},
+      now: base,
+    });
+
+    const summaries = await scheduler.tick(due);
+    expect(triggered).toEqual(["hung-job", "next-job"]);
+    expect(summaries).toHaveLength(2);
+
+    const hungSummary = summaries.find((s) => s.jobName === "hung-job");
+    expect(hungSummary?.status).toBe("failed");
+    expect(hungSummary?.error).toMatch(/timed out/i);
+
+    const nextSummary = summaries.find((s) => s.jobName === "next-job");
+    expect(nextSummary?.status).toBe("completed");
+  });
 });
 
 describe("SednaWebhookServer", () => {
@@ -730,5 +872,128 @@ describe("SednaWebhookServer", () => {
     });
     expect(customRes.status).toBe(200);
     expect(await customRes.json()).toEqual({ ok: true, custom: true, echoed: { ping: 2 } });
+  });
+
+  it("handles POST /ingest with dual signature headers, validation, and bounded FIFO deduplication", async () => {
+    const received: IngestEvent[] = [];
+    const server = new SednaWebhookServer({
+      port: 0,
+      secret,
+      onIngestEvent: (event) => {
+        received.push(event);
+      },
+    });
+    servers.push(server);
+    const addr = await server.start();
+    const baseUrl = `http://${addr.host}:${addr.port}`;
+
+    expect(DEFAULT_INGEST_PATH).toBe("/ingest");
+
+    // 1. Valid X-Nano-Signature-256 -> 202
+    const nanoPayload = {
+      id: "ing-nano-1",
+      source: "github",
+      title: "PR opened",
+      body: "New PR #42",
+      priority: "high",
+      tags: ["pr", "ci"],
+      metadata: { repo: "personal-agent" },
+    };
+    const nanoBody = JSON.stringify(nanoPayload);
+    const nanoRes = await fetch(`${baseUrl}/ingest`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-nano-signature-256": signSednaBody(nanoBody, secret),
+      },
+      body: nanoBody,
+    });
+    expect(nanoRes.status).toBe(202);
+    expect(await nanoRes.json()).toEqual({ ok: true, id: "ing-nano-1" });
+
+    // 2. Duplicate event.id -> 200 { ok: true, deduplicated: true }
+    const dupRes = await fetch(`${baseUrl}/ingest`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-nano-signature-256": signSednaBody(nanoBody, secret),
+      },
+      body: nanoBody,
+    });
+    expect(dupRes.status).toBe(200);
+    expect(await dupRes.json()).toEqual({ ok: true, deduplicated: true });
+
+    // 3. Valid X-Sedna-Signature-256 -> 202 with default priority & tags
+    const sednaBody = JSON.stringify({
+      source: "calendar",
+      title: "Standup",
+      body: "Starts in 10 minutes",
+    });
+    const sednaRes = await fetch(`${baseUrl}/ingest`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-sedna-signature-256": signSednaBody(sednaBody, secret),
+      },
+      body: sednaBody,
+    });
+    expect(sednaRes.status).toBe(202);
+    const sednaJson = (await sednaRes.json()) as { ok: boolean; id: string };
+    expect(sednaJson.ok).toBe(true);
+    expect(typeof sednaJson.id).toBe("string");
+    expect(sednaJson.id.length).toBeGreaterThan(0);
+
+    expect(received).toHaveLength(2);
+    expect(received[0]).toEqual(nanoPayload);
+    expect(received[1]).toEqual({
+      source: "calendar",
+      title: "Standup",
+      body: "Starts in 10 minutes",
+      priority: "normal",
+      tags: [],
+    });
+
+    // 4. Missing signature -> 401
+    const missingSigRes = await fetch(`${baseUrl}/ingest`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: sednaBody,
+    });
+    expect(missingSigRes.status).toBe(401);
+
+    // 5. Bad signature -> 401
+    const badSigRes = await fetch(`${baseUrl}/ingest`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-nano-signature-256": signSednaBody(sednaBody, "wrong-secret"),
+      },
+      body: sednaBody,
+    });
+    expect(badSigRes.status).toBe(401);
+
+    // 6. Malformed JSON with valid signature -> 400
+    const badJson = "{invalid";
+    const badJsonRes = await fetch(`${baseUrl}/ingest`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-nano-signature-256": signSednaBody(badJson, secret),
+      },
+      body: badJson,
+    });
+    expect(badJsonRes.status).toBe(400);
+
+    // 7. Schema-invalid payload with valid signature -> 400
+    const badSchemaBody = JSON.stringify({ source: "github" });
+    const badSchemaRes = await fetch(`${baseUrl}/ingest`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-sedna-signature-256": signSednaBody(badSchemaBody, secret),
+      },
+      body: badSchemaBody,
+    });
+    expect(badSchemaRes.status).toBe(400);
   });
 });

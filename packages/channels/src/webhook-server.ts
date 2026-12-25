@@ -1,11 +1,27 @@
+import crypto from "node:crypto";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
 import { type SednaWebhookEvent, SednaWebhookEventSchema } from "@pa/protocol";
+import { z } from "zod";
 import { SednaWebhookVerifier } from "./adapter.js";
 
 export const DEFAULT_WEBHOOK_HOST = "127.0.0.1";
 export const DEFAULT_WEBHOOK_MAX_BODY_BYTES = 1_048_576;
 export const DEFAULT_FEISHU_WEBHOOK_PATH = "/webhooks/feishu";
+export const DEFAULT_INGEST_PATH = "/ingest";
+const MAX_SEEN_INGEST_IDS = 500;
+
+export const IngestEventSchema = z.object({
+  id: z.string().min(1).optional(),
+  source: z.string().min(1),
+  title: z.string().min(1),
+  body: z.string(),
+  priority: z.enum(["low", "normal", "high"]).default("normal"),
+  tags: z.array(z.string()).default([]),
+  metadata: z.record(z.unknown()).optional(),
+  timestamp: z.string().optional(),
+});
+export type IngestEvent = z.infer<typeof IngestEventSchema>;
 
 export function normalizeWebhookPath(
   rawPath?: string,
@@ -31,7 +47,9 @@ export interface SednaWebhookServerOptions {
   secret: string;
   maxBodyBytes?: number;
   feishuWebhookPath?: string;
+  ingestPath?: string;
   onSednaEvent?: (event: SednaWebhookEvent) => Promise<void> | void;
+  onIngestEvent?: (event: IngestEvent) => Promise<void> | void;
   onFeishuWebhook?: (
     payload: unknown,
     rawBody: Buffer,
@@ -120,10 +138,13 @@ export class SednaWebhookServer {
   private readonly port: number;
   private readonly maxBodyBytes: number;
   private readonly feishuWebhookPath: string;
+  private readonly ingestPath: string;
   private readonly verifier: SednaWebhookVerifier;
   private readonly onSednaEvent?: (event: SednaWebhookEvent) => Promise<void> | void;
+  private readonly onIngestEvent?: (event: IngestEvent) => Promise<void> | void;
   private readonly onFeishuWebhook?: SednaWebhookServerOptions["onFeishuWebhook"];
   private readonly getHealth?: () => Record<string, unknown>;
+  private readonly seenIngestIds = new Set<string>();
   private readonly server: http.Server;
   private startedAtMs = Date.now();
 
@@ -132,8 +153,10 @@ export class SednaWebhookServer {
     this.port = options.port ?? 0;
     this.maxBodyBytes = options.maxBodyBytes ?? DEFAULT_WEBHOOK_MAX_BODY_BYTES;
     this.feishuWebhookPath = normalizeWebhookPath(options.feishuWebhookPath);
+    this.ingestPath = normalizeWebhookPath(options.ingestPath, DEFAULT_INGEST_PATH);
     this.verifier = new SednaWebhookVerifier(options.secret);
     this.onSednaEvent = options.onSednaEvent;
+    this.onIngestEvent = options.onIngestEvent;
     this.onFeishuWebhook = options.onFeishuWebhook;
     this.getHealth = options.getHealth;
 
@@ -161,6 +184,11 @@ export class SednaWebhookServer {
 
       if (method === "POST" && pathname === this.feishuWebhookPath) {
         await this.handleFeishuWebhook(req, res);
+        return;
+      }
+
+      if (method === "POST" && pathname === this.ingestPath) {
+        await this.handleIngestEvent(req, res);
         return;
       }
 
@@ -212,6 +240,76 @@ export class SednaWebhookServer {
     }
 
     sendJson(res, 200, { ok: true, eventId: eventResult.data.eventId });
+  }
+
+  private recordIngestId(id: string): void {
+    this.seenIngestIds.add(id);
+    if (this.seenIngestIds.size > MAX_SEEN_INGEST_IDS) {
+      const oldest = this.seenIngestIds.values().next().value;
+      if (oldest !== undefined) {
+        this.seenIngestIds.delete(oldest);
+      }
+    }
+  }
+
+  private async handleIngestEvent(
+    req: http.IncomingMessage,
+    res: http.ServerResponse,
+  ): Promise<void> {
+    const rawBody = await readRawBody(req, this.maxBodyBytes);
+
+    const nanoHeader = req.headers["x-nano-signature-256"];
+    const sednaHeader = req.headers["x-sedna-signature-256"];
+    const signatureHeader =
+      typeof nanoHeader === "string"
+        ? nanoHeader
+        : typeof sednaHeader === "string"
+          ? sednaHeader
+          : undefined;
+
+    if (!this.verifier.verify(rawBody, signatureHeader)) {
+      sendJson(res, 401, { error: "Invalid or missing signature" });
+      return;
+    }
+
+    const parsedJson = parseJsonBody(rawBody);
+    if (!parsedJson.ok) {
+      sendJson(res, 400, { error: "Malformed JSON" });
+      return;
+    }
+
+    const eventResult = IngestEventSchema.safeParse(parsedJson.value);
+    if (!eventResult.success) {
+      sendJson(res, 400, {
+        error: "Invalid ingest event",
+        issues: eventResult.error.issues,
+      });
+      return;
+    }
+
+    const event = eventResult.data;
+    if (event.id !== undefined && this.seenIngestIds.has(event.id)) {
+      sendJson(res, 200, { ok: true, deduplicated: true });
+      return;
+    }
+
+    const eventId = event.id ?? crypto.randomUUID();
+    if (event.id !== undefined) {
+      this.recordIngestId(event.id);
+    }
+
+    if (this.onIngestEvent) {
+      try {
+        await this.onIngestEvent(event);
+      } catch (err) {
+        if (event.id !== undefined) {
+          this.seenIngestIds.delete(event.id);
+        }
+        throw err;
+      }
+    }
+
+    sendJson(res, 202, { ok: true, id: eventId });
   }
 
   private async handleFeishuWebhook(

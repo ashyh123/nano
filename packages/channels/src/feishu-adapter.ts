@@ -24,11 +24,37 @@ const DEFAULT_FEISHU_API_BASE_URL = "https://open.feishu.cn";
 const DEFAULT_TOKEN_EXPIRE_SECONDS = 7200;
 const DEFAULT_FEISHU_MEDIA_DIR = path.join(os.tmpdir(), "pa-feishu-media");
 const MAX_FEISHU_IMAGE_BYTES = 10 * 1024 * 1024;
+const MAX_FEISHU_FILE_BYTES = 10 * 1024 * 1024;
+const MAX_FEISHU_FILE_EXCERPT_BYTES = 8 * 1024;
+const MAX_FEISHU_CARD_BODY_BYTES = 12_000;
+const MAX_FEISHU_QUOTED_TEXT_CHARS = 500;
+const FEISHU_PARENT_MESSAGE_TIMEOUT_MS = 2_000;
 const MAX_FEISHU_POST_IMAGES = 5;
 const MAX_FEISHU_OUTBOUND_IMAGES = 4;
 const MAX_FEISHU_UPLOAD_CACHE_SIZE = 100;
 const UNREPLIABLE_FEISHU_ERROR_CODES = new Set([230001, 230011]);
 const DEFAULT_FEISHU_IMAGE_PROMPT = "（用户发送了一张图片，请结合图片内容回复或处理）";
+const TEXT_LIKE_FILE_EXTENSIONS = new Set([
+  ".txt",
+  ".md",
+  ".json",
+  ".csv",
+  ".log",
+  ".ts",
+  ".js",
+  ".py",
+  ".yaml",
+  ".yml",
+]);
+const UNSUPPORTED_MESSAGE_LABELS: Record<string, string> = {
+  audio: "语音",
+  media: "视频/媒体",
+  merge_forward: "合并转发",
+  sticker: "表情贴纸",
+  location: "位置",
+  share_chat: "群名片",
+  share_user: "个人名片",
+};
 
 const FEISHU_HEADER_TEMPLATES: Record<CardKind, string> = {
   dialogue: "blue",
@@ -66,6 +92,28 @@ const FeishuImageUploadResponseSchema = z.object({
 
 const FeishuTextContentSchema = z.object({
   text: z.string(),
+});
+
+const FeishuParentMessageResponseSchema = z.object({
+  code: z.number().optional(),
+  data: z
+    .object({
+      items: z
+        .array(
+          z.object({
+            message_id: z.string().optional(),
+            msg_type: z.string().optional(),
+            message_type: z.string().optional(),
+            body: z
+              .object({
+                content: z.string().optional(),
+              })
+              .optional(),
+          }),
+        )
+        .optional(),
+    })
+    .optional(),
 });
 
 const FeishuUrlVerificationSchema = z.object({
@@ -163,6 +211,7 @@ const FeishuCardActionV1Schema = z.object({
 const FeishuSdkCardActionDataSchema = z.object({
   event_id: z.string().nullish(),
   event_type: z.string().nullish(),
+  token: z.string().nullish(),
   operator: z
     .object({
       open_id: z.string().nullish(),
@@ -201,11 +250,22 @@ export interface FeishuImageUploadResult {
   fallbackNote?: string;
 }
 
+export interface FeishuSdkMessageGetClient {
+  im?: {
+    v1?: {
+      message?: {
+        get?: (params: { path: { message_id: string } }) => Promise<unknown>;
+      };
+    };
+  };
+}
+
 export interface FeishuWsClientLike {
   start(params: { eventDispatcher: EventDispatcher }): Promise<void>;
   close?(params?: { force?: boolean }): void | Promise<void>;
   stop?(): void | Promise<void>;
   getConnectionStatus?(): { state?: string; reconnectAttempts?: number };
+  im?: FeishuSdkMessageGetClient["im"];
 }
 
 export interface FeishuWsClientFactoryParams {
@@ -242,6 +302,7 @@ export interface FeishuAdapterOptions {
   outboundImages?: boolean;
   dialogueCardMode?: boolean;
   replyInThreadMode?: FeishuReplyInThreadMode;
+  sdkClient?: FeishuSdkMessageGetClient;
   wsClientFactory?: FeishuWsClientFactory;
   wsReconnectWatchdogMs?: number;
   onError?: (context: string, err: unknown) => void;
@@ -319,6 +380,37 @@ function extractActionText(value: unknown, option?: string): string {
     return option;
   }
   return JSON.stringify(value ?? "");
+}
+
+function computeCardActionFingerprint(
+  token: string | undefined,
+  operatorId: string,
+  actionValue: unknown,
+): string {
+  const bucket = Math.floor(Date.now() / 5000);
+  const serializedValue =
+    typeof actionValue === "string" ? actionValue : JSON.stringify(actionValue ?? null);
+  const input = JSON.stringify([token ?? "", operatorId, serializedValue, bucket]);
+  return crypto.createHash("sha256").update(input, "utf8").digest("hex");
+}
+
+function truncateUtf8Buffer(buf: Buffer, maxBytes: number): { text: string; truncated: boolean } {
+  if (buf.byteLength <= maxBytes) {
+    return { text: buf.toString("utf8"), truncated: false };
+  }
+  let end = maxBytes;
+  while (end > 0 && (buf[end] ?? 0) >= 0x80 && (buf[end] ?? 0) < 0xc0) {
+    end -= 1;
+  }
+  return { text: buf.subarray(0, end).toString("utf8"), truncated: true };
+}
+
+function truncateChars(text: string, maxChars: number): string {
+  const chars = Array.from(text);
+  if (chars.length <= maxChars) {
+    return text;
+  }
+  return `${chars.slice(0, maxChars).join("")}`;
 }
 
 function stripFeishuMentions(text: string, mentions?: Array<{ key: string }> | null): string {
@@ -440,6 +532,50 @@ export function parseFeishuImageContent(raw: unknown): { imageKey?: string } {
   }
   const key = typeof raw.image_key === "string" ? raw.image_key.trim() : "";
   return key.length > 0 ? { imageKey: key } : {};
+}
+
+/**
+ * Parses a Feishu `file` message payload `{ file_key, file_name? }`.
+ */
+export function parseFeishuFileContent(raw: unknown): { fileKey?: string; fileName?: string } {
+  if (!isPlainRecord(raw)) {
+    return {};
+  }
+  const fileKey = typeof raw.file_key === "string" ? raw.file_key.trim() : "";
+  const fileName = typeof raw.file_name === "string" ? raw.file_name.trim() : "";
+  return {
+    ...(fileKey.length > 0 ? { fileKey } : {}),
+    ...(fileName.length > 0 ? { fileName } : {}),
+  };
+}
+
+function extractFeishuMessageText(msgType: string, rawContent: string): string {
+  if (!rawContent) {
+    return "";
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawContent);
+  } catch {
+    return "";
+  }
+  if (msgType === "text") {
+    const textParsed = FeishuTextContentSchema.safeParse(parsed);
+    return textParsed.success ? textParsed.data.text.trim() : "";
+  }
+  if (msgType === "post") {
+    return parseFeishuPostContent(parsed).text.trim();
+  }
+  if (msgType === "file") {
+    const fileParsed = parseFeishuFileContent(parsed);
+    return fileParsed.fileName ? `[附件: ${fileParsed.fileName}]` : "[附件]";
+  }
+  return "";
+}
+
+function sanitizeAttachmentFileName(fileName: string, fallback: string): string {
+  const base = path.basename(fileName).replace(/[^a-zA-Z0-9._\-\u4e00-\u9fff]/g, "_");
+  return base.length > 0 ? base : fallback;
 }
 
 function deriveImageMimeAndExt(contentTypeHeader: string | null): {
@@ -633,16 +769,86 @@ export function formatFeishuPlainText(body: string): string {
     .trim();
 }
 
+function splitGfmTableRow(line: string): string[] | null {
+  if (!line.includes("|")) {
+    return null;
+  }
+  const trimmed = line.trim();
+  const rawCells: string[] = [];
+  let current = "";
+  for (let i = 0; i < trimmed.length; i += 1) {
+    const ch = trimmed[i] ?? "";
+    if (ch === "\\" && trimmed[i + 1] === "|") {
+      current += "|";
+      i += 1;
+      continue;
+    }
+    if (ch === "|") {
+      rawCells.push(current.trim());
+      current = "";
+      continue;
+    }
+    current += ch;
+  }
+  rawCells.push(current.trim());
+  if (trimmed.startsWith("|") && rawCells[0] === "") {
+    rawCells.shift();
+  }
+  if (trimmed.endsWith("|") && rawCells[rawCells.length - 1] === "") {
+    rawCells.pop();
+  }
+  return rawCells.length > 0 ? rawCells : null;
+}
+
+function isGfmTableSeparatorRow(line: string, expectedCols: number): boolean {
+  const cells = splitGfmTableRow(line);
+  if (!cells || cells.length !== expectedCols) {
+    return false;
+  }
+  return cells.every((cell) => /^:?-{1,}:?$/.test(cell));
+}
+
+function formatGfmTableAsBullets(headers: string[], dataRows: string[][]): string[] {
+  if (dataRows.length === 0) {
+    const headerSummary = headers
+      .filter((h) => h.length > 0)
+      .map((h) => `**${h}**`)
+      .join(" · ");
+    return headerSummary.length > 0 ? [`- ${headerSummary}`] : [];
+  }
+  const out: string[] = [];
+  for (const row of dataRows) {
+    const colCount = Math.max(headers.length, row.length);
+    const pairs: string[] = [];
+    for (let c = 0; c < colCount; c += 1) {
+      const key = headers[c] ?? "";
+      const val = row[c] ?? "";
+      if (key && val) {
+        pairs.push(`**${key}**: ${val}`);
+      } else if (key) {
+        pairs.push(`**${key}**: -`);
+      } else if (val) {
+        pairs.push(val);
+      }
+    }
+    if (pairs.length > 0) {
+      out.push(`- ${pairs.join(" · ")}`);
+    }
+  }
+  return out;
+}
+
 /**
- * Converts Markdown headings unsupported by Feishu interactive card markdown
- * into bold lines so card content renders cleanly.
+ * Converts Markdown headings and GFM tables unsupported by Feishu interactive
+ * card v1 markdown into bold/bullet lines so card content renders cleanly.
  */
 export function sanitizeFeishuCardMarkdown(body: string): string {
   const lines = body.replace(/\r\n/g, "\n").split("\n");
   const out: string[] = [];
   let inCodeBlock = false;
 
-  for (const rawLine of lines) {
+  for (let i = 0; i < lines.length; i += 1) {
+    const rawLine = lines[i] ?? "";
     if (rawLine.trimStart().startsWith("```")) {
       inCodeBlock = !inCodeBlock;
       out.push(rawLine);
@@ -652,6 +858,31 @@ export function sanitizeFeishuCardMarkdown(body: string): string {
       out.push(rawLine);
       continue;
     }
+
+    const nextLine = lines[i + 1];
+    if (nextLine !== undefined) {
+      const headerCells = splitGfmTableRow(rawLine);
+      if (headerCells && isGfmTableSeparatorRow(nextLine, headerCells.length)) {
+        const dataRows: string[][] = [];
+        let j = i + 2;
+        while (j < lines.length) {
+          const rowLine = lines[j] ?? "";
+          if (rowLine.trim().length === 0 || rowLine.trimStart().startsWith("```")) {
+            break;
+          }
+          const cells = splitGfmTableRow(rowLine);
+          if (!cells) {
+            break;
+          }
+          dataRows.push(cells);
+          j += 1;
+        }
+        out.push(...formatGfmTableAsBullets(headerCells, dataRows));
+        i = j - 1;
+        continue;
+      }
+    }
+
     const headingMatch = rawLine.match(/^\s{0,3}#{1,6}\s+(.+?)\s*#*$/);
     if (headingMatch?.[1]) {
       out.push(`**${headingMatch[1]}**`);
@@ -661,6 +892,164 @@ export function sanitizeFeishuCardMarkdown(body: string): string {
   }
 
   return out.join("\n").trim();
+}
+
+function splitLineByUtf8CodePoints(line: string, maxBytes: number): string[] {
+  const limit = Math.max(1, maxBytes);
+  const parts: string[] = [];
+  let current = "";
+  let currentBytes = 0;
+  for (const ch of line) {
+    const chBytes = Buffer.byteLength(ch, "utf8");
+    if (current.length > 0 && currentBytes + chBytes > limit) {
+      parts.push(current);
+      current = ch;
+      currentBytes = chBytes;
+    } else {
+      current += ch;
+      currentBytes += chBytes;
+    }
+  }
+  if (current.length > 0 || parts.length === 0) {
+    parts.push(current);
+  }
+  return parts;
+}
+
+/**
+ * Splits a card body into UTF-8-safe chunks not exceeding `maxBytes`, preferring
+ * paragraph and line boundaries, preserving multi-byte UTF-8 characters, and
+ * closing/reopening fenced code blocks across chunk boundaries.
+ */
+export function splitFeishuCardBody(body: string, maxBytes = MAX_FEISHU_CARD_BODY_BYTES): string[] {
+  const normalized = body.replace(/\r\n/g, "\n");
+  if (Buffer.byteLength(normalized, "utf8") <= maxBytes) {
+    return [normalized];
+  }
+
+  const lines = normalized.split("\n");
+  const chunks: string[] = [];
+  let currentLines: string[] = [];
+  let currentBytes = 0;
+  let openFence: string | null = null;
+  const closingFenceBytes = Buffer.byteLength("\n```", "utf8");
+
+  const flushChunk = (closeOpenFence: boolean): void => {
+    if (currentLines.length === 0) {
+      return;
+    }
+    const content =
+      closeOpenFence && openFence !== null
+        ? [...currentLines, "```"].join("\n")
+        : currentLines.join("\n");
+    chunks.push(content);
+    if (closeOpenFence && openFence !== null) {
+      currentLines = [openFence];
+      currentBytes = Buffer.byteLength(openFence, "utf8");
+    } else {
+      currentLines = [];
+      currentBytes = 0;
+    }
+  };
+
+  const findPreferredParagraphBreak = (): number => {
+    if (openFence !== null || currentLines.length < 3) {
+      return -1;
+    }
+    const minIndex = Math.floor(currentLines.length * 0.4);
+    for (let k = currentLines.length - 1; k >= minIndex; k -= 1) {
+      if ((currentLines[k] ?? "").trim().length === 0) {
+        return k;
+      }
+    }
+    return -1;
+  };
+
+  for (const line of lines) {
+    const trimmedStart = line.trimStart();
+    const isFenceLine = trimmedStart.startsWith("```");
+    const lineBytes = Buffer.byteLength(line, "utf8");
+    const nextFence = isFenceLine ? (openFence === null ? trimmedStart : null) : openFence;
+    const reserve = nextFence !== null ? closingFenceBytes : 0;
+    const sepBytes = currentLines.length > 0 ? 1 : 0;
+
+    if (currentLines.length > 0 && currentBytes + sepBytes + lineBytes + reserve > maxBytes) {
+      // Avoid leaving a bare opening fence at the end of a chunk.
+      if (openFence !== null && currentLines.length === 1 && currentLines[0] === openFence) {
+        // Fall through to split this oversized line inside the open fence.
+      } else if (
+        openFence !== null &&
+        currentLines[currentLines.length - 1] === openFence &&
+        currentLines.length > 1
+      ) {
+        const savedFence: string = openFence;
+        const reopened: string = currentLines.pop() ?? savedFence;
+        openFence = null;
+        flushChunk(false);
+        openFence = reopened;
+        currentLines = [reopened];
+        currentBytes = Buffer.byteLength(reopened, "utf8");
+      } else {
+        const breakIdx = findPreferredParagraphBreak();
+        if (breakIdx >= 0) {
+          const head = currentLines.slice(0, breakIdx);
+          const tail = currentLines.slice(breakIdx + 1);
+          if (head.length > 0) {
+            chunks.push(head.join("\n"));
+          }
+          currentLines = tail;
+          currentBytes = tail.length > 0 ? Buffer.byteLength(tail.join("\n"), "utf8") : 0;
+        } else {
+          flushChunk(openFence !== null);
+        }
+      }
+    }
+
+    const updatedSepBytes = currentLines.length > 0 ? 1 : 0;
+    if (
+      currentBytes + updatedSepBytes + lineBytes + reserve > maxBytes &&
+      !isFenceLine &&
+      lineBytes > 0
+    ) {
+      const availableForLine = Math.max(1, maxBytes - currentBytes - updatedSepBytes - reserve);
+      const freshAvailable = Math.max(
+        1,
+        maxBytes -
+          (openFence !== null ? Buffer.byteLength(openFence, "utf8") + 1 + closingFenceBytes : 0),
+      );
+      const parts = splitLineByUtf8CodePoints(
+        line,
+        currentLines.length > 0 && availableForLine >= Math.min(16, freshAvailable)
+          ? availableForLine
+          : freshAvailable,
+      );
+      for (let p = 0; p < parts.length; p += 1) {
+        const part = parts[p] ?? "";
+        const partBytes = Buffer.byteLength(part, "utf8");
+        const pSep = currentLines.length > 0 ? 1 : 0;
+        if (
+          currentLines.length > 0 &&
+          !(openFence !== null && currentLines.length === 1 && currentLines[0] === openFence) &&
+          currentBytes + pSep + partBytes + reserve > maxBytes
+        ) {
+          flushChunk(openFence !== null);
+        }
+        const finalSep = currentLines.length > 0 ? 1 : 0;
+        currentLines.push(part);
+        currentBytes += finalSep + partBytes;
+      }
+      continue;
+    }
+
+    currentLines.push(line);
+    currentBytes += updatedSepBytes + lineBytes;
+    if (isFenceLine) {
+      openFence = nextFence;
+    }
+  }
+
+  flushChunk(false);
+  return chunks.filter((c) => c.length > 0).length > 0 ? chunks : [normalized];
 }
 
 /**
@@ -775,6 +1164,7 @@ export class FeishuAdapter implements ChannelAdapter {
   private readonly outboundImages: boolean;
   private readonly dialogueCardMode?: boolean;
   private readonly replyInThreadMode: FeishuReplyInThreadMode;
+  private readonly sdkClient?: FeishuSdkMessageGetClient;
   private readonly wsClientFactory?: FeishuWsClientFactory;
   private readonly wsReconnectWatchdogMs: number;
   private readonly onError?: (context: string, err: unknown) => void;
@@ -813,6 +1203,7 @@ export class FeishuAdapter implements ChannelAdapter {
     this.dialogueCardMode = options.dialogueCardMode;
     this.replyInThreadMode =
       options.replyInThreadMode ?? parseReplyInThreadMode(process.env.PA_FEISHU_REPLY_IN_THREAD);
+    this.sdkClient = options.sdkClient;
     this.wsClientFactory = options.wsClientFactory;
     this.wsReconnectWatchdogMs =
       options.wsReconnectWatchdogMs !== undefined
@@ -1338,6 +1729,94 @@ export class FeishuAdapter implements ChannelAdapter {
     return { ok: true, messageId: parsed.data.data?.message_id };
   }
 
+  private resolveTargetReceiveIdType(targetReceiveId: string): FeishuReceiveIdType {
+    return targetReceiveId.startsWith("ou_")
+      ? "open_id"
+      : targetReceiveId.startsWith("oc_")
+        ? "chat_id"
+        : this.receiveIdType;
+  }
+
+  private async postWithThreadFallback(params: {
+    token: string;
+    targetReceiveId?: string;
+    threadTargetMsgId?: string;
+    msgType: "text" | "interactive";
+    contentJson: string;
+  }): Promise<{ ok: true; messageId?: string } | { ok: false; error: Error }> {
+    const { token, targetReceiveId, threadTargetMsgId, msgType, contentJson } = params;
+    if (threadTargetMsgId) {
+      const replyUrl = `${this.apiBaseUrl}/open-apis/im/v1/messages/${encodeURIComponent(threadTargetMsgId)}/reply`;
+      const replyResult = await this.postMessagePayload(replyUrl, token, {
+        msg_type: msgType,
+        content: contentJson,
+        reply_in_thread: true,
+      });
+      if (replyResult.ok) {
+        return { ok: true, messageId: replyResult.messageId };
+      }
+      if (!replyResult.unreplyable || !targetReceiveId) {
+        return { ok: false, error: replyResult.error };
+      }
+      this.logInfo(
+        `[feishu] thread reply fallback to /messages target=${threadTargetMsgId}: ${replyResult.error.message}`,
+      );
+    }
+
+    if (!targetReceiveId) {
+      return {
+        ok: false,
+        error: new Error(
+          "FeishuAdapter.sendCard requires a receiveId, defaultReceiveId, or prior inbound chat",
+        ),
+      };
+    }
+    const resolvedReceiveIdType = this.resolveTargetReceiveIdType(targetReceiveId);
+    const url = `${this.apiBaseUrl}/open-apis/im/v1/messages?receive_id_type=${encodeURIComponent(resolvedReceiveIdType)}`;
+    const result = await this.postMessagePayload(url, token, {
+      receive_id: targetReceiveId,
+      msg_type: msgType,
+      content: contentJson,
+    });
+    if (!result.ok) {
+      return { ok: false, error: result.error };
+    }
+    return { ok: true, messageId: result.messageId };
+  }
+
+  private async sendPlainTextChunks(params: {
+    token: string;
+    targetReceiveId?: string;
+    threadTargetMsgId?: string;
+    text: string;
+    alreadyPrefixed?: boolean;
+  }): Promise<{ ok: true; messageId?: string } | { ok: false; error: Error }> {
+    const { token, targetReceiveId, threadTargetMsgId, text, alreadyPrefixed } = params;
+    const rawText = text.length > 0 ? text : "（空回复）";
+    const needsChunk = Buffer.byteLength(rawText, "utf8") > MAX_FEISHU_CARD_BODY_BYTES;
+    const chunks = needsChunk
+      ? splitFeishuCardBody(rawText, MAX_FEISHU_CARD_BODY_BYTES - 24)
+      : [rawText];
+    let lastMessageId: string | undefined;
+    for (let i = 0; i < chunks.length; i += 1) {
+      const chunk = chunks[i] ?? "";
+      const chunkText =
+        !alreadyPrefixed && chunks.length > 1 ? `[${i + 1}/${chunks.length}]\n${chunk}` : chunk;
+      const result = await this.postWithThreadFallback({
+        token,
+        targetReceiveId,
+        threadTargetMsgId,
+        msgType: "text",
+        contentJson: JSON.stringify({ text: chunkText }),
+      });
+      if (!result.ok) {
+        return result;
+      }
+      lastMessageId = result.messageId;
+    }
+    return { ok: true, messageId: lastMessageId };
+  }
+
   async sendCard(
     card: LayeredCard,
     receiveId?: string,
@@ -1365,59 +1844,79 @@ export class FeishuAdapter implements ChannelAdapter {
       Boolean(card.telemetry);
     const sendAsPlainText =
       card.kind === "dialogue" && !hasRichCardContent && this.dialogueCardMode !== true;
-    const msgType = sendAsPlainText ? "text" : "interactive";
-
-    let payloadContent: Record<string, unknown>;
-    if (sendAsPlainText) {
-      payloadContent = {
-        text: formatFeishuPlainText(card.body) || formatFeishuPlainText(card.title) || "（空回复）",
-      };
-    } else {
-      const { resolvedCard, imageNotes } = await this.resolveCardImages(card);
-      payloadContent = formatFeishuInteractiveCard(resolvedCard, { imageNotes });
-    }
 
     const token = await this.getTenantAccessToken();
-    const contentJson = JSON.stringify(payloadContent);
 
-    if (threadTargetMsgId) {
-      const replyUrl = `${this.apiBaseUrl}/open-apis/im/v1/messages/${encodeURIComponent(threadTargetMsgId)}/reply`;
-      const replyResult = await this.postMessagePayload(replyUrl, token, {
-        msg_type: msgType,
-        content: contentJson,
-        reply_in_thread: true,
+    if (sendAsPlainText) {
+      const plainText =
+        formatFeishuPlainText(card.body) || formatFeishuPlainText(card.title) || "（空回复）";
+      const result = await this.sendPlainTextChunks({
+        token,
+        targetReceiveId,
+        threadTargetMsgId,
+        text: plainText,
       });
-      if (replyResult.ok) {
-        return replyResult.messageId;
+      if (!result.ok) {
+        throw result.error;
       }
-      if (!replyResult.unreplyable || !targetReceiveId) {
-        throw replyResult.error;
-      }
-      this.logInfo(
-        `[feishu] thread reply fallback to /messages target=${threadTargetMsgId}: ${replyResult.error.message}`,
-      );
+      return result.messageId;
     }
 
-    if (!targetReceiveId) {
-      throw new Error(
-        "FeishuAdapter.sendCard requires a receiveId, defaultReceiveId, or prior inbound chat",
+    const { resolvedCard, imageNotes } = await this.resolveCardImages(card);
+    const sanitizedBody = sanitizeFeishuCardMarkdown(resolvedCard.body);
+    const chunks =
+      Buffer.byteLength(sanitizedBody, "utf8") > MAX_FEISHU_CARD_BODY_BYTES
+        ? splitFeishuCardBody(sanitizedBody, MAX_FEISHU_CARD_BODY_BYTES - 24)
+        : [sanitizedBody];
+
+    let lastMessageId: string | undefined;
+    for (let i = 0; i < chunks.length; i += 1) {
+      const isLast = i === chunks.length - 1;
+      const chunk = chunks[i] ?? "";
+      const chunkBody = chunks.length > 1 ? `[${i + 1}/${chunks.length}]\n${chunk}` : chunk;
+      const chunkCard: LayeredCard = {
+        ...resolvedCard,
+        body: chunkBody,
+        images: isLast ? resolvedCard.images : undefined,
+        actions: isLast ? resolvedCard.actions : undefined,
+        telemetry: isLast ? resolvedCard.telemetry : undefined,
+      };
+      const payloadContent = formatFeishuInteractiveCard(chunkCard, {
+        imageNotes: isLast ? imageNotes : [],
+      });
+      const result = await this.postWithThreadFallback({
+        token,
+        targetReceiveId,
+        threadTargetMsgId,
+        msgType: "interactive",
+        contentJson: JSON.stringify(payloadContent),
+      });
+      if (result.ok) {
+        lastMessageId = result.messageId;
+        continue;
+      }
+
+      this.logInfo(
+        `[feishu] interactive card send failed, falling back to plain text: ${result.error.message}`,
       );
+      const fallbackText =
+        formatFeishuPlainText(chunkCard.body) ||
+        formatFeishuPlainText(chunkCard.title) ||
+        "（空回复）";
+      const fallbackResult = await this.sendPlainTextChunks({
+        token,
+        targetReceiveId,
+        threadTargetMsgId,
+        text: fallbackText,
+        alreadyPrefixed: chunks.length > 1,
+      });
+      if (!fallbackResult.ok) {
+        throw result.error;
+      }
+      lastMessageId = fallbackResult.messageId;
     }
-    const resolvedReceiveIdType: FeishuReceiveIdType = targetReceiveId.startsWith("ou_")
-      ? "open_id"
-      : targetReceiveId.startsWith("oc_")
-        ? "chat_id"
-        : this.receiveIdType;
-    const url = `${this.apiBaseUrl}/open-apis/im/v1/messages?receive_id_type=${encodeURIComponent(resolvedReceiveIdType)}`;
-    const result = await this.postMessagePayload(url, token, {
-      receive_id: targetReceiveId,
-      msg_type: msgType,
-      content: contentJson,
-    });
-    if (!result.ok) {
-      throw result.error;
-    }
-    return result.messageId;
+
+    return lastMessageId;
   }
 
   async updateCard(messageId: string, card: LayeredCard): Promise<void> {
@@ -1531,6 +2030,7 @@ export class FeishuAdapter implements ChannelAdapter {
         {
           eventId: header.event_id,
           eventType: header.event_type,
+          token: header.token,
           senderId: event.operator?.open_id ?? event.operator?.user_id ?? "unknown",
           chatId: event.context?.open_chat_id,
           messageId: event.context?.open_message_id,
@@ -1548,6 +2048,7 @@ export class FeishuAdapter implements ChannelAdapter {
       const data = cardActionV1.data;
       await this.handleCardActionEvent(
         {
+          token: data.token,
           senderId: data.open_id ?? data.user_id ?? "unknown",
           chatId: data.open_chat_id,
           messageId: data.open_message_id,
@@ -1598,6 +2099,7 @@ export class FeishuAdapter implements ChannelAdapter {
       await this.handleCardActionEvent({
         eventId: header.event_id,
         eventType: header.event_type,
+        token: header.token,
         senderId: event.operator?.open_id ?? event.operator?.user_id ?? "unknown",
         chatId: event.context?.open_chat_id,
         messageId: event.context?.open_message_id,
@@ -1618,6 +2120,7 @@ export class FeishuAdapter implements ChannelAdapter {
     await this.handleCardActionEvent({
       eventId: data.event_id ?? undefined,
       eventType: data.event_type ?? "card.action.trigger",
+      token: data.token ?? undefined,
       senderId:
         data.operator?.open_id ??
         data.operator?.user_id ??
@@ -1672,11 +2175,19 @@ export class FeishuAdapter implements ChannelAdapter {
     if (
       message.message_type !== "text" &&
       message.message_type !== "post" &&
-      message.message_type !== "image"
+      message.message_type !== "image" &&
+      message.message_type !== "file"
     ) {
       this.logInfo(
         `[feishu] ignoring non-text message type=${message.message_type} id=${message.message_id}`,
       );
+      if (candidateReceiveId) {
+        if (opts?.asyncDispatch) {
+          void this.sendUnsupportedMessageNotice(candidateReceiveId, message.message_type);
+        } else {
+          await this.sendUnsupportedMessageNotice(candidateReceiveId, message.message_type);
+        }
+      }
       return false;
     }
 
@@ -1690,6 +2201,7 @@ export class FeishuAdapter implements ChannelAdapter {
     let cleanedText = "";
     let imageKeys: string[] = [];
     const images: RouterImageAttachment[] = [];
+    let fileMetadata: Record<string, unknown> | undefined;
     let failedCount = 0;
 
     if (message.message_type === "text") {
@@ -1720,6 +2232,45 @@ export class FeishuAdapter implements ChannelAdapter {
         const note = `(注: 有 ${failedCount} 张图片下载失败，可能缺少飞书 im:resource 权限)`;
         cleanedText = cleanedText.length > 0 ? `${cleanedText}\n${note}` : note;
       }
+    } else if (message.message_type === "file") {
+      const parsed = parseFeishuFileContent(rawContent);
+      if (parsed.fileKey) {
+        const fileName = parsed.fileName ?? parsed.fileKey;
+        const downloadedFile = await this.downloadMessageFile(
+          message.message_id,
+          parsed.fileKey,
+          fileName,
+        );
+        if (downloadedFile) {
+          const header = `[附件: ${downloadedFile.fileName} (${downloadedFile.sizeBytes}B) -> ${downloadedFile.localPath}]`;
+          if (downloadedFile.excerpt !== undefined) {
+            const suffix = downloadedFile.truncated ? "\n...(已截断)" : "";
+            cleanedText =
+              downloadedFile.excerpt.length > 0
+                ? `${header}\n\n${downloadedFile.excerpt}${suffix}`
+                : header;
+          } else {
+            cleanedText = header;
+          }
+          fileMetadata = {
+            fileKey: downloadedFile.fileKey,
+            fileName: downloadedFile.fileName,
+            sizeBytes: downloadedFile.sizeBytes,
+            localPath: downloadedFile.localPath,
+            isText: downloadedFile.isText,
+            ...(downloadedFile.truncated !== undefined
+              ? { truncated: downloadedFile.truncated }
+              : {}),
+          };
+        } else {
+          cleanedText = `[附件: ${fileName} 下载失败，可能缺少飞书 im:resource 权限]`;
+          fileMetadata = {
+            fileKey: parsed.fileKey,
+            fileName,
+            downloadFailed: true,
+          };
+        }
+      }
     } else {
       const parsed = parseFeishuImageContent(rawContent);
       if (parsed.imageKey) {
@@ -1737,8 +2288,20 @@ export class FeishuAdapter implements ChannelAdapter {
       }
     }
 
-    if (cleanedText.length === 0 && images.length === 0 && imageKeys.length === 0) {
+    if (
+      cleanedText.length === 0 &&
+      images.length === 0 &&
+      imageKeys.length === 0 &&
+      !fileMetadata
+    ) {
       return false;
+    }
+
+    if (message.parent_id) {
+      const quotedSnippet = await this.fetchParentMessageSnippet(message.parent_id);
+      if (quotedSnippet) {
+        cleanedText = `[引用消息]: ${quotedSnippet}\n\n${cleanedText}`;
+      }
     }
 
     const inbound: ChannelInboundMessage = {
@@ -1758,6 +2321,7 @@ export class FeishuAdapter implements ChannelAdapter {
         ...(message.parent_id ? { parentId: message.parent_id } : {}),
         ...(message.thread_id ? { threadId: message.thread_id } : {}),
         ...(images.length > 0 ? { images } : {}),
+        ...(fileMetadata ? { file: fileMetadata } : {}),
       },
       receivedAt: parseFeishuTimestamp(message.create_time),
     };
@@ -1775,6 +2339,7 @@ export class FeishuAdapter implements ChannelAdapter {
     params: {
       eventId?: string;
       eventType?: string;
+      token?: string;
       senderId: string;
       chatId?: string;
       messageId?: string;
@@ -1787,6 +2352,7 @@ export class FeishuAdapter implements ChannelAdapter {
     const {
       eventId,
       eventType,
+      token,
       senderId,
       chatId,
       messageId,
@@ -1794,7 +2360,10 @@ export class FeishuAdapter implements ChannelAdapter {
       actionTag,
       actionOption,
     } = params;
-    if (eventId && !this.markSeen(this.seenActionEventIds, eventId)) {
+    const dedupKey = eventId
+      ? eventId
+      : `fp:${computeCardActionFingerprint(token, senderId, actionValue)}`;
+    if (!this.markSeen(this.seenActionEventIds, dedupKey)) {
       return;
     }
     const candidateReceiveId =
@@ -2000,6 +2569,157 @@ export class FeishuAdapter implements ChannelAdapter {
         `[feishu] image download error message=${messageId} key=${imageKey}: ${message}`,
       );
       return null;
+    }
+  }
+
+  private async downloadMessageFile(
+    messageId: string,
+    fileKey: string,
+    fileName: string,
+  ): Promise<{
+    fileKey: string;
+    fileName: string;
+    sizeBytes: number;
+    localPath: string;
+    isText: boolean;
+    excerpt?: string;
+    truncated?: boolean;
+  } | null> {
+    try {
+      const token = await this.getTenantAccessToken();
+      const url = `${this.apiBaseUrl}/open-apis/im/v1/messages/${encodeURIComponent(messageId)}/resources/${encodeURIComponent(fileKey)}?type=file`;
+      const response = await this.fetchImpl(url, {
+        method: "GET",
+        headers: {
+          authorization: `Bearer ${token}`,
+        },
+      });
+      if (!response.ok) {
+        this.logInfo(
+          `[feishu] file download failed message=${messageId} key=${fileKey} status=${response.status}`,
+        );
+        return null;
+      }
+
+      const contentLengthRaw = response.headers.get("content-length");
+      if (contentLengthRaw) {
+        const contentLength = Number(contentLengthRaw);
+        if (Number.isFinite(contentLength) && contentLength > MAX_FEISHU_FILE_BYTES) {
+          this.logInfo(
+            `[feishu] file too large message=${messageId} key=${fileKey} contentLength=${contentLength}`,
+          );
+          return null;
+        }
+      }
+
+      const buf = Buffer.from(await response.arrayBuffer());
+      if (buf.byteLength === 0 || buf.byteLength > MAX_FEISHU_FILE_BYTES) {
+        this.logInfo(
+          `[feishu] file rejected message=${messageId} key=${fileKey} bytes=${buf.byteLength}`,
+        );
+        return null;
+      }
+
+      const safeMsgId = sanitizeMediaIdPart(messageId);
+      const safeKey = sanitizeMediaIdPart(fileKey);
+      const safeName = sanitizeAttachmentFileName(fileName, safeKey);
+      fs.mkdirSync(this.mediaDir, { recursive: true });
+      const localPath = path.join(this.mediaDir, `${safeMsgId}-${safeKey}-${safeName}`);
+      fs.writeFileSync(localPath, buf);
+
+      const ext = path.extname(fileName).toLowerCase();
+      const isText = TEXT_LIKE_FILE_EXTENSIONS.has(ext);
+      if (isText) {
+        const { text: excerpt, truncated } = truncateUtf8Buffer(buf, MAX_FEISHU_FILE_EXCERPT_BYTES);
+        return {
+          fileKey,
+          fileName,
+          sizeBytes: buf.byteLength,
+          localPath,
+          isText: true,
+          excerpt,
+          truncated,
+        };
+      }
+
+      return {
+        fileKey,
+        fileName,
+        sizeBytes: buf.byteLength,
+        localPath,
+        isText: false,
+      };
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      this.logInfo(`[feishu] file download error message=${messageId} key=${fileKey}: ${message}`);
+      return null;
+    }
+  }
+
+  private async fetchParentMessageSnippet(parentId: string): Promise<string | undefined> {
+    const messageApi = this.sdkClient?.im?.v1?.message ?? this.wsClient?.im?.v1?.message;
+    if (typeof messageApi?.get !== "function") {
+      return undefined;
+    }
+
+    let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const response = await Promise.race([
+        messageApi.get({ path: { message_id: parentId } }),
+        new Promise<undefined>((resolve) => {
+          timeoutHandle = setTimeout(() => resolve(undefined), FEISHU_PARENT_MESSAGE_TIMEOUT_MS);
+          if (typeof timeoutHandle.unref === "function") {
+            timeoutHandle.unref();
+          }
+        }),
+      ]);
+      if (response === undefined) {
+        return undefined;
+      }
+      const parsed = FeishuParentMessageResponseSchema.safeParse(response);
+      if (!parsed.success || (parsed.data.code !== undefined && parsed.data.code !== 0)) {
+        return undefined;
+      }
+      const item = parsed.data.data?.items?.[0];
+      if (!item) {
+        return undefined;
+      }
+      const msgType = item.msg_type ?? item.message_type ?? "";
+      const rawContent = item.body?.content ?? "";
+      const extracted = extractFeishuMessageText(msgType, rawContent);
+      if (!extracted) {
+        return undefined;
+      }
+      return truncateChars(extracted, MAX_FEISHU_QUOTED_TEXT_CHARS);
+    } catch {
+      return undefined;
+    } finally {
+      if (timeoutHandle !== undefined) {
+        clearTimeout(timeoutHandle);
+      }
+    }
+  }
+
+  private async sendUnsupportedMessageNotice(
+    receiveId: string,
+    messageType: string,
+  ): Promise<void> {
+    try {
+      const label = UNSUPPORTED_MESSAGE_LABELS[messageType] ?? `「${messageType}」`;
+      const text = `暂不支持${label}消息，目前支持文字、富文本、图片和常见文件（如 .txt/.md/.json/.pdf 等）。请改用文字或文件发送～`;
+      const token = await this.getTenantAccessToken();
+      const receiveIdType = this.resolveTargetReceiveIdType(receiveId);
+      const url = `${this.apiBaseUrl}/open-apis/im/v1/messages?receive_id_type=${encodeURIComponent(receiveIdType)}`;
+      await this.postMessagePayload(url, token, {
+        receive_id: receiveId,
+        msg_type: "text",
+        content: JSON.stringify({ text }),
+      });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      this.logInfo(
+        `[feishu] unsupported notice failed type=${messageType} target=${receiveId}: ${message}`,
+      );
     }
   }
 

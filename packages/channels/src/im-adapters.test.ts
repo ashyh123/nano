@@ -18,6 +18,7 @@ import {
   parseFeishuImageContent,
   parseFeishuPostContent,
   sanitizeFeishuCardMarkdown,
+  splitFeishuCardBody,
 } from "./feishu-adapter.js";
 import { formatElapsed, TaskProgressTracker, workerRoleLabel } from "./progress-tracker.js";
 import { formatTelegramCard, TelegramAdapter } from "./telegram-adapter.js";
@@ -813,8 +814,11 @@ describe("FeishuAdapter", () => {
     });
 
     // sendCard without explicit receiveId or defaultReceiveId falls back to lastReceiveId
-    await adapter.sendCard(makeCard({ title: "Fallback Reply" }));
+    // (messageCalls[0] is the friendly notice sent for ws-evt-sticker)
     expect(messageCalls[0]?.receive_id).toBe("oc_group_1");
+    expect(String(messageCalls[0]?.content)).toContain("表情贴纸");
+    await adapter.sendCard(makeCard({ title: "Fallback Reply" }));
+    expect(messageCalls[1]?.receive_id).toBe("oc_group_1");
 
     // Card action trigger updates lastReceiveId and dispatches normalized message
     await cardActionHandler?.({
@@ -825,11 +829,11 @@ describe("FeishuAdapter", () => {
     });
 
     await adapter.sendCard(makeCard({ title: "Action Reply" }));
-    expect(messageCalls[1]?.receive_id).toBe("oc_dm_2");
+    expect(messageCalls[2]?.receive_id).toBe("oc_dm_2");
 
     // Explicit receiveId overrides lastReceiveId
     await adapter.sendCard(makeCard({ title: "Explicit Reply" }), "oc_explicit_9");
-    expect(messageCalls[2]?.receive_id).toBe("oc_explicit_9");
+    expect(messageCalls[3]?.receive_id).toBe("oc_explicit_9");
 
     expect(received).toHaveLength(2);
     expect(received[0]).toMatchObject({
@@ -1026,11 +1030,13 @@ describe("FeishuAdapter", () => {
     expect(received).toHaveLength(1);
 
     // sendCard derives receive_id_type from target prefix
+    // (the first async send is the friendly sticker notice to ou_person_1)
+    const beforeSendCount = sentTargets.length;
     await adapter.sendCard(makeCard({ title: "To OpenId" }));
     await adapter.sendCard(makeCard({ title: "To ChatId" }), "oc_group_99");
-    expect(sentTargets).toEqual(["ou_person_1", "oc_group_99"]);
-    expect(sentUrls[0]).toContain("receive_id_type=open_id");
-    expect(sentUrls[1]).toContain("receive_id_type=chat_id");
+    expect(sentTargets.slice(beforeSendCount)).toEqual(["ou_person_1", "oc_group_99"]);
+    expect(sentUrls[beforeSendCount]).toContain("receive_id_type=open_id");
+    expect(sentUrls[beforeSendCount + 1]).toContain("receive_id_type=chat_id");
 
     // Redacts all secrets in thrown sendCard errors
     shouldLeakToken = true;
@@ -2284,6 +2290,494 @@ describe("FeishuAdapter", () => {
       }
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
+  });
+
+  it("converts GFM markdown tables to readable bullets while preserving pipes inside fenced code blocks", () => {
+    const input = [
+      "## 指标概览",
+      "| 指标 | 数值 | 状态 |",
+      "| --- | :---: | ---: |",
+      "| CPU | 42% | 正常 |",
+      "| 内存 | 71% | \\|告警\\| |",
+      "| 空列 |  | 待定 |",
+      "",
+      "```sql",
+      "| id | name |",
+      "| --- | --- |",
+      "| 1 | keep_pipe |",
+      "```",
+    ].join("\n");
+
+    const sanitized = sanitizeFeishuCardMarkdown(input);
+    expect(sanitized).toBe(
+      [
+        "**指标概览**",
+        "- **指标**: CPU · **数值**: 42% · **状态**: 正常",
+        "- **指标**: 内存 · **数值**: 71% · **状态**: |告警|",
+        "- **指标**: 空列 · **数值**: - · **状态**: 待定",
+        "",
+        "```sql",
+        "| id | name |",
+        "| --- | --- |",
+        "| 1 | keep_pipe |",
+        "```",
+      ].join("\n"),
+    );
+
+    const headerOnly = sanitizeFeishuCardMarkdown("| A | B |\n| - | - |");
+    expect(headerOnly).toBe("- **A** · **B**");
+  });
+
+  it("chunks UTF-8 bodies cleanly with balanced code fences and falls back to plain text on card API error", async () => {
+    // 1. Multi-byte UTF-8 safety (CJK + emoji)
+    const multiByte = `${"中文测试🚀".repeat(25)}\n\n${"第二段内容✨".repeat(25)}`;
+    const mbChunks = splitFeishuCardBody(multiByte, 120);
+    expect(mbChunks.length).toBeGreaterThan(1);
+    for (const chunk of mbChunks) {
+      expect(Buffer.byteLength(chunk, "utf8")).toBeLessThanOrEqual(120);
+      expect(chunk).not.toContain("\uFFFD");
+    }
+    expect(mbChunks.join("")).not.toHaveLength(0);
+
+    // 2. Fenced code block closing/reopening across chunks
+    const codeBody = [
+      "开头说明",
+      "",
+      "```ts",
+      ...Array.from({ length: 12 }, (_, idx) => `const value${idx} = ${idx}; // sample line`),
+      "```",
+      "",
+      "结尾说明",
+    ].join("\n");
+    const codeChunks = splitFeishuCardBody(codeBody, 180);
+    expect(codeChunks.length).toBeGreaterThan(1);
+    for (const chunk of codeChunks) {
+      const fenceLines = chunk.split("\n").filter((l) => l.trimStart().startsWith("```"));
+      expect(fenceLines.length % 2).toBe(0);
+    }
+    expect(codeChunks.some((c) => c.includes("```ts"))).toBe(true);
+
+    // 3. sendCardWithId splits >12KB interactive card and attaches actions only on final chunk
+    const sentMessages: Array<{ msg_type: string; content: string }> = [];
+    let msgCounter = 0;
+    const chunkFetch: typeof fetch = async (input, init) => {
+      if (String(input).endsWith("/open-apis/auth/v3/tenant_access_token/internal")) {
+        return jsonResponse({ code: 0, tenant_access_token: "chunk-tok", expire: 3600 });
+      }
+      msgCounter += 1;
+      const body = JSON.parse(String(init?.body ?? "{}")) as {
+        msg_type: string;
+        content: string;
+      };
+      sentMessages.push(body);
+      return jsonResponse({ code: 0, data: { message_id: `om_chunk_${msgCounter}` } });
+    };
+
+    const chunkAdapter = new FeishuAdapter({
+      config: { appId: "cli_chunk", appSecret: "sec-chunk" },
+      defaultReceiveId: "oc_chunk",
+      apiBaseUrl: "https://feishu.test.local",
+      fetchImpl: chunkFetch,
+    });
+
+    const hugeParagraphs = Array.from(
+      { length: 40 },
+      (_, idx) => `第 ${idx + 1} 段：${"长文本内容用于验证自动分片。".repeat(12)}`,
+    ).join("\n\n");
+    const finalMsgId = await chunkAdapter.sendCardWithId(
+      makeCard({
+        kind: "task",
+        title: "超长任务报告",
+        body: hugeParagraphs,
+        actions: [{ id: "btn-1", label: "确认", command: "/confirm" }],
+      }),
+    );
+
+    expect(sentMessages.length).toBeGreaterThan(1);
+    expect(finalMsgId).toBe(`om_chunk_${sentMessages.length}`);
+    for (let i = 0; i < sentMessages.length; i += 1) {
+      const payload = JSON.parse(sentMessages[i]?.content ?? "{}") as {
+        elements: Array<Record<string, unknown>>;
+      };
+      expect(sentMessages[i]?.msg_type).toBe("interactive");
+      const md = String(payload.elements[0]?.content ?? "");
+      expect(md.startsWith(`[${i + 1}/${sentMessages.length}]\n`)).toBe(true);
+      const hasAction = payload.elements.some((el) => el.tag === "action");
+      expect(hasAction).toBe(i === sentMessages.length - 1);
+    }
+
+    // 4. Card-to-plain-text failover when interactive API returns error
+    const failoverCalls: Array<{ msg_type: string; content: string }> = [];
+    const failoverAdapter = new FeishuAdapter({
+      config: { appId: "cli_failover", appSecret: "sec-failover" },
+      defaultReceiveId: "oc_failover",
+      apiBaseUrl: "https://feishu.test.local",
+      fetchImpl: async (input, init) => {
+        if (String(input).endsWith("/open-apis/auth/v3/tenant_access_token/internal")) {
+          return jsonResponse({ code: 0, tenant_access_token: "failover-tok", expire: 3600 });
+        }
+        const body = JSON.parse(String(init?.body ?? "{}")) as {
+          msg_type: string;
+          content: string;
+        };
+        failoverCalls.push(body);
+        if (body.msg_type === "interactive") {
+          return jsonResponse({ code: 230099, msg: "card schema invalid" }, 400);
+        }
+        return jsonResponse({ code: 0, data: { message_id: "om_text_fallback" } });
+      },
+    });
+
+    const fallbackId = await failoverAdapter.sendCardWithId(
+      makeCard({
+        kind: "task",
+        title: "Fallback Card",
+        body: "## 降级标题\n正文内容",
+      }),
+    );
+    expect(fallbackId).toBe("om_text_fallback");
+    expect(failoverCalls).toHaveLength(2);
+    expect(failoverCalls[0]?.msg_type).toBe("interactive");
+    expect(failoverCalls[1]?.msg_type).toBe("text");
+    expect(JSON.parse(failoverCalls[1]?.content ?? "{}")).toEqual({
+      text: "降级标题\n正文内容",
+    });
+  });
+
+  it("downloads inbound file messages with 8KB UTF-8 excerpt for text files and local path for PDFs", async () => {
+    const mediaDir = fs.mkdtempSync(path.join(os.tmpdir(), "pa-feishu-file-media-"));
+    const longMd = `${"中文日志行abcdef12345\n".repeat(700)}`;
+    const pdfBytes = Buffer.from("%PDF-1.7\nfake-binary-pdf-content");
+
+    const fetchMock: typeof fetch = async (input) => {
+      const url = String(input);
+      if (url.endsWith("/open-apis/auth/v3/tenant_access_token/internal")) {
+        return jsonResponse({ code: 0, tenant_access_token: "file-tok", expire: 3600 });
+      }
+      if (url.includes("/resources/fk_md?type=file")) {
+        return new Response(Buffer.from(longMd, "utf8"), { status: 200 });
+      }
+      if (url.includes("/resources/fk_pdf?type=file")) {
+        return new Response(pdfBytes, { status: 200 });
+      }
+      return jsonResponse({ code: 404, msg: "not found" }, 404);
+    };
+
+    try {
+      let capturedDispatcher: EventDispatcher | null = null;
+      const adapter = new FeishuAdapter({
+        config: { appId: "cli_file", appSecret: "sec-file" },
+        apiBaseUrl: "https://feishu.test.local",
+        mediaDir,
+        fetchImpl: fetchMock,
+        wsClientFactory: () => ({
+          start: async ({ eventDispatcher }) => {
+            capturedDispatcher = eventDispatcher;
+          },
+          close: () => {},
+        }),
+      });
+
+      const received: ChannelInboundMessage[] = [];
+      adapter.onMessage((msg) => {
+        received.push(msg);
+      });
+
+      await adapter.start();
+      const receiveHandler = (capturedDispatcher as unknown as EventDispatcher).handles.get(
+        "im.message.receive_v1",
+      );
+
+      await receiveHandler?.({
+        event_id: "evt-file-md",
+        sender: { sender_id: { open_id: "ou_file" } },
+        message: {
+          message_id: "om_file_md",
+          chat_id: "oc_file_1",
+          chat_type: "p2p",
+          message_type: "file",
+          content: JSON.stringify({ file_key: "fk_md", file_name: "notes.md" }),
+        },
+      });
+
+      await receiveHandler?.({
+        event_id: "evt-file-pdf",
+        sender: { sender_id: { open_id: "ou_file" } },
+        message: {
+          message_id: "om_file_pdf",
+          chat_id: "oc_file_1",
+          chat_type: "p2p",
+          message_type: "file",
+          content: JSON.stringify({ file_key: "fk_pdf", file_name: "report.pdf" }),
+        },
+      });
+
+      expect(received).toHaveLength(2);
+      const mdMsg = received[0];
+      expect(mdMsg?.text).toContain("[附件: notes.md");
+      expect(mdMsg?.text).toContain("中文日志行");
+      expect(mdMsg?.text).toContain("...(已截断)");
+      expect(mdMsg?.text).not.toContain("\uFFFD");
+      const mdFile = mdMsg?.metadata?.file as {
+        localPath: string;
+        isText: boolean;
+        truncated?: boolean;
+      };
+      expect(mdFile.isText).toBe(true);
+      expect(mdFile.truncated).toBe(true);
+      expect(fs.existsSync(mdFile.localPath)).toBe(true);
+
+      const pdfMsg = received[1];
+      const pdfFile = pdfMsg?.metadata?.file as {
+        fileName: string;
+        sizeBytes: number;
+        localPath: string;
+        isText: boolean;
+      };
+      expect(pdfFile.isText).toBe(false);
+      expect(pdfFile.fileName).toBe("report.pdf");
+      expect(pdfFile.sizeBytes).toBe(pdfBytes.byteLength);
+      expect(fs.readFileSync(pdfFile.localPath)).toEqual(pdfBytes);
+      expect(pdfMsg?.text).toBe(
+        `[附件: report.pdf (${pdfBytes.byteLength}B) -> ${pdfFile.localPath}]`,
+      );
+
+      await adapter.stop();
+    } finally {
+      fs.rmSync(mediaDir, { recursive: true, force: true });
+    }
+  });
+
+  it("injects quoted parent_id context truncated to 500 chars and skips gracefully when im.v1.message.get is absent", async () => {
+    const longParent = `引用开头-${"测".repeat(600)}`;
+    const getSpy = vi.fn(async ({ path: p }: { path: { message_id: string } }) => {
+      if (p.message_id === "om_parent_ok") {
+        return {
+          code: 0,
+          data: {
+            items: [
+              {
+                message_id: "om_parent_ok",
+                msg_type: "text",
+                body: { content: JSON.stringify({ text: longParent }) },
+              },
+            ],
+          },
+        };
+      }
+      throw new Error("parent not found");
+    });
+
+    let dispatcherWithGet: EventDispatcher | null = null;
+    const adapterWithGet = new FeishuAdapter({
+      config: { appId: "cli_quote", appSecret: "sec-quote" },
+      fetchImpl: async () => jsonResponse({ code: 0 }),
+      sdkClient: {
+        im: { v1: { message: { get: getSpy } } },
+      },
+      wsClientFactory: () => ({
+        start: async ({ eventDispatcher }) => {
+          dispatcherWithGet = eventDispatcher;
+        },
+        close: () => {},
+      }),
+    });
+
+    const received: ChannelInboundMessage[] = [];
+    adapterWithGet.onMessage((msg) => {
+      received.push(msg);
+    });
+    await adapterWithGet.start();
+    const handlerWithGet = (dispatcherWithGet as unknown as EventDispatcher).handles.get(
+      "im.message.receive_v1",
+    );
+
+    await handlerWithGet?.({
+      event_id: "evt-q-1",
+      sender: { sender_id: { open_id: "ou_q" } },
+      message: {
+        message_id: "om_reply_1",
+        chat_id: "oc_q",
+        parent_id: "om_parent_ok",
+        message_type: "text",
+        content: JSON.stringify({ text: "回复这条" }),
+      },
+    });
+    await handlerWithGet?.({
+      event_id: "evt-q-2",
+      sender: { sender_id: { open_id: "ou_q" } },
+      message: {
+        message_id: "om_reply_2",
+        chat_id: "oc_q",
+        parent_id: "om_parent_missing",
+        message_type: "text",
+        content: JSON.stringify({ text: "父消息失败也要正常投递" }),
+      },
+    });
+
+    expect(getSpy).toHaveBeenCalledTimes(2);
+    expect(received).toHaveLength(2);
+    const expectedSnippet = Array.from(longParent).slice(0, 500).join("");
+    expect(received[0]?.text).toBe(`[引用消息]: ${expectedSnippet}\n\n回复这条`);
+    expect(received[1]?.text).toBe("父消息失败也要正常投递");
+    await adapterWithGet.stop();
+
+    // Without im.v1.message.get, skips gracefully without error
+    let dispatcherNoGet: EventDispatcher | null = null;
+    const adapterNoGet = new FeishuAdapter({
+      config: { appId: "cli_noget", appSecret: "sec-noget" },
+      fetchImpl: async () => jsonResponse({ code: 0 }),
+      wsClientFactory: () => ({
+        start: async ({ eventDispatcher }) => {
+          dispatcherNoGet = eventDispatcher;
+        },
+        close: () => {},
+      }),
+    });
+    const receivedNoGet: ChannelInboundMessage[] = [];
+    adapterNoGet.onMessage((msg) => {
+      receivedNoGet.push(msg);
+    });
+    await adapterNoGet.start();
+    const handlerNoGet = (dispatcherNoGet as unknown as EventDispatcher).handles.get(
+      "im.message.receive_v1",
+    );
+    await handlerNoGet?.({
+      event_id: "evt-q-3",
+      sender: { sender_id: { open_id: "ou_q" } },
+      message: {
+        message_id: "om_reply_3",
+        chat_id: "oc_q",
+        parent_id: "om_parent_any",
+        message_type: "text",
+        content: JSON.stringify({ text: "无get接口正常投递" }),
+      },
+    });
+    expect(receivedNoGet).toHaveLength(1);
+    expect(receivedNoGet[0]?.text).toBe("无get接口正常投递");
+    await adapterNoGet.stop();
+  });
+
+  it("sends a friendly Chinese notice for unsupported message types and deduplicates redeliveries", async () => {
+    const sentNotices: Array<{ receive_id: string; text: string }> = [];
+    let shouldFailSend = false;
+
+    let capturedDispatcher: EventDispatcher | null = null;
+    const adapter = new FeishuAdapter({
+      config: { appId: "cli_unsup", appSecret: "sec-unsup" },
+      apiBaseUrl: "https://feishu.test.local",
+      fetchImpl: async (input, init) => {
+        if (String(input).endsWith("/open-apis/auth/v3/tenant_access_token/internal")) {
+          return jsonResponse({ code: 0, tenant_access_token: "unsup-tok", expire: 3600 });
+        }
+        if (shouldFailSend) {
+          throw new Error("network down");
+        }
+        const body = JSON.parse(String(init?.body ?? "{}")) as {
+          receive_id: string;
+          content: string;
+        };
+        const content = JSON.parse(body.content) as { text: string };
+        sentNotices.push({ receive_id: body.receive_id, text: content.text });
+        return jsonResponse({ code: 0, data: { message_id: "om_notice" } });
+      },
+      wsClientFactory: () => ({
+        start: async ({ eventDispatcher }) => {
+          capturedDispatcher = eventDispatcher;
+        },
+        close: () => {},
+      }),
+    });
+
+    const received: ChannelInboundMessage[] = [];
+    adapter.onMessage((msg) => {
+      received.push(msg);
+    });
+    await adapter.start();
+    const receiveHandler = (capturedDispatcher as unknown as EventDispatcher).handles.get(
+      "im.message.receive_v1",
+    );
+
+    const audioEvent = {
+      event_id: "evt-audio-1",
+      sender: { sender_id: { open_id: "ou_u" } },
+      message: {
+        message_id: "om_audio_1",
+        chat_id: "oc_unsup",
+        message_type: "audio",
+        content: JSON.stringify({ file_key: "aud_1" }),
+      },
+    };
+    await receiveHandler?.(audioEvent);
+    // Redelivery with same message_id must not send another notice
+    await receiveHandler?.({ ...audioEvent, event_id: "evt-audio-2" });
+
+    // Send failure is swallowed best-effort
+    shouldFailSend = true;
+    await expect(
+      receiveHandler?.({
+        event_id: "evt-merge-1",
+        sender: { sender_id: { open_id: "ou_u" } },
+        message: {
+          message_id: "om_merge_1",
+          chat_id: "oc_unsup",
+          message_type: "merge_forward",
+          content: "{}",
+        },
+      }),
+    ).resolves.toBeUndefined();
+
+    expect(received).toHaveLength(0);
+    expect(sentNotices).toHaveLength(1);
+    expect(sentNotices[0]?.receive_id).toBe("oc_unsup");
+    expect(sentNotices[0]?.text).toContain("语音");
+
+    await adapter.stop();
+  });
+
+  it("deduplicates V1 card action double-taps without event_id using a 5s SHA-256 fingerprint", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date(1_700_000_001_000));
+
+    const adapter = new FeishuAdapter({
+      config: {
+        appId: "cli_v1_dedup",
+        appSecret: "sec-v1",
+        verificationToken: "v1-token",
+      },
+      fetchImpl: async () => jsonResponse({ code: 0 }),
+    });
+
+    const received: ChannelInboundMessage[] = [];
+    adapter.onMessage((msg) => {
+      received.push(msg);
+    });
+
+    const v1Action = {
+      token: "v1-token",
+      open_id: "ou_tapper",
+      open_chat_id: "oc_v1",
+      open_message_id: "om_card_v1",
+      action: { tag: "button", value: { command: "/snooze t-9 10m" } },
+    };
+
+    await adapter.handleWebhookEvent(v1Action);
+    // Double-tap 1.5s later inside the same 5s bucket is deduplicated
+    vi.setSystemTime(new Date(1_700_000_002_500));
+    await adapter.handleWebhookEvent(v1Action);
+    expect(received).toHaveLength(1);
+
+    // Different action value in the same 5s bucket is allowed
+    await adapter.handleWebhookEvent({
+      ...v1Action,
+      action: { tag: "button", value: { command: "/approve t-9" } },
+    });
+    expect(received).toHaveLength(2);
+
+    // Same action in the next 5s bucket is allowed
+    vi.setSystemTime(new Date(1_700_000_006_000));
+    await adapter.handleWebhookEvent(v1Action);
+    expect(received).toHaveLength(3);
   });
 });
 

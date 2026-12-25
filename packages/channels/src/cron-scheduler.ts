@@ -471,10 +471,13 @@ export interface AddCronJobInput {
   allowPast?: boolean;
 }
 
+export const DEFAULT_CRON_TRIGGER_TIMEOUT_MS = 120_000;
+export const DEFAULT_CRON_MAX_STALE_MS = 4 * 60 * 60 * 1000;
+
 export interface CronRunSummary {
   jobId: string;
   jobName: string;
-  status: "completed" | "failed";
+  status: "completed" | "failed" | "skipped_stale";
   startedAt: string;
   finishedAt: string;
   nextRunAt: string;
@@ -485,6 +488,8 @@ export interface CronSchedulerOptions {
   dbPath: string;
   onTrigger: (job: CronJob) => Promise<void> | void;
   pollIntervalMs?: number;
+  triggerTimeoutMs?: number;
+  maxStaleMs?: number;
 }
 
 function rowToCronJob(raw: unknown): CronJob {
@@ -509,6 +514,8 @@ export class CronScheduler {
   private readonly db: Database.Database;
   private readonly onTrigger: (job: CronJob) => Promise<void> | void;
   private readonly defaultPollIntervalMs: number;
+  private readonly triggerTimeoutMs: number;
+  private readonly maxStaleMs: number;
   private timer: NodeJS.Timeout | null = null;
   private tickInFlight = false;
   private closed = false;
@@ -519,9 +526,21 @@ export class CronScheduler {
       throw new Error("CronScheduler pollIntervalMs must be a positive number");
     }
 
+    const triggerTimeoutMs = options.triggerTimeoutMs ?? DEFAULT_CRON_TRIGGER_TIMEOUT_MS;
+    if (!Number.isFinite(triggerTimeoutMs) || triggerTimeoutMs <= 0) {
+      throw new Error("CronScheduler triggerTimeoutMs must be a positive number");
+    }
+
+    const maxStaleMs = options.maxStaleMs ?? DEFAULT_CRON_MAX_STALE_MS;
+    if (!Number.isFinite(maxStaleMs) || maxStaleMs <= 0) {
+      throw new Error("CronScheduler maxStaleMs must be a positive number");
+    }
+
     this.db = openSqliteDb(options.dbPath, CRON_SCHEMA_SQL);
     this.onTrigger = options.onTrigger;
     this.defaultPollIntervalMs = pollIntervalMs;
+    this.triggerTimeoutMs = triggerTimeoutMs;
+    this.maxStaleMs = maxStaleMs;
   }
 
   addJob(input: AddCronJobInput): CronJob {
@@ -664,6 +683,30 @@ export class CronScheduler {
         const job = rowToCronJob(rawRow);
         const startedAt = nowIso;
         const oneShot = isOneShotSchedule(job.scheduleExpr);
+
+        // Skip stale recurring jobs (e.g. missed morning briefing after sleep)
+        // while still allowing overdue one-shot reminders to fire.
+        if (!oneShot && job.nextRunAt) {
+          const scheduledMs = Date.parse(job.nextRunAt);
+          if (Number.isFinite(scheduledMs) && now.getTime() - scheduledMs > this.maxStaleMs) {
+            const nextRunAt = computeNextRunAt(job.scheduleExpr, now).toISOString();
+            const finishedAt = new Date().toISOString();
+            if (!this.closed) {
+              updateJobStmt.run(startedAt, nextRunAt, "skipped_stale", null, finishedAt, job.id);
+              insertRunStmt.run(job.id, job.name, "skipped_stale", null, startedAt, finishedAt);
+            }
+            summaries.push({
+              jobId: job.id,
+              jobName: job.name,
+              status: "skipped_stale",
+              startedAt,
+              finishedAt,
+              nextRunAt,
+            });
+            continue;
+          }
+        }
+
         let nextRunAt = oneShot ? "" : (job.nextRunAt ?? nowIso);
         let status: "completed" | "failed" = "completed";
         let errorMessage: string | undefined;
@@ -672,7 +715,18 @@ export class CronScheduler {
           if (!oneShot) {
             nextRunAt = computeNextRunAt(job.scheduleExpr, now).toISOString();
           }
-          await this.onTrigger(job);
+
+          // Advance next_run_at (or disable once: job) BEFORE invoking onTrigger
+          // so a crash mid-trigger never causes duplicate execution.
+          if (!this.closed) {
+            if (oneShot) {
+              completeOneShotStmt.run(startedAt, "running", null, startedAt, job.id);
+            } else {
+              updateJobStmt.run(startedAt, nextRunAt, "running", null, startedAt, job.id);
+            }
+          }
+
+          await this.runTriggerWithTimeout(job);
         } catch (err) {
           status = "failed";
           errorMessage = err instanceof Error ? err.message : String(err);
@@ -709,6 +763,33 @@ export class CronScheduler {
       return summaries;
     } finally {
       this.tickInFlight = false;
+    }
+  }
+
+  private async runTriggerWithTimeout(job: CronJob): Promise<void> {
+    let triggerPromise: Promise<void>;
+    try {
+      triggerPromise = Promise.resolve(this.onTrigger(job));
+    } catch (err) {
+      triggerPromise = Promise.reject(err);
+    }
+    triggerPromise.catch(() => {});
+
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      await Promise.race([
+        triggerPromise,
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => {
+            reject(new Error(`Cron job "${job.name}" timed out after ${this.triggerTimeoutMs}ms`));
+          }, this.triggerTimeoutMs);
+          timer.unref?.();
+        }),
+      ]);
+    } finally {
+      if (timer !== undefined) {
+        clearTimeout(timer);
+      }
     }
   }
 

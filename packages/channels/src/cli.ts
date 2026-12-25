@@ -654,6 +654,38 @@ export interface BuildDoctorCardOptions {
 /**
  * Builds a fast, read-only health self-check `[System]` card without leaking any secrets.
  */
+export function buildHelpCard(): LayeredCard {
+  return makeSystemCard(
+    "Nano 常用指令 (/help)",
+    [
+      "**诊断与会话**",
+      "- `/doctor` — 系统健康自检（LLM / 飞书 WS / 会话池 / L1 Vector / Worktrees / 定时）",
+      "- `/new` — 重置当前话题会话上下文",
+      "- `/compact` — 压缩当前会话并写入 L2 摘要与 L3 归档",
+      "- `/prompt-budget` — 查看 16KB 三区 System Prompt 预算占用",
+      "",
+      "**记忆与 Dreaming**",
+      "- `/slots` — 查看 L1 State Slots 当前权威状态",
+      "- `/recap` — 查看最新 L2 Rolling Recap",
+      "- `/obelisk <关键词>` — 检索 Obelisk / L3 历史工程账本",
+      "- `/dream [status|diff|rollback|now [--force]|proposals|approve <id>|reject <id>]`",
+      "",
+      "**任务与 Worktrees**",
+      "- `/tasks` — 查看任务状态",
+      "- `/dispatch <pi|headless|ego|sedna|cua|herdr|dreaming> [auto|agy|codex|devin|gemini|pi|force] <目标>`",
+      "- `/approve <id>` / `/deny <id>` / `/resume <id> [回答]` — 审批或恢复阻塞任务",
+      "- `/msg <id> <内容>` / `/inspect <id>` — 向运行中 Worker 发指令或查看尾部输出",
+      "- `/cancel-wave <waveId>` — 取消并行波次",
+      "- `/worktrees [prune [--force]]` / `/merge <taskId>` / `/discard <taskId>`",
+      "- `/routes [limit]` / `/tern` (`/herdr`)",
+      "",
+      "**提醒与定时**",
+      "- `/remind <时间> <内容>` / `/reminders [--all]` / `/remind snooze <id> [分钟]` / `/remind del <id>` / `/remind test`",
+      "- `/cron [list|add|del]`",
+    ].join("\n"),
+  );
+}
+
 export async function buildDoctorCard(options: BuildDoctorCardOptions): Promise<LayeredCard> {
   const env = options.env ?? process.env;
   const sections: string[] = [];
@@ -2613,6 +2645,11 @@ export async function createCliRuntime(options: CliChannelOptions = {}): Promise
       }
       const result = await memory.obelisk.search(query, 10);
       await channel.sendCard(formatObeliskSearchCard(query, result));
+      return true;
+    }
+
+    if (line === "/help") {
+      await channel.sendCard(buildHelpCard());
       return true;
     }
 
