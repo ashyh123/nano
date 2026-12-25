@@ -400,6 +400,90 @@ CREATE TABLE IF NOT EXISTS pa_attention_weights (
   weight REAL NOT NULL,
   updated_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS l2_recipes (
+  id TEXT PRIMARY KEY,
+  slug TEXT NOT NULL UNIQUE,
+  version INTEGER NOT NULL DEFAULT 1,
+  trigger_signature TEXT NOT NULL,
+  worker_kinds_json TEXT NOT NULL DEFAULT '[]',
+  preconditions_json TEXT NOT NULL DEFAULT '[]',
+  steps_json TEXT NOT NULL DEFAULT '[]',
+  pitfalls_json TEXT NOT NULL DEFAULT '[]',
+  success_count INTEGER NOT NULL DEFAULT 0,
+  failure_count INTEGER NOT NULL DEFAULT 0,
+  status TEXT NOT NULL DEFAULT 'candidate',
+  source_refs_json TEXT NOT NULL DEFAULT '[]',
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_l2_recipes_status_updated
+  ON l2_recipes(status, updated_at DESC);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS l2_recipes_fts USING fts5(
+  slug,
+  trigger_signature,
+  steps_json,
+  pitfalls_json,
+  content='l2_recipes',
+  content_rowid='rowid',
+  tokenize='unicode61'
+);
+
+CREATE TRIGGER IF NOT EXISTS l2_recipes_ai AFTER INSERT ON l2_recipes BEGIN
+  INSERT INTO l2_recipes_fts(rowid, slug, trigger_signature, steps_json, pitfalls_json)
+  VALUES (new.rowid, new.slug, new.trigger_signature, new.steps_json, new.pitfalls_json);
+END;
+
+CREATE TRIGGER IF NOT EXISTS l2_recipes_ad AFTER DELETE ON l2_recipes BEGIN
+  INSERT INTO l2_recipes_fts(l2_recipes_fts, rowid, slug, trigger_signature, steps_json, pitfalls_json)
+  VALUES ('delete', old.rowid, old.slug, old.trigger_signature, old.steps_json, old.pitfalls_json);
+END;
+
+CREATE TRIGGER IF NOT EXISTS l2_recipes_au AFTER UPDATE ON l2_recipes BEGIN
+  INSERT INTO l2_recipes_fts(l2_recipes_fts, rowid, slug, trigger_signature, steps_json, pitfalls_json)
+  VALUES ('delete', old.rowid, old.slug, old.trigger_signature, old.steps_json, old.pitfalls_json);
+  INSERT INTO l2_recipes_fts(rowid, slug, trigger_signature, steps_json, pitfalls_json)
+  VALUES (new.rowid, new.slug, new.trigger_signature, new.steps_json, new.pitfalls_json);
+END;
+
+CREATE TABLE IF NOT EXISTS pa_staged_drafts (
+  id TEXT PRIMARY KEY,
+  source TEXT NOT NULL,
+  trigger_summary TEXT NOT NULL,
+  title TEXT NOT NULL,
+  preview TEXT NOT NULL,
+  action_kind TEXT NOT NULL,
+  action_payload_json TEXT NOT NULL DEFAULT '{}',
+  autonomy_level TEXT NOT NULL DEFAULT 'assist',
+  status TEXT NOT NULL DEFAULT 'pending',
+  created_at TEXT NOT NULL,
+  resolved_at TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_pa_staged_drafts_status_created
+  ON pa_staged_drafts(status, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS pa_activity_ledger (
+  id TEXT PRIMARY KEY,
+  trigger TEXT NOT NULL,
+  decision TEXT NOT NULL,
+  rationale TEXT NOT NULL,
+  autonomy_level TEXT NOT NULL,
+  artifacts_json TEXT,
+  undo_task_id TEXT,
+  created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_pa_activity_ledger_created
+  ON pa_activity_ledger(created_at DESC);
+
+CREATE TABLE IF NOT EXISTS pa_autonomy_settings (
+  capability TEXT PRIMARY KEY,
+  level TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
 `;
 
 const L1_VEC_TABLE_SQL = `

@@ -2,6 +2,7 @@ import { readFileSync, writeFileSync } from "node:fs";
 import { join, resolve, sep } from "node:path";
 import type { L0Proposal, MemoryWriteBudgetConfig } from "@pa/protocol";
 import type Database from "better-sqlite3";
+import { ActivityLedger } from "./activity-ledger.js";
 import { openMemoryDb } from "./db.js";
 import { DigestQueue } from "./digest-queue.js";
 import { DreamConsolidator } from "./dreaming.js";
@@ -20,7 +21,9 @@ import { L2Compaction } from "./l2-compaction.js";
 import { L3Ledger } from "./l3-ledger.js";
 import { ObeliskAdapter, type ObeliskAdapterOptions } from "./obelisk-adapter.js";
 import { PredictivePrefetcher, type PredictivePrefetcherOptions } from "./prefetch.js";
+import { ProceduralRecipeStore } from "./procedural-recipes.js";
 import { RoutingRecordStore } from "./routing-records.js";
+import { StagedDraftStore } from "./staged-drafts.js";
 import {
   containsForbiddenPromptMarker,
   type RenderDreamedZoneBResult,
@@ -29,6 +32,7 @@ import {
 } from "./system-prompt-budget.js";
 import { TelemetryLedger } from "./telemetry-ledger.js";
 
+export * from "./activity-ledger.js";
 export * from "./db.js";
 export * from "./digest-queue.js";
 export * from "./dreaming.js";
@@ -41,7 +45,9 @@ export * from "./l2-compaction.js";
 export * from "./l3-ledger.js";
 export * from "./obelisk-adapter.js";
 export * from "./prefetch.js";
+export * from "./procedural-recipes.js";
 export * from "./routing-records.js";
+export * from "./staged-drafts.js";
 export * from "./system-prompt-budget.js";
 export * from "./telemetry-ledger.js";
 export type { Database };
@@ -83,6 +89,9 @@ export class MemoryStore {
   readonly graph: L1ContextGraph;
   readonly evals: EvalFlywheel;
   readonly digestQueue: DigestQueue;
+  readonly recipes: ProceduralRecipeStore;
+  readonly drafts: StagedDraftStore;
+  readonly activity: ActivityLedger;
   readonly prefetch: PredictivePrefetcher;
   readonly telemetry: TelemetryLedger;
 
@@ -103,6 +112,9 @@ export class MemoryStore {
     this.graph = new L1ContextGraph(this.db);
     this.evals = new EvalFlywheel(this.db);
     this.digestQueue = new DigestQueue(this.db);
+    this.recipes = new ProceduralRecipeStore(this.db);
+    this.drafts = new StagedDraftStore(this.db);
+    this.activity = new ActivityLedger(this.db);
     this.prefetch = new PredictivePrefetcher(this.l1, options.prefetch, this.graph);
     this.telemetry = new TelemetryLedger(this.db);
   }

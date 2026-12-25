@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
 import {
+  ActivityLedgerEntrySchema,
   ArtifactSchema,
+  AutonomyLevelSchema,
   BatchDispatchSpecSchema,
   BlockEventSchema,
   CapabilityTierSchema,
@@ -31,6 +33,8 @@ import {
   PopupDisplayResultSchema,
   PopupReminderDeliverySchema,
   PopupReminderPayloadSchema,
+  ProceduralRecipeSchema,
+  ProceduralRecipeStatusSchema,
   ProgressEventSchema,
   ProgressKindSchema,
   parseAgentRef,
@@ -40,6 +44,8 @@ import {
   RouteTypeSchema,
   RoutingRecordSchema,
   SocketEventSchema,
+  StagedDraftSchema,
+  StagedDraftStatusSchema,
   StateEventSchema,
   TaskJoinPolicySchema,
   TaskRetryPolicySchema,
@@ -1451,5 +1457,65 @@ describe("@pa/protocol", () => {
     expect(dagSpec.joinPolicy).toBe("all_ok");
     expect(dagSpec.retryPolicy?.maxAttempts).toBe(2);
     expect(dagSpec.verifierGate?.maxFixCycles).toBe(2);
+  });
+
+  it("validates Stage 3 L2_RECIPE, procedural recipes, autonomy, staged drafts, and activity ledger schemas", () => {
+    expect(MemoryLayerSchema.parse("L2_RECIPE")).toBe("L2_RECIPE");
+
+    expect(ProceduralRecipeStatusSchema.options).toEqual(["candidate", "verified", "deprecated"]);
+    const recipe = ProceduralRecipeSchema.parse({
+      id: "rec-1",
+      slug: "deploy-web-app",
+      triggerSignature: "deploy web application to production",
+      workerKinds: ["pi", "headless"],
+      preconditions: ["build passes"],
+      steps: ["run pnpm build", "upload bundle"],
+      pitfalls: ["do not skip migrations"],
+      createdAt: "2026-12-25T02:00:00.000Z",
+      updatedAt: "2026-12-25T02:00:00.000Z",
+    });
+    expect(recipe.version).toBe(1);
+    expect(recipe.successCount).toBe(0);
+    expect(recipe.failureCount).toBe(0);
+    expect(recipe.status).toBe("candidate");
+    expect(recipe.sourceRefs).toEqual([]);
+    expect(() => ProceduralRecipeSchema.parse({ ...recipe, slug: "Bad_Slug!" })).toThrow();
+    expect(() => ProceduralRecipeSchema.parse({ ...recipe, slug: "-leading-dash" })).toThrow();
+
+    expect(AutonomyLevelSchema.options).toEqual(["watch", "assist", "autonomous"]);
+    expect(StagedDraftStatusSchema.options).toEqual([
+      "pending",
+      "approved",
+      "dismissed",
+      "executed",
+    ]);
+
+    const draft = StagedDraftSchema.parse({
+      id: "draft-1",
+      source: "github",
+      triggerSummary: "New issue #42",
+      title: "Draft reply to issue #42",
+      preview: "Thanks for reporting! We will investigate.",
+      actionKind: "reply_issue",
+      createdAt: "2026-12-25T02:00:00.000Z",
+    });
+    expect(draft.actionPayloadJson).toBe("{}");
+    expect(draft.autonomyLevel).toBe("assist");
+    expect(draft.status).toBe("pending");
+    expect(draft.resolvedAt).toBeUndefined();
+
+    const activity = ActivityLedgerEntrySchema.parse({
+      id: "act-1",
+      trigger: "cron:morning-digest",
+      decision: "stage_draft",
+      rationale: "Capability is set to assist",
+      autonomyLevel: "assist",
+      artifactsJson: '{"draftId":"draft-1"}',
+      undoTaskId: "task-undo-1",
+      createdAt: "2026-12-25T02:00:00.000Z",
+    });
+    expect(activity.autonomyLevel).toBe("assist");
+    expect(activity.undoTaskId).toBe("task-undo-1");
+    expect(() => ActivityLedgerEntrySchema.parse({ ...activity, autonomyLevel: "yolo" })).toThrow();
   });
 });

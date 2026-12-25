@@ -3,7 +3,9 @@ import type Database from "better-sqlite3";
 
 export const DEFAULT_EMBEDDING_DIMS = 1024;
 export const DEFAULT_GEMINI_EMBEDDING_MODEL = "gemini-embedding-001";
+export const DEFAULT_OPENAI_COMPAT_EMBEDDING_MODEL = "text-embedding-3-small";
 export const GEMINI_BATCH_EMBED_MAX_ITEMS = 50;
+export const OPENAI_COMPAT_BATCH_EMBED_MAX_ITEMS = 64;
 export const DEFAULT_QUERY_CACHE_MAX_ENTRIES = 256;
 export const DEFAULT_QUERY_CACHE_TTL_MS = 10 * 60 * 1000;
 
@@ -212,11 +214,150 @@ export class GeminiEmbeddingProvider implements EmbeddingProvider {
   }
 }
 
+export interface OpenAiCompatEmbeddingProviderOptions {
+  baseUrl: string;
+  model?: string;
+  dimensions?: number;
+  apiKey?: string;
+  timeoutMs?: number;
+}
+
+interface OpenAiCompatEmbeddingsResponse {
+  data?: Array<{
+    embedding?: unknown;
+    index?: number;
+  }>;
+}
+
+function resolveOpenAiEmbeddingsUrl(baseUrl: string): string {
+  const trimmed = baseUrl.trim().replace(/\/+$/, "");
+  if (!trimmed) {
+    throw new Error("OpenAI-compatible embedding baseUrl must not be empty");
+  }
+  if (trimmed.endsWith("/embeddings")) {
+    return trimmed;
+  }
+  if (trimmed.endsWith("/v1")) {
+    return `${trimmed}/embeddings`;
+  }
+  return `${trimmed}/v1/embeddings`;
+}
+
+function fitAndNormalizeVector(rawValues: unknown, targetDims: number): Float32Array {
+  if (!Array.isArray(rawValues) || rawValues.length === 0) {
+    throw new Error("OpenAI-compatible embedding returned empty or invalid vector");
+  }
+  const vec = new Float32Array(targetDims);
+  const copyLen = Math.min(rawValues.length, targetDims);
+  for (let i = 0; i < copyLen; i++) {
+    const v = rawValues[i];
+    if (typeof v !== "number" || !Number.isFinite(v)) {
+      throw new Error(`OpenAI-compatible embedding contained non-numeric value at index ${i}`);
+    }
+    vec[i] = v;
+  }
+  return normalizeL2(vec);
+}
+
+/**
+ * Local OpenAI-compatible embedding provider (e.g., `mlx-embeddings`, Ollama `/v1/embeddings`).
+ * Applies Matryoshka truncate or zero-pad to `dimensions` followed by L2 normalization.
+ */
+export class OpenAiCompatEmbeddingProvider implements EmbeddingProvider {
+  readonly model: string;
+  readonly dims: number;
+  private readonly endpointUrl: string;
+  private readonly apiKey?: string;
+  private readonly timeoutMs: number;
+
+  constructor(options: OpenAiCompatEmbeddingProviderOptions) {
+    this.endpointUrl = resolveOpenAiEmbeddingsUrl(options.baseUrl);
+    this.model = options.model?.trim() || DEFAULT_OPENAI_COMPAT_EMBEDDING_MODEL;
+    const dims = options.dimensions ?? DEFAULT_EMBEDDING_DIMS;
+    if (!Number.isInteger(dims) || dims <= 0) {
+      throw new Error(`OpenAI-compatible embedding dimensions must be positive (got ${dims})`);
+    }
+    this.dims = dims;
+    const trimmedKey = options.apiKey?.trim();
+    this.apiKey = trimmedKey || undefined;
+    this.timeoutMs = options.timeoutMs ?? 5_000;
+  }
+
+  async embed(text: string, taskType?: EmbeddingTaskType): Promise<Float32Array> {
+    const vectors = await this.embedBatch([text], taskType);
+    const first = vectors[0];
+    if (!first) {
+      throw new Error("OpenAI-compatible embedding returned no vector");
+    }
+    return first;
+  }
+
+  async embedBatch(texts: string[], _taskType?: EmbeddingTaskType): Promise<Float32Array[]> {
+    if (texts.length === 0) {
+      return [];
+    }
+
+    const headers: Record<string, string> = {
+      "Content-Type": "application/json",
+    };
+    if (this.apiKey) {
+      headers.Authorization = `Bearer ${this.apiKey}`;
+    }
+
+    const results: Float32Array[] = [];
+    for (let offset = 0; offset < texts.length; offset += OPENAI_COMPAT_BATCH_EMBED_MAX_ITEMS) {
+      const chunk = texts.slice(offset, offset + OPENAI_COMPAT_BATCH_EMBED_MAX_ITEMS);
+      const response = await fetch(this.endpointUrl, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          model: this.model,
+          input: chunk,
+        }),
+        signal: AbortSignal.timeout(this.timeoutMs),
+      });
+
+      if (!response.ok) {
+        throw new Error(`OpenAI-compatible embedding request failed with HTTP ${response.status}`);
+      }
+
+      const payload = (await response.json()) as OpenAiCompatEmbeddingsResponse;
+      const data = payload?.data;
+      if (!Array.isArray(data) || data.length !== chunk.length) {
+        const actual = Array.isArray(data) ? data.length : "invalid";
+        throw new Error(
+          `OpenAI-compatible embedding returned unexpected count (expected ${chunk.length}, got ${actual})`,
+        );
+      }
+
+      const ordered = [...data].sort((a, b) => (a.index ?? 0) - (b.index ?? 0));
+      for (const item of ordered) {
+        results.push(fitAndNormalizeVector(item?.embedding, this.dims));
+      }
+    }
+
+    return results;
+  }
+}
+
 export function createEmbeddingProviderFromEnv(
   env: NodeJS.ProcessEnv = process.env,
 ): EmbeddingProvider | null {
   if (env.PA_EMBEDDING_DISABLED === "1") {
     return null;
+  }
+  const localUrl = env.PA_LOCAL_EMBEDDING_URL?.trim();
+  if (localUrl) {
+    const rawDims = env.PA_LOCAL_EMBEDDING_DIMS?.trim();
+    const parsedDims = rawDims ? Number.parseInt(rawDims, 10) : NaN;
+    const dimensions =
+      Number.isInteger(parsedDims) && parsedDims > 0 ? parsedDims : DEFAULT_EMBEDDING_DIMS;
+    return new OpenAiCompatEmbeddingProvider({
+      baseUrl: localUrl,
+      model: env.PA_LOCAL_EMBEDDING_MODEL?.trim() || DEFAULT_OPENAI_COMPAT_EMBEDDING_MODEL,
+      dimensions,
+      apiKey: env.PA_LOCAL_EMBEDDING_API_KEY?.trim() || undefined,
+    });
   }
   const apiKey = env.GEMINI_API_KEY?.trim();
   if (!apiKey) {

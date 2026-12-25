@@ -8,6 +8,7 @@ export const MemoryLayerSchema = z.enum([
   "L1_VECTOR",
   "L1_GRAPH",
   "L2_RECAP",
+  "L2_RECIPE",
   "L3_LEDGER",
   "OBELISK",
 ]);
@@ -269,3 +270,57 @@ export const DigestItemSchema = z.object({
   deliveredAt: z.string().min(1).optional(),
 });
 export type DigestItem = z.infer<typeof DigestItemSchema>;
+
+export const ProceduralRecipeStatusSchema = z.enum(["candidate", "verified", "deprecated"]);
+export type ProceduralRecipeStatus = z.infer<typeof ProceduralRecipeStatusSchema>;
+
+export const ProceduralRecipeSchema = z.object({
+  id: z.string().min(1),
+  slug: z.string().regex(/^[a-z0-9][a-z0-9-]{0,63}$/),
+  version: z.number().int().positive().default(1),
+  triggerSignature: z.string().min(1),
+  workerKinds: z.array(z.string()).default([]),
+  preconditions: z.array(z.string()).default([]),
+  steps: z.array(z.string()).default([]),
+  pitfalls: z.array(z.string()).default([]),
+  successCount: z.number().int().nonnegative().default(0),
+  failureCount: z.number().int().nonnegative().default(0),
+  status: ProceduralRecipeStatusSchema.default("candidate"),
+  sourceRefs: z.array(z.string()).default([]),
+  createdAt: z.string().min(1),
+  updatedAt: z.string().min(1),
+});
+export type ProceduralRecipe = z.infer<typeof ProceduralRecipeSchema>;
+
+export const AutonomyLevelSchema = z.enum(["watch", "assist", "autonomous"]);
+export type AutonomyLevel = z.infer<typeof AutonomyLevelSchema>;
+
+export const StagedDraftStatusSchema = z.enum(["pending", "approved", "dismissed", "executed"]);
+export type StagedDraftStatus = z.infer<typeof StagedDraftStatusSchema>;
+
+export const StagedDraftSchema = z.object({
+  id: z.string().min(1),
+  source: z.string().min(1),
+  triggerSummary: z.string().min(1),
+  title: z.string().min(1),
+  preview: z.string().min(1),
+  actionKind: z.string().min(1),
+  actionPayloadJson: z.string().default("{}"),
+  autonomyLevel: AutonomyLevelSchema.default("assist"),
+  status: StagedDraftStatusSchema.default("pending"),
+  createdAt: z.string().min(1),
+  resolvedAt: z.string().min(1).optional(),
+});
+export type StagedDraft = z.infer<typeof StagedDraftSchema>;
+
+export const ActivityLedgerEntrySchema = z.object({
+  id: z.string().min(1),
+  trigger: z.string().min(1),
+  decision: z.string().min(1),
+  rationale: z.string().min(1),
+  autonomyLevel: AutonomyLevelSchema,
+  artifactsJson: z.string().optional(),
+  undoTaskId: z.string().min(1).optional(),
+  createdAt: z.string().min(1),
+});
+export type ActivityLedgerEntry = z.infer<typeof ActivityLedgerEntrySchema>;
