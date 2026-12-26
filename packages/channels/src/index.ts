@@ -14,4 +14,5 @@ export * from "./qq-webhook.js";
 export * from "./reminder-service.js";
 export * from "./router-pool.js";
 export * from "./telegram-adapter.js";
+export * from "./vault-sync-jobs.js";
 export * from "./webhook-server.js";

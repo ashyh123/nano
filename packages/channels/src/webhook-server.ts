@@ -75,6 +75,40 @@ export function isLoopbackAddress(remoteAddress: string | undefined): boolean {
   );
 }
 
+/** Hostname of a `Host` header value, without port or IPv6 brackets. */
+function parseHostname(host: string): string | undefined {
+  try {
+    return new URL(`http://${host}`).hostname.replace(/^\[|\]$/g, "").toLowerCase();
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * True when a loopback request may skip `X-Nano-Token`. A loopback peer address alone is not
+ * proof of trust: any website open in a local browser can reach 127.0.0.1. Rejects foreign
+ * `Host` values (DNS rebinding) and cross-origin browser requests (CSRF).
+ */
+export function isTrustedLocalRequest(headers: http.IncomingHttpHeaders): boolean {
+  const { host, origin } = headers;
+  if (host !== undefined) {
+    const hostname = parseHostname(host);
+    if (hostname !== "localhost" && hostname !== "127.0.0.1" && hostname !== "::1") {
+      return false;
+    }
+  }
+  if (origin !== undefined && origin !== `http://${host}`) {
+    return false;
+  }
+  const fetchSite = headers["sec-fetch-site"];
+  return fetchSite === undefined || fetchSite === "same-origin" || fetchSite === "none";
+}
+
+function isJsonRequest(req: http.IncomingMessage): boolean {
+  const mediaType = req.headers["content-type"]?.split(";")[0]?.trim().toLowerCase();
+  return mediaType === "application/json";
+}
+
 export function verifyMissionToken(
   providedHeader: string | string[] | undefined,
   expectedToken: string | undefined,
@@ -315,10 +349,10 @@ export class SednaWebhookServer {
   }
 
   private isMissionAuthorized(req: http.IncomingMessage): boolean {
-    if (isLoopbackAddress(req.socket?.remoteAddress)) {
+    if (verifyMissionToken(req.headers["x-nano-token"], this.missionToken)) {
       return true;
     }
-    return verifyMissionToken(req.headers["x-nano-token"], this.missionToken);
+    return isLoopbackAddress(req.socket?.remoteAddress) && isTrustedLocalRequest(req.headers);
   }
 
   private async readMissionSnapshot(): Promise<Record<string, unknown>> {
@@ -343,6 +377,10 @@ export class SednaWebhookServer {
       if (this.isMissionProtectedPath(pathname)) {
         if (!this.isMissionAuthorized(req)) {
           sendJson(res, 403, { error: "forbidden" });
+          return;
+        }
+        if (method === "POST" && !isJsonRequest(req)) {
+          sendJson(res, 415, { error: "Content-Type must be application/json" });
           return;
         }
 

@@ -11,6 +11,7 @@ import {
   DEFAULT_DREAM_SCHEDULE_MINUTE,
   type DreamPatchGenerator,
   DreamScheduler,
+  ensurePrivateDir,
   type EvalCaseCounts,
   type GraphEntityQueryResult,
   MemoryStore,
@@ -2005,6 +2006,7 @@ export async function createCliRuntime(options: CliChannelOptions = {}): Promise
     workerSessionDir: options.workerSessionDir,
   });
 
+  ensurePrivateDir(dataDir);
   const memory = new MemoryStore({
     dbPath,
     l0Dir,

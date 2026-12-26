@@ -1,4 +1,5 @@
 export * from "./approval.js";
+export * from "./command-risk.js";
 export * from "./durable-store.js";
 export * from "./git-worktree.js";
 export * from "./herdr-adapter.js";

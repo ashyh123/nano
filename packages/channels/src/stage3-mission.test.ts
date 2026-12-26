@@ -475,4 +475,46 @@ describe("Mission Control & Quick Capture server routes", () => {
     });
     expect(ipv4MappedLoopback.status).toBe(200);
   });
+
+  it("rejects cross-site and DNS-rebinding requests from loopback without a token", async () => {
+    const token = "mission-token";
+    const onQuickCapture = vi.fn((payload: { text: string }) => ({ ok: true, reply: payload.text }));
+    const server = new SednaWebhookServer({
+      port: 0,
+      secret,
+      missionToken: token,
+      getMissionSnapshot: () => ({ ok: true, tasks: [], drafts: [], activity: [] }),
+      onQuickCapture,
+    });
+    servers.push(server);
+
+    const capture = (headers: Record<string, string>) =>
+      dispatchSyntheticRequest(server, {
+        method: "POST",
+        url: "/api/capture",
+        remoteAddress: "127.0.0.1",
+        headers: { host: "127.0.0.1:18790", "content-type": "application/json", ...headers },
+        body: JSON.stringify({ text: "hi" }),
+      });
+
+    const untrusted: Record<string, string>[] = [
+      { origin: "https://evil.example" },
+      { origin: "null" },
+      { origin: "http://127.0.0.1:9999" },
+      { "sec-fetch-site": "cross-site" },
+      { host: "evil.example:18790" },
+      { host: "127.0.0.1.evil.example" },
+    ];
+    for (const headers of untrusted) {
+      expect((await capture(headers)).status, JSON.stringify(headers)).toBe(403);
+    }
+    expect((await capture({ "content-type": "text/plain" })).status).toBe(415);
+    expect(onQuickCapture).not.toHaveBeenCalled();
+
+    expect((await capture({})).status).toBe(200);
+    expect(
+      (await capture({ origin: "http://127.0.0.1:18790", "sec-fetch-site": "same-origin" })).status,
+    ).toBe(200);
+    expect((await capture({ host: "nano.example", "x-nano-token": token })).status).toBe(200);
+  });
 });

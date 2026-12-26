@@ -10,6 +10,7 @@ export const DEFAULT_STRIPPED_CHANNEL_SECRET_KEYS = [
   "TELEGRAM_BOT_TOKEN",
   "PA_WEBHOOK_SECRET",
   "PA_INGEST_SECRET",
+  "PA_MISSION_TOKEN",
 ] as const;
 
 export const DEFAULT_STRIPPED_LLM_SECRET_KEYS = [
@@ -18,6 +19,8 @@ export const DEFAULT_STRIPPED_LLM_SECRET_KEYS = [
   "OPENAI_API_KEY",
   "ANTHROPIC_API_KEY",
   "OPENROUTER_API_KEY",
+  "PA_LOCAL_LLM_API_KEY",
+  "PA_LOCAL_EMBEDDING_API_KEY",
 ] as const;
 
 export type WorkerSandboxMode = "off" | "seatbelt";

@@ -10,6 +10,7 @@ import {
   DEFAULT_DREAM_SCHEDULE_MINUTE,
   type DreamPatchGenerator,
   DreamScheduler,
+  ensurePrivateDir,
   MemoryStore,
 } from "@pa/memory";
 import {
@@ -132,6 +133,7 @@ export {
 
 import { handleSharedSlashCommand } from "./slash-commands.js";
 import { TelegramAdapter } from "./telegram-adapter.js";
+import { startBrowserSyncJob, startQqSyncJob } from "./vault-sync-jobs.js";
 import {
   DEFAULT_WEBHOOK_HOST,
   type IngestEvent,
@@ -533,12 +535,15 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
     workerSessionDir: options.workerSessionDir,
   });
 
+  ensurePrivateDir(dataDir);
   const memory = new MemoryStore({
     dbPath,
     l0Dir,
     embeddingProvider: createEmbeddingProviderFromEnv(),
   });
-  void memory.l1.backfillEmbeddings(200).catch(() => {});
+  void memory.l1.backfillEmbeddings(200).catch((err) => {
+    log(`embedding backfill error: ${err instanceof Error ? err.message : String(err)}`);
+  });
   const dreamGenerator = options.dreamGenerator ?? createDeepSeekDreamPatchGenerator();
   const tern = new TernAdapter();
   const supervisor = new TaskSupervisor({
@@ -3067,96 +3072,10 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
     webhookAddress = await webhookServer.start();
   }
 
-  let browserSyncTimer: NodeJS.Timeout | undefined;
-  let browserSyncStartupTimer: NodeJS.Timeout | undefined;
-  if (process.env.PA_BROWSER_SYNC_ENABLED === "1") {
-    const rawIntervalMin = Number.parseInt(process.env.PA_BROWSER_SYNC_INTERVAL_MIN ?? "1440", 10);
-    const intervalMs =
-      Math.max(5, Number.isFinite(rawIntervalMin) ? rawIntervalMin : 1440) * 60_000;
-    const runBrowserSync = (): void => {
-      void syncAllBrowserProfiles(memory.vault, { privacyTier: "local_only_sensitive" })
-        .then((summaries) => {
-          const added = summaries.reduce(
-            (acc, s) => acc + s.historyInserted + s.bookmarksInserted,
-            0,
-          );
-          const updated = summaries.reduce((acc, s) => acc + s.historyUpdated, 0);
-          log(
-            `browser sync completed profiles=${summaries.length} inserted=${added} updated=${updated}`,
-          );
-        })
-        .catch((err) => {
-          log(`browser sync error: ${err instanceof Error ? err.message : String(err)}`);
-        });
-    };
-
-    const browserSources = memory.vault
-      .listSources()
-      .filter((s) => s.connectorKind.startsWith("chromium_"));
-    const nowMs = Date.now();
-    const needsCatchUp =
-      browserSources.length === 0 ||
-      browserSources.some((s) => {
-        if (!s.lastSyncedAt) return true;
-        const ms = Date.parse(s.lastSyncedAt);
-        return !Number.isFinite(ms) || nowMs - ms >= intervalMs;
-      });
-    if (needsCatchUp) {
-      browserSyncStartupTimer = setTimeout(() => {
-        browserSyncStartupTimer = undefined;
-        runBrowserSync();
-      }, 3_000);
-      browserSyncStartupTimer.unref?.();
-    }
-
-    browserSyncTimer = setInterval(runBrowserSync, intervalMs);
-    browserSyncTimer.unref?.();
-  }
-
-  let qqSyncTimer: NodeJS.Timeout | undefined;
-  let qqSyncStartupTimer: NodeJS.Timeout | undefined;
-  if (process.env.PA_QQ_SYNC_ENABLED === "1") {
-    const qqHost = process.env.PA_QQ_SSH_HOST?.trim() || "qqbot-vps";
-    const rawQqIntervalMin = Number.parseInt(process.env.PA_QQ_SYNC_INTERVAL_MIN ?? "1440", 10);
-    const qqIntervalMs =
-      Math.max(5, Number.isFinite(rawQqIntervalMin) ? rawQqIntervalMin : 1440) * 60_000;
-    const runQqSync = (): void => {
-      void syncQqViaSsh(memory.vault, {
-        sshHost: qqHost,
-        allowGroups: parseQqAllowlist(process.env.PA_QQ_ALLOW_GROUPS),
-        privacyTier: "local_only_sensitive",
-      })
-        .then((summary) => {
-          if (summary.error) {
-            log(`qq sync error host=${summary.host}: ${summary.error}`);
-            return;
-          }
-          log(
-            `qq sync completed host=${summary.host} fetched=${summary.fetched} inserted=${summary.inserted} seq=${summary.fromSeq}->${summary.toSeq}`,
-          );
-        })
-        .catch((err) => {
-          log(`qq sync error: ${err instanceof Error ? err.message : String(err)}`);
-        });
-    };
-
-    const qqSource = memory.vault.getSource(`qq:ssh:${qqHost}`);
-    const lastQqSyncMs = qqSource?.lastSyncedAt ? Date.parse(qqSource.lastSyncedAt) : 0;
-    if (
-      !Number.isFinite(lastQqSyncMs) ||
-      lastQqSyncMs === 0 ||
-      Date.now() - lastQqSyncMs >= qqIntervalMs
-    ) {
-      qqSyncStartupTimer = setTimeout(() => {
-        qqSyncStartupTimer = undefined;
-        runQqSync();
-      }, 5_000);
-      qqSyncStartupTimer.unref?.();
-    }
-
-    qqSyncTimer = setInterval(runQqSync, qqIntervalMs);
-    qqSyncTimer.unref?.();
-  }
+  const vaultSyncJobs = [
+    startBrowserSyncJob({ memory, log }),
+    startQqSyncJob({ memory, attentionRouter, broadcast: broadcastToIm, emitMissionEvent, log }),
+  ];
 
   const socketClient = new SocketBusClient(supervisor.socketPath);
   socketClient.onEvent((event) => {
@@ -3649,21 +3568,8 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
       commandCenter.stop();
       cronScheduler.stop();
       dreamScheduler.stop();
-      if (browserSyncStartupTimer) {
-        clearTimeout(browserSyncStartupTimer);
-        browserSyncStartupTimer = undefined;
-      }
-      if (browserSyncTimer) {
-        clearInterval(browserSyncTimer);
-        browserSyncTimer = undefined;
-      }
-      if (qqSyncStartupTimer) {
-        clearTimeout(qqSyncStartupTimer);
-        qqSyncStartupTimer = undefined;
-      }
-      if (qqSyncTimer) {
-        clearInterval(qqSyncTimer);
-        qqSyncTimer = undefined;
+      for (const job of vaultSyncJobs) {
+        job?.stop();
       }
       if (webhookServer) {
         await webhookServer.stop();

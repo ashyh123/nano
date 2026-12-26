@@ -1,4 +1,5 @@
 import type { CapabilityTier } from "@pa/protocol";
+import { detectHighRiskCommand } from "./command-risk.js";
 import type { WorkerContext } from "./supervisor.js";
 
 export type ActionRiskLevel = "read_only" | "mutating" | "high_risk";
@@ -148,6 +149,9 @@ const READ_ONLY_BASH_PREFIXES = [
 ];
 
 const SHELL_METACHAR_OR_NEWLINE_RE = /[;|&><`\r\n]|\$\(/;
+/** Flags that make an otherwise read-only prefix write files or run programs. */
+const WRITE_CAPABLE_READ_COMMAND_RE =
+  /^(?:git\s+branch\b.*\s(?:-[dDmMcCf]|--(?:delete|move|copy|force))\b|git\s.*\s--output\b|rg\s.*--pre\b)/;
 const DANGEROUS_FIND_FLAG_RE = /(?:^|\s)-(?:exec|execdir|ok|okdir|delete)(?=\s|$)/;
 
 function classifyRisk(action: ApprovalAction): { risk: ActionRiskLevel; reason?: string } {
@@ -173,11 +177,17 @@ function classifyRisk(action: ApprovalAction): { risk: ActionRiskLevel; reason?:
   }
 
   if (action.kind === "bash") {
+    const reason = detectHighRiskCommand(action.detail);
+    if (reason) {
+      return { risk: "high_risk", reason };
+    }
+
     const trimmed = action.detail.trim();
     const isFind = trimmed === "find" || trimmed.startsWith("find ");
     if (
       !SHELL_METACHAR_OR_NEWLINE_RE.test(trimmed) &&
       !(isFind && DANGEROUS_FIND_FLAG_RE.test(trimmed)) &&
+      !WRITE_CAPABLE_READ_COMMAND_RE.test(trimmed) &&
       READ_ONLY_BASH_PREFIXES.some(
         (prefix) => trimmed === prefix || trimmed.startsWith(`${prefix} `),
       )

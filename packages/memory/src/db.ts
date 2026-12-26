@@ -1,4 +1,4 @@
-import { mkdirSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { DatabaseSync, type SQLInputValue, type StatementSync } from "node:sqlite";
 
@@ -809,9 +809,27 @@ CREATE TABLE IF NOT EXISTS pa_runtime_settings (
 );
 `;
 
+function chmodIfPresent(target: string, mode: number): void {
+  if (!existsSync(target)) {
+    return;
+  }
+  try {
+    chmodSync(target, mode);
+  } catch {
+    // Best effort: the path may be owned by another user or vanish concurrently.
+  }
+}
+
+/** Creates `dir` when missing and restricts it to the current user (`0700`). */
+export function ensurePrivateDir(dir: string): void {
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  chmodIfPresent(dir, 0o700);
+}
+
 /**
  * Open a general-purpose SQLite database with WAL mode and foreign keys enabled.
  * Creates parent directories when `dbPath` is not `":memory:"`, and executes `schemaSql` if provided.
+ * Writable database files are restricted to the current user (`0600`).
  */
 export function openSqliteDb(
   dbPath: string,
@@ -820,10 +838,16 @@ export function openSqliteDb(
 ): SqliteDatabase {
   const readonly = options?.readonly ?? false;
   if (!readonly && dbPath !== ":memory:") {
-    mkdirSync(dirname(dbPath), { recursive: true });
+    mkdirSync(dirname(dbPath), { recursive: true, mode: 0o700 });
   }
 
   const db = new SqliteDatabase(dbPath, { readonly });
+  if (!readonly && dbPath !== ":memory:") {
+    // New WAL/SHM files inherit the database file's mode; tighten leftovers from older versions.
+    for (const suffix of ["", "-wal", "-shm"]) {
+      chmodIfPresent(`${dbPath}${suffix}`, 0o600);
+    }
+  }
   db.pragma("busy_timeout = 5000");
   if (!readonly) {
     db.pragma("journal_mode = WAL");
