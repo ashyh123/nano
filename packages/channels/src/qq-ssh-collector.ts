@@ -14,12 +14,36 @@ export interface QqSshRow {
   text: string;
 }
 
+export interface QqInsertedItem {
+  seq: number;
+  groupId: string;
+  externalId: string;
+  author: string;
+  userId: string;
+  role: string;
+  text: string;
+  occurredAt: string;
+}
+
+export interface QqAlertConfig {
+  enabled: boolean;
+  keywords: string[];
+  notifyGroups: Set<string> | undefined;
+  cooldownSec: number;
+}
+
+export interface QqAlertMatch {
+  item: QqInsertedItem;
+  reason: string;
+}
+
 export interface QqSshFetchParams {
   sshHost: string;
   remoteDbPath: string;
   afterSeq: number;
   limit: number;
   initialTail: boolean;
+  env?: NodeJS.ProcessEnv;
 }
 
 export interface QqSshSyncOptions {
@@ -42,6 +66,7 @@ export interface QqSshSyncSummary {
   skippedFiltered: number;
   fromSeq: number;
   toSeq: number;
+  insertedItems?: QqInsertedItem[];
   error?: string;
 }
 
@@ -49,9 +74,116 @@ const DEFAULT_SSH_HOST = "qqbot-vps";
 const DEFAULT_REMOTE_DB_PATH = "/srv/qqbot/prod/db/qqbot.sqlite";
 const DEFAULT_INITIAL_LIMIT = 5_000;
 const DEFAULT_BATCH_LIMIT = 5_000;
+const DEFAULT_NOTIFY_COOLDOWN_SEC = 60;
+const MAX_INSERTED_ITEMS = 50;
 const MAX_SSH_OUTPUT_BYTES = 32 * 1024 * 1024;
 const SENTINEL_START = "===QQ_SYNC_START===";
 const SENTINEL_END = "===QQ_SYNC_END===";
+
+const BASE_SSH_ARGS = [
+  "-o",
+  "BatchMode=yes",
+  "-o",
+  "ConnectTimeout=15",
+  "-o",
+  "UseKeychain=yes",
+  "-T",
+] as const;
+
+const MULTIPLEX_SSH_ARGS = [
+  "-o",
+  "ControlMaster=auto",
+  "-o",
+  "ControlPersist=600",
+  "-o",
+  "ControlPath=/tmp/nano-ssh-%C",
+] as const;
+
+export function buildQqSshArgs(sshHost: string, env?: NodeJS.ProcessEnv): string[] {
+  const args: string[] = [];
+  if (env?.PA_QQ_SSH_MULTIPLEX !== "0") {
+    args.push(...MULTIPLEX_SSH_ARGS);
+  }
+  args.push(...BASE_SSH_ARGS, sshHost);
+  return args;
+}
+
+function splitCommaList(raw: string | undefined): string[] {
+  if (!raw) return [];
+  return raw
+    .split(/[,，]/)
+    .map((part) => part.trim())
+    .filter((part) => part.length > 0);
+}
+
+export function parseQqAlertConfig(env: NodeJS.ProcessEnv = process.env): QqAlertConfig {
+  const enabled = env.PA_QQ_NOTIFY_ENABLED === "1";
+  const keywords = splitCommaList(env.PA_QQ_NOTIFY_KEYWORDS).map((kw) => kw.toLowerCase());
+  const groups = splitCommaList(env.PA_QQ_NOTIFY_GROUPS);
+  const notifyGroups = groups.length > 0 ? new Set(groups) : undefined;
+
+  const rawCooldown = env.PA_QQ_NOTIFY_COOLDOWN_SEC?.trim();
+  const parsedCooldown = rawCooldown ? Number.parseInt(rawCooldown, 10) : Number.NaN;
+  const cooldownSec = Number.isFinite(parsedCooldown)
+    ? Math.min(3600, Math.max(0, parsedCooldown))
+    : DEFAULT_NOTIFY_COOLDOWN_SEC;
+
+  return { enabled, keywords, notifyGroups, cooldownSec };
+}
+
+export function matchQqAlertRules(
+  items: QqInsertedItem[],
+  config: QqAlertConfig,
+  lastAlertAtByGroup?: Map<string, number>,
+  nowMs: number = Date.now(),
+): QqAlertMatch[] {
+  if (!config.enabled) {
+    return [];
+  }
+
+  const hasKeywords = config.keywords.length > 0;
+  const hasGroups = Boolean(config.notifyGroups && config.notifyGroups.size > 0);
+  if (!hasKeywords && !hasGroups) {
+    return [];
+  }
+
+  const matches: QqAlertMatch[] = [];
+  for (const item of items) {
+    if (item.role === "bot") {
+      continue;
+    }
+
+    let reason: string | undefined;
+    if (hasKeywords) {
+      if (config.notifyGroups && !config.notifyGroups.has(item.groupId)) {
+        continue;
+      }
+      const lowerText = item.text.toLowerCase();
+      const hit = config.keywords.find((kw) => lowerText.includes(kw.toLowerCase()));
+      if (hit) {
+        reason = `keyword:${hit}`;
+      }
+    } else if (config.notifyGroups?.has(item.groupId)) {
+      reason = `group_watch:${item.groupId}`;
+    }
+
+    if (!reason) {
+      continue;
+    }
+
+    if (lastAlertAtByGroup && config.cooldownSec > 0) {
+      const lastAt = lastAlertAtByGroup.get(item.groupId);
+      if (lastAt !== undefined && nowMs - lastAt < config.cooldownSec * 1000) {
+        continue;
+      }
+      lastAlertAtByGroup.set(item.groupId, nowMs);
+    }
+
+    matches.push({ item, reason });
+  }
+
+  return matches;
+}
 
 function clampLimit(raw: number | undefined, fallback: number): number {
   if (typeof raw !== "number" || !Number.isFinite(raw)) {
@@ -101,20 +233,9 @@ db.close();
   const stdinCommands = `node --no-warnings=ExperimentalWarning -e 'eval(Buffer.from("${b64}","base64").toString("utf8"))'\nexit\n`;
 
   return new Promise<QqSshRow[]>((resolve, reject) => {
-    const child = spawn(
-      "ssh",
-      [
-        "-o",
-        "BatchMode=yes",
-        "-o",
-        "ConnectTimeout=15",
-        "-o",
-        "UseKeychain=yes",
-        "-T",
-        params.sshHost,
-      ],
-      { stdio: ["pipe", "pipe", "pipe"] },
-    );
+    const child = spawn("ssh", buildQqSshArgs(params.sshHost, params.env), {
+      stdio: ["pipe", "pipe", "pipe"],
+    });
     const stdoutChunks: Buffer[] = [];
     const stderrChunks: Buffer[] = [];
     let stdoutBytes = 0;
@@ -267,9 +388,11 @@ export async function syncQqViaSsh(
       afterSeq: lastSeq,
       limit: initialTail ? initialLimit : batchLimit,
       initialTail,
+      env,
     });
     summary.fetched = rows.length;
 
+    const insertedItems: QqInsertedItem[] = [];
     let maxSeq = lastSeq;
     for (const row of rows) {
       if (row.seq > maxSeq) {
@@ -287,6 +410,7 @@ export async function syncQqViaSsh(
       }
 
       const author = (row.nick?.trim() || String(row.user_id)).slice(0, 200);
+      const occurredAt = row.at || new Date().toISOString();
       const res = await vault.ingestItem({
         sourceId: `qq:group:${groupIdStr}`,
         connectorKind: "qq_ssh_sqlite",
@@ -305,11 +429,23 @@ export async function syncQqViaSsh(
           seq: row.seq,
         },
         privacyTier,
-        occurredAt: row.at || new Date().toISOString(),
+        occurredAt,
       });
 
       if (res.status === "inserted" || res.status === "updated") {
         summary.inserted += 1;
+        if (res.status === "inserted" && lastSeq > 0) {
+          insertedItems.push({
+            seq: row.seq,
+            groupId: groupIdStr,
+            externalId: row.id,
+            author,
+            userId: String(row.user_id),
+            role: row.role,
+            text: cleaned,
+            occurredAt,
+          });
+        }
       } else if (res.status === "unchanged") {
         summary.unchanged += 1;
       } else {
@@ -317,6 +453,9 @@ export async function syncQqViaSsh(
       }
     }
 
+    if (insertedItems.length > 0) {
+      summary.insertedItems = insertedItems.slice(-MAX_INSERTED_ITEMS);
+    }
     summary.toSeq = maxSeq;
     vault.updateSourceCursor(
       cursorSourceId,
