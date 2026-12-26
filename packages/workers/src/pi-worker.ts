@@ -32,6 +32,7 @@ import {
 import { subscribeSessionProgress } from "./progress.js";
 import { defaultExec, type ExecFn } from "./sedna-runner.js";
 import { createSessionTelemetryCollector } from "./telemetry.js";
+import { getAbortReasonMessage } from "./utils.js";
 import { checkSensitiveWritePath } from "./worker-sandbox.js";
 
 const MAX_OUTPUT_BUFFER_CHARS = 32_768;
@@ -253,16 +254,6 @@ function extractLedgerSessionId(session: {
     }
   }
   return undefined;
-}
-
-function getAbortReasonMessage(signal: AbortSignal, fallback: string): string {
-  if (signal.reason instanceof Error && signal.reason.message) {
-    return signal.reason.message;
-  }
-  if (typeof signal.reason === "string" && signal.reason.length > 0) {
-    return signal.reason;
-  }
-  return fallback;
 }
 
 function extractToolTargetPath(input: unknown): string | undefined {
@@ -615,21 +606,6 @@ async function readGitBranchName(
   } catch {
     return undefined;
   }
-}
-
-export async function resolveGitBranch(
-  cwd: string,
-  exec: ExecFn = defaultExec,
-  preferredBranch?: string,
-): Promise<string | undefined> {
-  const trimmedPreferred = preferredBranch?.trim();
-  if (trimmedPreferred) {
-    return trimmedPreferred;
-  }
-  if (!(await isInsideGitWorkTree(cwd, exec))) {
-    return undefined;
-  }
-  return await readGitBranchName(cwd, exec);
 }
 
 function mapNameStatusCode(statusToken: string): FileTrail["changeType"] {

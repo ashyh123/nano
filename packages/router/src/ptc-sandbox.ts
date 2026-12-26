@@ -1,3 +1,4 @@
+import { truncateUtf8 as truncateUtf8String } from "@pa/memory";
 import {
   getQuickJS,
   type QuickJSContext,
@@ -137,23 +138,8 @@ function formatLogArg(value: unknown): string {
 }
 
 function truncateUtf8(input: string, maxBytes: number): { text: string; truncated: boolean } {
-  if (maxBytes <= 0) {
-    return { text: "", truncated: input.length > 0 };
-  }
-  if (Buffer.byteLength(input, "utf8") <= maxBytes) {
-    return { text: input, truncated: false };
-  }
-  let bytes = 0;
-  let end = 0;
-  for (const char of input) {
-    const charBytes = Buffer.byteLength(char, "utf8");
-    if (bytes + charBytes > maxBytes) {
-      break;
-    }
-    bytes += charBytes;
-    end += char.length;
-  }
-  return { text: input.slice(0, end), truncated: true };
+  const text = truncateUtf8String(input, maxBytes);
+  return { text, truncated: text.length < input.length };
 }
 
 function finalizeOutput(

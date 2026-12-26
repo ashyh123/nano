@@ -13,6 +13,7 @@ import {
   containsForbiddenPromptMarker,
   SystemPromptIntegrityError,
 } from "./system-prompt-budget.js";
+import { assertSafeText, assertValidSlug, parseStringArray } from "./utils.js";
 
 export const RECIPE_SLUG_REGEX = /^[a-z0-9][a-z0-9-]{0,63}$/;
 export const RECIPE_AUTO_PROMOTE_MIN_SUCCESSES = 2;
@@ -66,45 +67,23 @@ interface RecipeRow {
   updated_at: string;
 }
 
-function parseStringArray(raw: string): string[] {
-  const parsed = JSON.parse(raw) as unknown;
-  if (!Array.isArray(parsed)) {
-    return [];
-  }
-  return parsed.filter((item): item is string => typeof item === "string");
-}
-
 function mapRecipeRow(row: RecipeRow): ProceduralRecipe {
   return ProceduralRecipeSchema.parse({
     id: row.id,
     slug: row.slug,
     version: row.version,
     triggerSignature: row.trigger_signature,
-    workerKinds: parseStringArray(row.worker_kinds_json),
-    preconditions: parseStringArray(row.preconditions_json),
-    steps: parseStringArray(row.steps_json),
-    pitfalls: parseStringArray(row.pitfalls_json),
+    workerKinds: parseStringArray(row.worker_kinds_json, { strict: true }),
+    preconditions: parseStringArray(row.preconditions_json, { strict: true }),
+    steps: parseStringArray(row.steps_json, { strict: true }),
+    pitfalls: parseStringArray(row.pitfalls_json, { strict: true }),
     successCount: row.success_count,
     failureCount: row.failure_count,
     status: row.status,
-    sourceRefs: parseStringArray(row.source_refs_json),
+    sourceRefs: parseStringArray(row.source_refs_json, { strict: true }),
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   });
-}
-
-function assertValidSlug(slug: string): void {
-  if (!RECIPE_SLUG_REGEX.test(slug)) {
-    throw new Error(
-      `Invalid procedural recipe slug "${slug}"; must match ${RECIPE_SLUG_REGEX.source}`,
-    );
-  }
-}
-
-function assertSafeText(label: string, value: string): void {
-  if (containsForbiddenPromptMarker(value)) {
-    throw new SystemPromptIntegrityError(`Forbidden prompt marker detected in ${label}`);
-  }
 }
 
 function assertSafeRecipeFields(recipe: {
@@ -213,7 +192,7 @@ export class ProceduralRecipeStore {
   constructor(private readonly db: Database.Database) {}
 
   upsertRecipe(input: UpsertProceduralRecipeInput): ProceduralRecipe {
-    assertValidSlug(input.slug);
+    assertValidSlug(input.slug, RECIPE_SLUG_REGEX, "procedural recipe slug");
     const now = input.now ?? new Date().toISOString();
 
     const existingRow = this.db
@@ -443,7 +422,7 @@ export class ProceduralRecipeStore {
     if (!recipe) {
       throw new Error(`Procedural recipe "${slugOrId}" not found`);
     }
-    assertValidSlug(recipe.slug);
+    assertValidSlug(recipe.slug, RECIPE_SLUG_REGEX, "procedural recipe slug");
     assertSafeRecipeFields(recipe);
 
     const content = renderSkillMarkdown(recipe);

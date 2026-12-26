@@ -2,15 +2,10 @@ import { randomUUID } from "node:crypto";
 import { type L2RollingRecap, L2RollingRecapSchema } from "@pa/protocol";
 import type { Database } from "./db.js";
 import { MemoryWriteBoundError } from "./l1-right-brain.js";
-import { containsForbiddenPromptMarker } from "./system-prompt-budget.js";
+import { assertSafeText } from "./utils.js";
 
-function assertNoForbiddenPromptMarker(label: string, value: string): void {
-  if (containsForbiddenPromptMarker(value)) {
-    throw new MemoryWriteBoundError(
-      "FORBIDDEN_PROMPT_MARKER",
-      `Forbidden prompt marker detected in L2 recap ${label}`,
-    );
-  }
+function throwRecapMarkerError(message: string): Error {
+  return new MemoryWriteBoundError("FORBIDDEN_PROMPT_MARKER", message);
 }
 
 export interface CompactionRecapInput {
@@ -70,22 +65,22 @@ export class L2Compaction {
       createdAt: now,
     });
 
-    assertNoForbiddenPromptMarker("goal", validatedRecap.goal);
-    assertNoForbiddenPromptMarker("state", validatedRecap.state);
+    assertSafeText("L2 recap goal", validatedRecap.goal, throwRecapMarkerError);
+    assertSafeText("L2 recap state", validatedRecap.state, throwRecapMarkerError);
     for (const item of validatedRecap.decisions) {
-      assertNoForbiddenPromptMarker("decisions", item);
+      assertSafeText("L2 recap decisions", item, throwRecapMarkerError);
     }
     for (const item of validatedRecap.artifacts) {
-      assertNoForbiddenPromptMarker("artifacts", item);
+      assertSafeText("L2 recap artifacts", item, throwRecapMarkerError);
     }
     for (const item of validatedRecap.risks) {
-      assertNoForbiddenPromptMarker("risks", item);
+      assertSafeText("L2 recap risks", item, throwRecapMarkerError);
     }
     for (const item of validatedRecap.deadEnds) {
-      assertNoForbiddenPromptMarker("deadEnds", item);
+      assertSafeText("L2 recap deadEnds", item, throwRecapMarkerError);
     }
     for (const item of validatedRecap.next) {
-      assertNoForbiddenPromptMarker("next", item);
+      assertSafeText("L2 recap next", item, throwRecapMarkerError);
     }
 
     return {

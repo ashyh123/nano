@@ -9,6 +9,7 @@ import {
   containsForbiddenPromptMarker,
   SystemPromptIntegrityError,
 } from "./system-prompt-budget.js";
+import { assertValidSlug, parseStringArray } from "./utils.js";
 
 export const CRYSTALLIZED_SKILL_SLUG_REGEX = /^[a-z0-9][a-z0-9-]{0,63}$/;
 
@@ -41,17 +42,6 @@ interface CrystallizedSkillRow {
   updated_at: string;
 }
 
-function parseStringArray(raw: string): string[] {
-  try {
-    const parsed = JSON.parse(raw) as unknown;
-    return Array.isArray(parsed)
-      ? parsed.filter((item): item is string => typeof item === "string")
-      : [];
-  } catch {
-    return [];
-  }
-}
-
 function mapSkillRow(row: CrystallizedSkillRow): CrystallizedSkill {
   return CrystallizedSkillSchema.parse({
     slug: row.slug,
@@ -68,14 +58,6 @@ function mapSkillRow(row: CrystallizedSkillRow): CrystallizedSkill {
   });
 }
 
-function assertValidSlug(slug: string): void {
-  if (!CRYSTALLIZED_SKILL_SLUG_REGEX.test(slug)) {
-    throw new Error(
-      `Invalid crystallized skill slug "${slug}"; must match ${CRYSTALLIZED_SKILL_SLUG_REGEX.source}`,
-    );
-  }
-}
-
 const SELECT_SKILL_COLUMNS = `slug, description, input_schema_json, js_code, source_session_ids_json, verified_replay_count, status, usage_count, last_used_at, created_at, updated_at`;
 
 /**
@@ -85,7 +67,7 @@ export class CrystallizedSkillStore {
   constructor(private readonly db: Database.Database) {}
 
   proposeSkill(input: ProposeCrystallizedSkillInput): CrystallizedSkill {
-    assertValidSlug(input.slug);
+    assertValidSlug(input.slug, CRYSTALLIZED_SKILL_SLUG_REGEX, "crystallized skill slug");
     if (containsForbiddenPromptMarker(input.slug)) {
       throw new SystemPromptIntegrityError(
         `Forbidden prompt marker detected in crystallized skill slug "${input.slug}"`,

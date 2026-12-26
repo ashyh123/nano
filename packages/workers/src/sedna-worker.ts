@@ -30,32 +30,13 @@ import { subscribeSessionProgress } from "./progress.js";
 import { createSednaTools } from "./sedna-pi-extension.js";
 import { type SednaHandoffPayload, SednaRunner, type SednaRunResult } from "./sedna-runner.js";
 import { createSessionTelemetryCollector } from "./telemetry.js";
+import { getAbortReasonMessage, isExistingLocalImageFile, SCREENSHOT_EXT_RE } from "./utils.js";
 
 const MAX_RUN_SUMMARY_LINES = 100;
 const MAX_SCREENSHOT_ARTIFACTS = 4;
-const SCREENSHOT_EXT_RE = /\.(?:png|jpe?g|webp)$/i;
 const TEXT_IMAGE_PATH_RE = /(?:^|[\s"'`(=:,[])(\/[^\s"'`<>|(){}[\]]+\.(?:png|jpe?g|webp))/gi;
 const MAX_IMAGE_SCAN_DEPTH = 6;
 const MAX_IMAGE_SCAN_NODES = 200;
-
-function isExistingLocalImageFile(candidate: string): string | undefined {
-  const trimmed = candidate.trim();
-  if (!trimmed || /^[a-z]+:\/\//i.test(trimmed) || !path.isAbsolute(trimmed)) {
-    return undefined;
-  }
-  if (!SCREENSHOT_EXT_RE.test(trimmed)) {
-    return undefined;
-  }
-  const resolved = path.resolve(trimmed);
-  try {
-    if (fs.existsSync(resolved) && fs.statSync(resolved).isFile()) {
-      return resolved;
-    }
-  } catch {
-    // Ignore unreadable candidate paths.
-  }
-  return undefined;
-}
 
 function collectSednaScreenshotArtifacts(sources: {
   artifacts?: WorkerArtifact[];
@@ -315,16 +296,6 @@ export function resolveSednaAgentModelConfig(
     model = modelRegistry.getAll().find((m) => m.id === modelId);
   }
   return { model, thinkingLevel };
-}
-
-function getAbortReasonMessage(signal: AbortSignal, fallback: string): string {
-  if (signal.reason instanceof Error && signal.reason.message) {
-    return signal.reason.message;
-  }
-  if (typeof signal.reason === "string" && signal.reason.length > 0) {
-    return signal.reason;
-  }
-  return fallback;
 }
 
 export async function defaultSednaAgentRunner(

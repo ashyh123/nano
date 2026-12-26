@@ -1,6 +1,7 @@
 import os from "node:os";
 import path from "node:path";
 import { defaultExec, type ExecFn, type ExecOptions } from "./sedna-runner.js";
+import { parseJsonSafe } from "./utils.js";
 
 export interface EgoBrowserHandoffPayload {
   handOff: true;
@@ -50,16 +51,6 @@ export const DEFAULT_EGO_BROWSER_BIN =
 
 const FOOTER_LINE_RE = /^\[([^\]]+)\]$/;
 const FOOTER_ENTRY_RE = /^(\d+)\s+"([^"]*)"\s+(ready|finished|user_control|closed)(?::\s*(.*))?$/;
-
-function parseJsonSafe(raw: string): unknown {
-  const trimmed = raw.trim();
-  if (!trimmed) return undefined;
-  try {
-    return JSON.parse(trimmed);
-  } catch {
-    return undefined;
-  }
-}
 
 export function parseEgoStatusFooter(line: string): EgoBrowserSpaceStatus | undefined {
   const m = FOOTER_LINE_RE.exec(line.trim());

@@ -25,8 +25,6 @@ export const FeishuLoggerLevel = {
   trace: 5,
 } as const;
 
-export type FeishuLoggerLevelValue = (typeof FeishuLoggerLevel)[keyof typeof FeishuLoggerLevel];
-
 export interface FeishuWsHeader {
   key: string;
   value: string;

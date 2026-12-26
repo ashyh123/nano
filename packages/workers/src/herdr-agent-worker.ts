@@ -15,6 +15,7 @@ import {
   sliceTailLines,
 } from "./pi-worker.js";
 import { defaultExec, type ExecFn } from "./sedna-runner.js";
+import { resolveWaitTimeoutFromEnv, splitOutputLines } from "./utils.js";
 
 const DEFAULT_PROGRESS_POLL_MS = 2_000;
 
@@ -177,14 +178,6 @@ export interface HerdrAgentWorkerOptions {
   waitSliceMs?: number;
 }
 
-function splitOutputLines(text: string): string[] {
-  const lines = text.split(/\r?\n/);
-  if (lines.length > 0 && lines[lines.length - 1] === "") {
-    lines.pop();
-  }
-  return lines;
-}
-
 function diffHerdrOutput(previous: string, current: string): string {
   if (!current || current === previous) {
     return "";
@@ -337,17 +330,6 @@ function isAgentBlockedError(err: unknown): boolean {
   return /agent_blocked/i.test(text);
 }
 
-function resolveWaitTimeoutFromEnv(): number {
-  const raw = process.env.PA_HERDR_WAIT_TIMEOUT_MS;
-  if (raw !== undefined && raw.trim() !== "") {
-    const parsed = Number(raw);
-    if (Number.isFinite(parsed) && parsed > 0) {
-      return parsed;
-    }
-  }
-  return DEFAULT_HERDR_WAIT_TIMEOUT_MS;
-}
-
 export class HerdrAgentWorker implements WorkerRunner {
   private readonly herdr: HerdrAdapter;
   private readonly exec: ExecFn;
@@ -369,7 +351,9 @@ export class HerdrAgentWorker implements WorkerRunner {
     this.blockedConfirmActions = options.blockedConfirmActions ?? DEFAULT_BLOCKED_CONFIRM_ACTIONS;
     this.autoConfirmMaxAttempts = options.autoConfirmMaxAttempts ?? 8;
     this.waitPollMs = options.waitPollMs ?? DEFAULT_HERDR_WAIT_POLL_MS;
-    this.waitTimeoutMs = options.waitTimeoutMs ?? resolveWaitTimeoutFromEnv();
+    this.waitTimeoutMs =
+      options.waitTimeoutMs ??
+      resolveWaitTimeoutFromEnv("PA_HERDR_WAIT_TIMEOUT_MS", DEFAULT_HERDR_WAIT_TIMEOUT_MS);
     this.waitSliceMs = options.waitSliceMs ?? DEFAULT_HERDR_WAIT_SLICE_MS;
   }
 

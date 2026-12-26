@@ -1,5 +1,5 @@
-import { createHash } from "node:crypto";
 import type { Database } from "./db.js";
+import { sha256Hex } from "./utils.js";
 
 export const DEFAULT_EMBEDDING_DIMS = 1024;
 export const DEFAULT_GEMINI_EMBEDDING_MODEL = "gemini-embedding-001";
@@ -368,10 +368,6 @@ export function createEmbeddingProviderFromEnv(
     model,
     dims: DEFAULT_EMBEDDING_DIMS,
   });
-}
-
-function sha256Hex(text: string): string {
-  return createHash("sha256").update(text, "utf8").digest("hex");
 }
 
 function makeEntityKey(entityType: L1VectorEntityType, entityId: string): string {

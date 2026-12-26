@@ -49,20 +49,12 @@ export class PtcNamespaceRegistry {
     });
   }
 
-  hasNamespace(namespace: string): boolean {
-    return this.namespaces.has(namespace);
-  }
-
   listNamespaces(): PtcNamespaceSummary[] {
     return Array.from(this.namespaces.values()).map((spec) => ({
       namespace: spec.namespace,
       description: spec.description,
       methodNames: spec.methods.map((m) => m.name),
     }));
-  }
-
-  getNamespaceSpec(namespace: string): PtcNamespaceSpec | undefined {
-    return this.namespaces.get(namespace);
   }
 
   /**

@@ -21,6 +21,7 @@ import {
   sliceTailLines,
 } from "./pi-worker.js";
 import { defaultExec, type ExecFn } from "./sedna-runner.js";
+import { resolveWaitTimeoutFromEnv, splitOutputLines } from "./utils.js";
 import {
   buildSanitizedWorkerEnv,
   buildTernSeatbeltProfile,
@@ -118,14 +119,6 @@ export interface TernAgentWorkerOptions {
   sandboxExecBin?: string;
 }
 
-function splitOutputLines(text: string): string[] {
-  const lines = text.split(/\r?\n/);
-  if (lines.length > 0 && lines[lines.length - 1] === "") {
-    lines.pop();
-  }
-  return lines;
-}
-
 function diffTernOutput(previous: string, current: string): string {
   if (!current || current === previous) {
     return "";
@@ -152,17 +145,6 @@ function diffTernOutput(previous: string, current: string): string {
     }
   }
   return current.trim();
-}
-
-function resolveWaitTimeoutFromEnv(): number {
-  const raw = process.env.PA_TERN_WAIT_TIMEOUT_MS;
-  if (raw !== undefined && raw.trim() !== "") {
-    const parsed = Number(raw);
-    if (Number.isFinite(parsed) && parsed > 0) {
-      return parsed;
-    }
-  }
-  return DEFAULT_TERN_WAIT_TIMEOUT_MS;
 }
 
 function resolveExecutionModeFromEnv(): TernExecutionMode {
@@ -289,7 +271,9 @@ export class TernAgentWorker implements WorkerRunner {
     this.spawnFn = options.spawnFn ?? spawn;
     this.directKillGraceMs = options.directKillGraceMs ?? DEFAULT_DIRECT_KILL_GRACE_MS;
     this.progressPollMs = options.progressPollMs ?? DEFAULT_TERN_PROGRESS_POLL_MS;
-    this.waitTimeoutMs = options.waitTimeoutMs ?? resolveWaitTimeoutFromEnv();
+    this.waitTimeoutMs =
+      options.waitTimeoutMs ??
+      resolveWaitTimeoutFromEnv("PA_TERN_WAIT_TIMEOUT_MS", DEFAULT_TERN_WAIT_TIMEOUT_MS);
     this.waitSliceSeconds = options.waitSliceSeconds ?? DEFAULT_TERN_WAIT_SLICE_SEC;
     this.disableTsp = options.disableTsp ?? true;
     this.devinConfigPath = (options.devinConfigPath ?? process.env.PA_HERDR_DEVIN_CONFIG)?.trim();

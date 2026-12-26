@@ -181,34 +181,6 @@ export class HerdrAdapter {
     await removeGitWorktree(repoRoot, worktreePath, options);
   }
 
-  async listPanes(): Promise<string> {
-    const { stdout } = await this.exec(this.herdrBin, ["pane", "list"], {
-      env: this.env,
-    });
-    return stdout;
-  }
-
-  async sendPaneText(paneId: string, text: string): Promise<void> {
-    await this.exec(this.herdrBin, ["pane", "send-text", "--pane", paneId, text], {
-      env: this.env,
-    });
-  }
-
-  async listAgents(): Promise<string> {
-    const { stdout } = await this.exec(this.herdrBin, ["agent", "list"], {
-      env: this.env,
-    });
-    return stdout;
-  }
-
-  async integrationStatus(): Promise<string> {
-    const { stdout } = await this.exec(this.herdrBin, ["integration", "status"], {
-      env: this.env,
-      timeout: 5000,
-    });
-    return stdout;
-  }
-
   async splitPane(
     options: {
       cwd?: string;

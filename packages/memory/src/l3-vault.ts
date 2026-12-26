@@ -1,4 +1,4 @@
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import {
   isPrivacyTierAllowed,
   PRIVACY_TIER_RANK,
@@ -15,6 +15,7 @@ import {
 import type { SqliteDatabase } from "./db.js";
 import type { EmbeddingProvider } from "./l1-vector.js";
 import { truncateUtf8 } from "./system-prompt-budget.js";
+import { parseStringArray, sha256Hex } from "./utils.js";
 
 const DEFAULT_CHUNK_CHARS = 800;
 const DEFAULT_CHUNK_OVERLAP = 80;
@@ -136,23 +137,8 @@ interface EmbeddingRow {
   vector: Uint8Array;
 }
 
-function sha256Hex(text: string): string {
-  return createHash("sha256").update(text, "utf8").digest("hex");
-}
-
 function normalizeForHash(title: string, rawText: string): string {
   return `${title.trim()}\n${rawText.replace(/\r\n/g, "\n").trim()}`;
-}
-
-function parseStringArray(raw: string): string[] {
-  try {
-    const parsed: unknown = JSON.parse(raw);
-    return Array.isArray(parsed)
-      ? parsed.filter((item): item is string => typeof item === "string")
-      : [];
-  } catch {
-    return [];
-  }
 }
 
 function parseRecord(raw: string): Record<string, unknown> {

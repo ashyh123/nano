@@ -1,4 +1,16 @@
-import type { CardKind, LayeredCard } from "@pa/protocol";
+import { randomUUID } from "node:crypto";
+import { type CardKind, type LayeredCard, LayeredCardSchema } from "@pa/protocol";
+
+export function makeSystemCard(title: string, body: string): LayeredCard {
+  return LayeredCardSchema.parse({
+    id: randomUUID(),
+    kind: "system",
+    title,
+    body,
+    provenance: [],
+    createdAt: new Date().toISOString(),
+  });
+}
 
 export interface FormatCardOptions {
   color?: boolean;

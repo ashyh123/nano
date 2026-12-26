@@ -15,6 +15,7 @@ import {
 } from "./l1-right-brain.js";
 import type { L3PersonalVault } from "./l3-vault.js";
 import { containsForbiddenPromptMarker, truncateUtf8 } from "./system-prompt-budget.js";
+import { parseStringArray } from "./utils.js";
 
 export const PREFETCH_MAX_BYTES = 1_200;
 export const PREFETCH_SOFT_BUDGET_MS = 40;
@@ -139,17 +140,6 @@ interface NarrativeFtsRow {
   importance: number;
   created_at: string;
   rank: number;
-}
-
-function parseJsonStringArray(raw: string): string[] {
-  try {
-    const parsed: unknown = JSON.parse(raw);
-    return Array.isArray(parsed)
-      ? parsed.filter((item): item is string => typeof item === "string")
-      : [];
-  } catch {
-    return [];
-  }
 }
 
 function formatSafeLine(raw: string, maxLineBytes: number): string {
@@ -291,8 +281,8 @@ export class PredictivePrefetcher {
           slug: row.slug,
           title: row.title,
           summary: row.summary,
-          synonyms: parseJsonStringArray(row.synonyms_json),
-          ledgerRefs: parseJsonStringArray(row.ledger_refs_json),
+          synonyms: parseStringArray(row.synonyms_json),
+          ledgerRefs: parseStringArray(row.ledger_refs_json),
           weight: row.weight,
           status: row.status,
           updatedAt: row.updated_at,
@@ -346,7 +336,7 @@ export class PredictivePrefetcher {
             entry: {
               id: row.id,
               content: row.content,
-              tags: parseJsonStringArray(row.tags),
+              tags: parseStringArray(row.tags),
               importance: row.importance,
               createdAt: row.created_at,
             } satisfies NarrativeEntry,

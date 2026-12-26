@@ -10,11 +10,9 @@ import {
   DEFAULT_DREAM_SCHEDULE_MINUTE,
   type DreamPatchGenerator,
   DreamScheduler,
-  evaluateDreamPatchShadow,
   MemoryStore,
 } from "@pa/memory";
 import {
-  AutonomyLevelSchema,
   type CardImage,
   type CronJob,
   type DreamRunRecord,
@@ -69,51 +67,23 @@ import {
   buildWorkerCompletionUpdate,
   computeExitReason,
   createWorkerCompletionCoalescer,
-  extractSuggestedCommand,
   findDreamRunFromExit,
-  formatCancelWaveCard,
-  formatCostSummary,
   formatCronJobsBody,
-  formatDigestItems,
-  formatDiscardResultCard,
-  formatDraftList,
   formatDreamDiffBody,
-  formatDreamEvalResult,
   formatDreamProposalsBody,
   formatDreamStatusBody,
-  formatEvalSummary,
-  formatGraphEntity,
   formatInspectBody,
-  formatMergeResultCard,
-  formatMissionStatus,
-  formatObeliskSearchCard,
   formatPromptBudgetBody,
-  formatPruneWorktreesBody,
-  formatRecapBody,
-  formatRecipeList,
-  formatRoutesBody,
   formatSettledInterruptedWavesCard,
-  formatSkillList,
-  formatSlotsCard,
   formatTasksBody,
   formatTernStatusBody,
-  formatTraceSpans,
-  formatUndoList,
-  formatUndoResult,
-  formatWorktreesBody,
   loadDotEnv,
   mapExitEventToRouteOutcome,
-  parseCancelWaveCommand,
-  parseCostWindow,
   parseCronAddArgs,
   parseDispatchArgs,
-  parseMergeCommand,
-  parseRoutesLimit,
-  parseWorktreesCommand,
   recordEvalFeedbackSafe,
   resolveCostWindowSinceIso,
   resolveSessionDirs,
-  runOfflineRecallEvalForMemory,
 } from "./cli.js";
 import {
   type CommandCenterAdapter,
@@ -128,6 +98,7 @@ import {
   type FeishuReplyInThreadMode,
   type FeishuWsClientFactory,
 } from "./feishu-adapter.js";
+import { makeSystemCard } from "./formatter.js";
 import { HeartbeatRunner } from "./heartbeat.js";
 import { extractMediaFromReceipt, TaskProgressTracker } from "./progress-tracker.js";
 import { syncQqViaSsh } from "./qq-ssh-collector.js";
@@ -159,6 +130,7 @@ export {
   resolveCostWindowSinceIso,
 } from "./cli.js";
 
+import { handleSharedSlashCommand } from "./slash-commands.js";
 import { TelegramAdapter } from "./telegram-adapter.js";
 import {
   DEFAULT_WEBHOOK_HOST,
@@ -389,17 +361,6 @@ function isNeedInputDecisionCard(card: LayeredCard): boolean {
     ((card.kind === "memory" && card.title === "Auto-Answered Worker Input") ||
       (card.kind === "task" && card.title === "Task Blocked (need_input)"))
   );
-}
-
-function makeSystemCard(title: string, body: string): LayeredCard {
-  return LayeredCardSchema.parse({
-    id: randomUUID(),
-    kind: "system",
-    title,
-    body,
-    provenance: [],
-    createdAt: new Date().toISOString(),
-  });
 }
 
 function parsePort(raw: string | undefined, fallback: number): number {
@@ -1852,13 +1813,27 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
       return;
     }
 
-    if (line === "/slots") {
-      await sendReply(formatSlotsCard(memory));
-      return;
-    }
-
-    if (line === "/recap") {
-      await sendReply(makeSystemCard("L2 Rolling Recap", formatRecapBody(memory)));
+    if (
+      await handleSharedSlashCommand(line, {
+        memory,
+        supervisor,
+        attentionRouter,
+        dataDir,
+        repoRoot,
+        sendCard: sendReply,
+        getPromptBudgetBody: () =>
+          runOnSessionQueue(sessionKey, null, async (sessionRouter) =>
+            formatPromptBudgetBody(sessionRouter),
+          ),
+        ...(webhookAddress
+          ? { missionUrl: `http://${webhookAddress.host}:${webhookAddress.port}/mission` }
+          : {}),
+        emitMissionEvent,
+        scheduleCommandCenterRefresh,
+        sessionKey,
+        log,
+      })
+    ) {
       return;
     }
 
@@ -1879,120 +1854,6 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
           makeSystemCard("Compaction Skipped", "No active Pi session to compact yet."),
         );
       }
-      return;
-    }
-
-    if (line === "/prompt-budget") {
-      const budgetBody = await runOnSessionQueue(sessionKey, null, async (sessionRouter) =>
-        formatPromptBudgetBody(sessionRouter),
-      );
-      await sendReply(makeSystemCard("System Prompt Budget", budgetBody));
-      return;
-    }
-
-    if (line === "/cost" || line.startsWith("/cost ")) {
-      const costWindow = parseCostWindow(line.slice("/cost".length));
-      if (!costWindow) {
-        await sendReply(makeSystemCard("Usage", "/cost [today|7d|30d]"));
-        return;
-      }
-      const sinceIso = resolveCostWindowSinceIso(costWindow);
-      const summary = memory.telemetry.summarize({ sinceIso });
-      const configuredBudget = parseDailyBudgetUsd(process.env);
-      const todaySpendUsd =
-        configuredBudget !== undefined ? memory.telemetry.getTodaySpendUsd() : undefined;
-      await sendReply(
-        makeSystemCard(
-          `LLM Cost (${costWindow})`,
-          formatCostSummary(summary, {
-            window: costWindow,
-            ...(configuredBudget !== undefined ? { dailyBudgetUsd: configuredBudget } : {}),
-            ...(todaySpendUsd !== undefined ? { todaySpendUsd } : {}),
-          }),
-        ),
-      );
-      return;
-    }
-
-    if (line === "/trace" || line.startsWith("/trace ")) {
-      const target = line.slice("/trace".length).trim();
-      if (!target) {
-        await sendReply(makeSystemCard("Usage", "/trace <traceId|sessionId>"));
-        return;
-      }
-      const spans = memory.telemetry.getTrace(target);
-      await sendReply(makeSystemCard(`Trace (${target})`, formatTraceSpans(target, spans)));
-      return;
-    }
-
-    if (line === "/undo" || line.startsWith("/undo ")) {
-      const arg = line.slice("/undo".length).trim();
-      if (!arg || arg === "list") {
-        const records = supervisor.undoLedger.listRecent(20);
-        await sendReply(makeSystemCard("Undo Checkpoints", formatUndoList(records)));
-        return;
-      }
-      const taskId = parseAgentRef(arg) ?? arg;
-      try {
-        const result = await supervisor.undoLedger.undoTask(taskId);
-        await sendReply(makeSystemCard(`Undo (${taskId})`, formatUndoResult(result)));
-      } catch (err) {
-        await sendReply(
-          makeSystemCard("Undo Failed", err instanceof Error ? err.message : String(err)),
-        );
-      }
-      return;
-    }
-
-    if (line === "/digest" || line.startsWith("/digest ")) {
-      const arg = line.slice("/digest".length).trim().toLowerCase();
-      if (!arg || arg === "list") {
-        const items = memory.digestQueue.listPending();
-        await sendReply(makeSystemCard("Digest Queue", formatDigestItems(items, false)));
-        return;
-      }
-      if (arg === "flush") {
-        const flushed = memory.digestQueue.flushPending();
-        scheduleCommandCenterRefresh();
-        await sendReply(makeSystemCard("Digest Briefing", formatDigestItems(flushed, true)));
-        return;
-      }
-      await sendReply(makeSystemCard("Usage", "/digest [flush]"));
-      return;
-    }
-
-    if (line === "/eval" || line.startsWith("/eval ")) {
-      const arg = line.slice("/eval".length).trim().toLowerCase();
-      if (!arg || arg === "status") {
-        const counts = memory.evals.getCounts();
-        const runs = memory.evals.listRuns(10);
-        await sendReply(makeSystemCard("Eval Status", formatEvalSummary(counts, runs)));
-        return;
-      }
-      if (arg === "run") {
-        try {
-          const result = await runOfflineRecallEvalForMemory(memory);
-          const counts = memory.evals.getCounts();
-          await sendReply(makeSystemCard("Eval Run", formatEvalSummary(counts, [result.run])));
-        } catch (err) {
-          await sendReply(
-            makeSystemCard("Eval Run Failed", err instanceof Error ? err.message : String(err)),
-          );
-        }
-        return;
-      }
-      if (arg === "failures") {
-        const counts = memory.evals.getCounts();
-        const cases = memory.evals.listCases({ status: "candidate", limit: 20 });
-        await sendReply(
-          makeSystemCard(
-            "Eval Candidate / Failed Cases",
-            formatEvalSummary(counts, undefined, cases),
-          ),
-        );
-        return;
-      }
-      await sendReply(makeSystemCard("Usage", "/eval [status|run|failures]"));
       return;
     }
 
@@ -2030,138 +1891,6 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
         return;
       }
       await sendReply(makeSystemCard("Usage", "/center [refresh|reset]"));
-      return;
-    }
-
-    if (line === "/evo" || line.startsWith("/evo ")) {
-      const arg = line.slice("/evo".length).trim();
-      const tokens = arg.length > 0 ? arg.split(/\s+/) : [];
-      const sub = (tokens[0] ?? "skills").toLowerCase();
-      if (sub === "skills" && tokens.length <= 1) {
-        const skills = memory.skills.listSkills({ limit: 30 });
-        await sendReply(makeSystemCard("Crystallized Skills", formatSkillList(skills)));
-        return;
-      }
-      if ((sub === "approve" || sub === "disable") && tokens.length === 2 && tokens[1]) {
-        const slug = tokens[1];
-        const updated =
-          sub === "approve" ? memory.skills.approveSkill(slug) : memory.skills.disableSkill(slug);
-        if (!updated) {
-          await sendReply(
-            makeSystemCard("Skill Not Found", `No crystallized skill found with slug: ${slug}`),
-          );
-          return;
-        }
-        scheduleCommandCenterRefresh();
-        await sendReply(
-          makeSystemCard(
-            sub === "approve" ? "Skill Approved" : "Skill Disabled",
-            `Slug: ${updated.slug}\nStatus: ${updated.status}`,
-          ),
-        );
-        return;
-      }
-      if (sub === "memory-ci" && tokens.length === 1) {
-        const result = evaluateDreamPatchShadow(memory.db, memory.l1, {
-          upsertSlots: [],
-          deleteSlots: [],
-          upsertTopics: [],
-          archiveTopics: [],
-          pruneNarrativeIds: [],
-          l0Proposals: [],
-        });
-        await sendReply(makeSystemCard("Memory CI", formatDreamEvalResult(result)));
-        return;
-      }
-      await sendReply(
-        makeSystemCard("Usage", "/evo [skills|approve <slug>|disable <slug>|memory-ci]"),
-      );
-      return;
-    }
-
-    if (line === "/draft" || line.startsWith("/draft ")) {
-      const arg = line.slice("/draft".length).trim();
-      const tokens = arg.length > 0 ? arg.split(/\s+/) : [];
-      const sub = (tokens[0] ?? "list").toLowerCase();
-      if (sub === "list" && tokens.length <= 1) {
-        const drafts = memory.drafts.listDrafts({ status: "pending", limit: 20 });
-        await sendReply(makeSystemCard("Staged Drafts", formatDraftList(drafts)));
-        return;
-      }
-      if ((sub === "approve" || sub === "dismiss") && tokens[1]) {
-        const id = tokens[1];
-        const draft = memory.drafts.getDraft(id);
-        if (!draft) {
-          await sendReply(makeSystemCard("Draft Not Found", `No draft found with id: ${id}`));
-          return;
-        }
-        const nextStatus = sub === "approve" ? "approved" : "dismissed";
-        const updated = memory.drafts.updateStatus(id, nextStatus) ?? draft;
-        const activityEntry = memory.activity.record({
-          trigger: `draft:${sub}:${draft.source}`,
-          decision: nextStatus,
-          rationale: `${sub === "approve" ? "Approved" : "Dismissed"} staged draft ${draft.id} (${draft.title})`,
-          autonomyLevel: draft.autonomyLevel,
-          artifactsJson: JSON.stringify({ draftId: draft.id, actionKind: draft.actionKind }),
-        });
-        emitMissionEvent("mission", {
-          type: "draft",
-          action: nextStatus,
-          draft: updated,
-          activity: activityEntry,
-        });
-        scheduleCommandCenterRefresh();
-        const suggestedCommand =
-          sub === "approve" ? extractSuggestedCommand(draft.actionPayloadJson) : undefined;
-        const lines = [
-          `Draft: ${updated.id}`,
-          `Title: ${updated.title}`,
-          `Status: ${updated.status}`,
-          `ActionKind: ${updated.actionKind}`,
-        ];
-        if (suggestedCommand) {
-          lines.push(`SuggestedCommand: ${suggestedCommand}`);
-        }
-        await sendReply(
-          makeSystemCard(
-            sub === "approve" ? "Draft Approved" : "Draft Dismissed",
-            lines.join("\n"),
-          ),
-        );
-        return;
-      }
-      await sendReply(makeSystemCard("Usage", "/draft [list|approve <id>|dismiss <id>]"));
-      return;
-    }
-
-    if (line === "/recipes" || line.startsWith("/recipes ")) {
-      const arg = line.slice("/recipes".length).trim();
-      const tokens = arg.length > 0 ? arg.split(/\s+/) : [];
-      const sub = (tokens[0] ?? "list").toLowerCase();
-      if (sub === "list" && tokens.length <= 1) {
-        const recipes = memory.recipes.listRecipes({ limit: 30 });
-        await sendReply(makeSystemCard("Procedural Recipes", formatRecipeList(recipes)));
-        return;
-      }
-      if (sub === "materialize" && tokens[1]) {
-        const slug = tokens[1];
-        try {
-          const skillsRoot = path.join(dataDir, "skills", "learned");
-          const materialized = memory.recipes.materializeSkillFile(slug, skillsRoot);
-          await sendReply(
-            makeSystemCard(
-              "Recipe Materialized",
-              `Slug: ${materialized.slug}\nFile: ${materialized.filePath}`,
-            ),
-          );
-        } catch (err) {
-          await sendReply(
-            makeSystemCard("Materialize Failed", err instanceof Error ? err.message : String(err)),
-          );
-        }
-        return;
-      }
-      await sendReply(makeSystemCard("Usage", "/recipes [list|materialize <slug>]"));
       return;
     }
 
@@ -2450,134 +2179,6 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
       return;
     }
 
-    if (line === "/mission" || line.startsWith("/mission ")) {
-      const arg = line.slice("/mission".length).trim();
-      const tokens = arg.length > 0 ? arg.split(/\s+/) : [];
-      if (tokens.length === 0) {
-        const telemetrySummary = memory.telemetry.summarize({
-          sinceIso: resolveCostWindowSinceIso("today"),
-        });
-        const pendingDraftCount = memory.drafts.listDrafts({
-          status: "pending",
-          limit: 100,
-        }).length;
-        const missionUrl = webhookAddress
-          ? `http://${webhookAddress.host}:${webhookAddress.port}/mission`
-          : undefined;
-        await sendReply(
-          makeSystemCard(
-            "Mission Control",
-            formatMissionStatus({
-              ...(missionUrl ? { missionUrl } : {}),
-              muteUntil: attentionRouter.getMuteUntil(),
-              autonomy: memory.activity.listAutonomySettings(),
-              activity: memory.activity.listRecent(10),
-              todaySpendUsd: telemetrySummary.totalCostUsd,
-              cacheHitRate: telemetrySummary.cacheHitRate,
-              pendingDraftCount,
-            }),
-          ),
-        );
-        return;
-      }
-      const sub = (tokens[0] ?? "").toLowerCase();
-      if (sub === "mute" && tokens.length === 2) {
-        const minutes = Number(tokens[1]);
-        if (!Number.isFinite(minutes) || minutes <= 0) {
-          await sendReply(makeSystemCard("Usage", "/mission mute <minutes>"));
-          return;
-        }
-        const muteUntil = attentionRouter.muteFor(minutes * 60_000);
-        const activityEntry = memory.activity.record({
-          trigger: "mission:mute",
-          decision: "muted",
-          rationale: `Muted proactive notifications for ${minutes}m until ${muteUntil}`,
-          autonomyLevel: "assist",
-        });
-        emitMissionEvent("mission", { type: "mute", muteUntil, activity: activityEntry });
-        scheduleCommandCenterRefresh();
-        await sendReply(
-          makeSystemCard(
-            "Mission Muted",
-            `Muted proactive notifications for ${minutes}m until ${muteUntil}`,
-          ),
-        );
-        return;
-      }
-      if (sub === "unmute" && tokens.length === 1) {
-        attentionRouter.unmute();
-        const activityEntry = memory.activity.record({
-          trigger: "mission:unmute",
-          decision: "unmuted",
-          rationale: "Unmuted proactive notifications",
-          autonomyLevel: "assist",
-        });
-        emitMissionEvent("mission", { type: "mute", muteUntil: null, activity: activityEntry });
-        scheduleCommandCenterRefresh();
-        await sendReply(
-          makeSystemCard("Mission Unmuted", "Proactive notifications are active again."),
-        );
-        return;
-      }
-      if (sub === "autonomy" && tokens.length === 3) {
-        const capability = tokens[1] ?? "";
-        const parsedLevel = AutonomyLevelSchema.safeParse(tokens[2]);
-        if (!capability || !parsedLevel.success) {
-          await sendReply(
-            makeSystemCard("Usage", "/mission autonomy <capability> <watch|assist|autonomous>"),
-          );
-          return;
-        }
-        const saved = memory.activity.setAutonomyLevel(capability, parsedLevel.data);
-        const activityEntry = memory.activity.record({
-          trigger: `mission:autonomy:${capability}`,
-          decision: `set:${saved}`,
-          rationale: `Set autonomy level for capability "${capability}" to "${saved}"`,
-          autonomyLevel: saved,
-        });
-        emitMissionEvent("mission", {
-          type: "autonomy",
-          capability,
-          level: saved,
-          activity: activityEntry,
-        });
-        await sendReply(
-          makeSystemCard("Autonomy Updated", `Capability: ${capability}\nLevel: ${saved}`),
-        );
-        return;
-      }
-      await sendReply(
-        makeSystemCard(
-          "Usage",
-          "/mission [mute <min>|unmute|autonomy <cap> <watch|assist|autonomous>]",
-        ),
-      );
-      return;
-    }
-
-    if (line === "/graph" || line.startsWith("/graph ")) {
-      const entity = line.slice("/graph".length).trim();
-      if (!entity) {
-        await sendReply(makeSystemCard("Usage", "/graph <entity>"));
-        return;
-      }
-      const active = memory.graph.queryEntity(entity, { hops: 1 });
-      const history = memory.graph.listHistoryForEntity(entity);
-      await sendReply(makeSystemCard(`Graph (${entity})`, formatGraphEntity(active, history)));
-      return;
-    }
-
-    if (line === "/obelisk" || line.startsWith("/obelisk ")) {
-      const query = line.slice("/obelisk".length).trim();
-      if (!query) {
-        await sendReply(makeSystemCard("Usage", "/obelisk <query>"));
-        return;
-      }
-      const result = await memory.obelisk.search(query, 10);
-      await sendReply(formatObeliskSearchCard(query, result));
-      return;
-    }
-
     if (line === "/tasks") {
       await sendReply(
         LayeredCardSchema.parse({
@@ -2631,16 +2232,6 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
           makeSystemCard("Tern Unavailable", err instanceof Error ? err.message : String(err)),
         );
       }
-      return;
-    }
-
-    if (line === "/routes" || line.startsWith("/routes ")) {
-      const limit = parseRoutesLimit(line.slice("/routes".length));
-      if (limit === null) {
-        await sendReply(makeSystemCard("Usage", "/routes [limit] (1-100)"));
-        return;
-      }
-      await sendReply(makeSystemCard("Routing Records", formatRoutesBody(memory, limit)));
       return;
     }
 
@@ -2871,125 +2462,6 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
       line.startsWith("/reminders ")
     ) {
       await sendReply(await runRemindCommand(reminderService, line));
-      return;
-    }
-
-    if (line === "/worktrees" || line.startsWith("/worktrees ")) {
-      const parsed = parseWorktreesCommand(line);
-      if (!parsed.ok) {
-        await sendReply(makeSystemCard(parsed.title, parsed.message));
-        return;
-      }
-      if (parsed.action === "list") {
-        try {
-          const items = await supervisor.listWorktrees(repoRoot);
-          await sendReply(makeSystemCard("Worktrees", formatWorktreesBody(items)));
-        } catch (err) {
-          await sendReply(
-            makeSystemCard(
-              "Worktrees List Failed",
-              err instanceof Error ? err.message : String(err),
-            ),
-          );
-        }
-        return;
-      }
-      if (!repoRoot) {
-        await sendReply(
-          makeSystemCard(
-            "Worktree Prune Unavailable",
-            "No repoRoot configured. Set options.repoRoot before running /worktrees prune.",
-          ),
-        );
-        return;
-      }
-      try {
-        const res = await supervisor.pruneWorktrees(repoRoot, { force: parsed.force });
-        await sendReply(makeSystemCard("Worktrees Pruned", formatPruneWorktreesBody(res)));
-      } catch (err) {
-        await sendReply(
-          makeSystemCard("Worktree Prune Failed", err instanceof Error ? err.message : String(err)),
-        );
-      }
-      return;
-    }
-
-    if (line === "/merge" || line.startsWith("/merge ")) {
-      const parsed = parseMergeCommand(line);
-      if (!parsed.ok) {
-        await sendReply(makeSystemCard(parsed.title, parsed.message));
-        return;
-      }
-      try {
-        const result = await supervisor.mergeWorktree(
-          parsed.taskId,
-          parsed.strategy ? { strategy: parsed.strategy } : {},
-        );
-        await sendReply(formatMergeResultCard(result));
-      } catch (err) {
-        await sendReply(
-          makeSystemCard("Worktree Merge Failed", err instanceof Error ? err.message : String(err)),
-        );
-      }
-      return;
-    }
-
-    if (line === "/cancel-wave" || line.startsWith("/cancel-wave ")) {
-      const parsed = parseCancelWaveCommand(line);
-      if (!parsed.ok) {
-        await sendReply(makeSystemCard(parsed.title, parsed.message));
-        return;
-      }
-      try {
-        const result = supervisor.cancelWave(parsed.waveId);
-        recordEvalFeedbackSafe(
-          memory,
-          {
-            category: "worker_first_pass",
-            signalType: "cancel_wave",
-            sourceSessionId: sessionKey,
-            input: `Cancelled wave ${parsed.waveId}`,
-          },
-          log,
-        );
-        await sendReply(formatCancelWaveCard(result));
-      } catch (err) {
-        await sendReply(
-          makeSystemCard("Cancel Wave Failed", err instanceof Error ? err.message : String(err)),
-        );
-      }
-      return;
-    }
-
-    if (line === "/discard" || line.startsWith("/discard ")) {
-      const taskId = parseAgentRef(line.slice("/discard".length));
-      if (!taskId) {
-        await sendReply(makeSystemCard("Usage", "/discard <taskId>"));
-        return;
-      }
-      try {
-        const result = await supervisor.discardWorktree(taskId);
-        if (result.ok) {
-          recordEvalFeedbackSafe(
-            memory,
-            {
-              category: "worker_first_pass",
-              signalType: "worktree_discard",
-              sourceSessionId: sessionKey,
-              input: `Discarded worktree for task ${taskId}`,
-            },
-            log,
-          );
-        }
-        await sendReply(formatDiscardResultCard(result));
-      } catch (err) {
-        await sendReply(
-          makeSystemCard(
-            "Worktree Discard Failed",
-            err instanceof Error ? err.message : String(err),
-          ),
-        );
-      }
       return;
     }
 

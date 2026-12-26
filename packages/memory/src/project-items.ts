@@ -11,7 +11,8 @@ import {
 } from "@pa/protocol";
 import type { Database } from "./db.js";
 import { MemoryWriteBoundError } from "./l1-right-brain.js";
-import { containsForbiddenPromptMarker, truncateUtf8 } from "./system-prompt-budget.js";
+import { truncateUtf8 } from "./system-prompt-budget.js";
+import { assertSafeText } from "./utils.js";
 
 export const MAX_ITEM_CONTEXT_BYTES = 2_048;
 export const MAX_ITEM_ARTIFACTS = 64;
@@ -52,13 +53,8 @@ function parseArtifacts(raw: string): ProjectItemArtifact[] {
   }
 }
 
-function assertSafeText(label: string, value: string): void {
-  if (containsForbiddenPromptMarker(value)) {
-    throw new MemoryWriteBoundError(
-      "FORBIDDEN_PROMPT_MARKER",
-      `Forbidden prompt marker detected in project item ${label}`,
-    );
-  }
+function throwItemMarkerError(message: string): Error {
+  return new MemoryWriteBoundError("FORBIDDEN_PROMPT_MARKER", message);
 }
 
 function truncateTailUtf8(input: string, maxBytes: number): string {
@@ -137,10 +133,10 @@ export class ProjectItemStore {
     }
     const title = input.title.trim();
     const goal = input.goal.trim();
-    assertSafeText("title", title);
-    assertSafeText("goal", goal);
+    assertSafeText("project item title", title, throwItemMarkerError);
+    assertSafeText("project item goal", goal, throwItemMarkerError);
     const contextRaw = input.contextMd ?? "";
-    assertSafeText("contextMd", contextRaw);
+    assertSafeText("project item contextMd", contextRaw, throwItemMarkerError);
     const contextMd = truncateUtf8(contextRaw, MAX_ITEM_CONTEXT_BYTES);
     const status: ProjectItemStatus = input.status ?? "in_progress";
     const now = new Date().toISOString();
@@ -230,7 +226,7 @@ export class ProjectItemStore {
     if (!item) {
       return null;
     }
-    assertSafeText("contextMd", content);
+    assertSafeText("project item contextMd", content, throwItemMarkerError);
     const trimmed = content.trim();
     const combined = options?.append
       ? item.contextMd.trim()
@@ -257,7 +253,7 @@ export class ProjectItemStore {
     if (!item) {
       return null;
     }
-    assertSafeText("artifact.description", artifact.description);
+    assertSafeText("project item artifact.description", artifact.description, throwItemMarkerError);
     const existing = column === "materials_json" ? item.materials : item.deliveries;
     const filtered = existing.filter((a) => a.location !== artifact.location);
     const next = [...filtered, artifact].slice(-MAX_ITEM_ARTIFACTS);

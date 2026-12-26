@@ -15,6 +15,7 @@ import {
   isOneShotSchedule,
   parseReminderSchedule,
 } from "./cron-scheduler.js";
+import { makeSystemCard } from "./formatter.js";
 import {
   MacOsPopupRunner,
   type PopupDeliveryMode,
@@ -76,17 +77,6 @@ const DEFAULT_TIMEOUT_SECONDS = 120;
 const DATE_TOKEN_RE = /^\d{4}-\d{2}-\d{2}$/;
 const TIME_TOKEN_RE = /^\d{2}:\d{2}(?::\d{2})?$/;
 const POSITIVE_INT_RE = /^\d+$/;
-
-function makeSystemCard(title: string, body: string): LayeredCard {
-  return LayeredCardSchema.parse({
-    id: randomUUID(),
-    kind: "system",
-    title,
-    body,
-    provenance: [],
-    createdAt: new Date().toISOString(),
-  });
-}
 
 function formatLocalDateTime(iso: string): string {
   const date = new Date(iso);

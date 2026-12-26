@@ -635,17 +635,6 @@ export class DurableTaskStore {
     return rows.map(rowToTask);
   }
 
-  listTasksByWaveId(waveId: string): DurableTaskRecord[] {
-    const rows = this.db
-      .prepare(
-        `SELECT * FROM supervisor_tasks
-         WHERE wave_id = ?
-         ORDER BY wave_index ASC, created_at ASC, rowid ASC`,
-      )
-      .all(waveId) as TaskRow[];
-    return rows.map(rowToTask);
-  }
-
   upsertWave(record: DurableWaveRecord): DurableWaveRecord {
     const parsed = DurableWaveRecordSchema.parse(record);
     this.db

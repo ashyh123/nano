@@ -1,5 +1,6 @@
 import { type TelemetrySummary, TelemetrySummarySchema } from "@pa/protocol";
 import { computeUsageCostUsd } from "./model-pricing.js";
+import { isRecord } from "./utils.js";
 
 export interface TelemetrySessionLike<TEvent = unknown> {
   subscribe?: (listener: (event: TEvent) => void) => (() => void) | undefined;
@@ -15,10 +16,6 @@ export interface SessionTelemetryCollectorOptions {
 export interface SessionTelemetryCollector {
   finish(startedAtMs: number): TelemetrySummary;
   dispose(): void;
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null;
 }
 
 function toNonNegativeFinite(value: unknown): number | undefined {

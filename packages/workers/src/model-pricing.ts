@@ -1,3 +1,5 @@
+import { isRecord } from "./utils.js";
+
 export interface ModelPricingRates {
   /** USD per 1M uncached input tokens. */
   input: number;
@@ -165,10 +167,6 @@ export const DEFAULT_MODEL_PRICING_TABLE: Readonly<Record<string, ModelPricingRa
 
 const KNOWN_PROVIDER_PREFIXES = ["google/", "anthropic/", "openai/", "deepseek/"] as const;
 const BOUNDARY_CHARS = new Set(["-", ":", "_", ".", "/", "@"]);
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
 
 function toNonNegativeRate(value: unknown): number | undefined {
   return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : undefined;

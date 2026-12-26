@@ -1,6 +1,7 @@
 import { execFile } from "node:child_process";
 import os from "node:os";
 import path from "node:path";
+import { parseJsonSafe } from "./utils.js";
 
 export interface ExecOptions {
   cwd?: string;
@@ -105,27 +106,6 @@ export function defaultExec(cmd: string, args: string[], opts?: ExecOptions): Pr
       },
     );
   });
-}
-
-function parseJsonSafe(raw: string): unknown {
-  const trimmed = raw.trim();
-  if (!trimmed) return undefined;
-  try {
-    return JSON.parse(trimmed);
-  } catch {
-    // Try last non-empty line if stdout contains preamble logs
-    const lines = trimmed.split(/\r?\n/).filter((l) => l.trim().length > 0);
-    for (let i = lines.length - 1; i >= 0; i--) {
-      const line = lines[i];
-      if (line === undefined) continue;
-      try {
-        return JSON.parse(line);
-      } catch {
-        // continue
-      }
-    }
-    return undefined;
-  }
 }
 
 function asHandoffObject(candidate: unknown): SednaHandoffPayload | undefined {
