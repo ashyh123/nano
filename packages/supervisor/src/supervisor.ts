@@ -1,11 +1,6 @@
 import crypto from "node:crypto";
-import fs from "node:fs";
 import path from "node:path";
 import {
-  BatchDispatchSpecSchema,
-  type BlockEvent,
-  type DurableTaskRecord,
-  type DurableTaskStatus,
   type DurableWaveRecord,
   type ExitEvent,
   type HerdrAgentKind,
@@ -13,17 +8,11 @@ import {
   type ProgressEvent,
   type ProgressKind,
   type StateEvent,
-  type WaveSettledEvent,
   type WaveStatus,
-  type WaveWakeMode,
   type WorkerDoneReceipt,
   WorkerDoneReceiptSchema,
-  type WorkerInspectEvent,
-  type WorkerInspectOutputMeta,
   type WorkerInspectQuery,
-  WorkerInspectQuerySchema,
   type WorkerInspectResult,
-  WorkerInspectResultSchema,
   type WorkerKind,
   type WorkerMessage,
   WorkerMessageSchema,
@@ -31,26 +20,17 @@ import {
   WorkerTaskSpecSchema,
   type WorktreeMergeResult,
   type WorktreeMergeStrategy,
-  WorktreeMergeStrategySchema,
   type WorktreeState,
   type WorktreeSummary,
 } from "@pa/protocol";
 import { DurableTaskStore, type UpsertTaskExtra } from "./durable-store.js";
 import {
-  branchExists,
-  deleteWorktreeBranch,
-  getGitHeadSha,
-  getWorktreeStatus,
-  inferManagedBranch,
-  listGitWorktrees,
-  mergeWorktreeBranch,
   type PruneOrphanWorktreesOptions,
   type PruneOrphanWorktreesResult,
-  pruneOrphanWorktrees,
   type RemoveWorktreeOptions,
   safeRealpath,
 } from "./git-worktree.js";
-import type { HerdrAdapter, HerdrWorktreeResult } from "./herdr-adapter.js";
+import type { HerdrWorktreeResult } from "./herdr-adapter.js";
 import {
   type CleanupArtifactsOptions,
   type CleanupArtifactsResult,
@@ -60,564 +40,164 @@ import {
   DEFAULT_ARTIFACT_RETENTION_MS,
   DEFAULT_INSPECT_TAIL_LINES,
   findWorkerOutputArtifactPath,
-  hasExplicitDrilldownQuery,
-  queryOutputFile,
-  queryOutputText,
-  resolveInspectMode,
   truncateUtf8Head,
-  truncateUtf8Tail,
 } from "./output-artifacts.js";
 import { buildSessionId } from "./sedna-space.js";
 import { SocketBusServer } from "./socket-bus.js";
+import {
+  DEFAULT_PENDING_VERIFY_TIMEOUT_MS,
+  DEFAULT_PER_WORKER_KIND_CONCURRENCY,
+  durableRecordToTaskRecord,
+  HERDR_RATE_LIMIT_RE,
+  isApprovalDenied,
+  MAX_IN_MEMORY_HISTORY,
+  MAX_PROGRESS_TEXT_BYTES,
+  parsePositiveInt,
+  parseSpecJson,
+  resolveDefaultMergeStrategy,
+  resolveHerdrPoolConfig,
+  resolveMaxGlobalConcurrency,
+  resolvePerWorkerKindConcurrency,
+  TERMINAL_TASK_STATUSES,
+} from "./supervisor-config.js";
+import { inspectTask } from "./supervisor-inspect.js";
+import { recover } from "./supervisor-recovery.js";
+import { runTask } from "./supervisor-run-task.js";
+import type {
+  CancelWaveResult,
+  CleanupWorktreeOptions,
+  DiscardWorktreeOptions,
+  DiscardWorktreeResult,
+  DispatchBatchInput,
+  DispatchBatchResult,
+  DispatchOptions,
+  HerdrAgentHealthState,
+  HerdrPoolAgentStatus,
+  HerdrSlotSelection,
+  InternalTaskState,
+  MergeWorktreeOptions,
+  PendingQueueEntry,
+  PendingResumeEntry,
+  PendingVerifyEntry,
+  RecoverResult,
+  ResolvedHerdrPoolConfig,
+  ResolvedWorktreeInfo,
+  SupervisorLedger,
+  TaskRecord,
+  TaskStatus,
+  TaskSupervisorOptions,
+  WorkerContext,
+  WorkerRunner,
+  WorktreeBackendAdapter,
+} from "./supervisor-types.js";
+import {
+  ackTaskSettled,
+  cancelWave,
+  dispatchBatch,
+  emitWaveSettledEvent,
+  findActiveWaveIdForTask,
+  hasPendingVerifyForWave,
+  loadWave,
+  markPendingVerify,
+  maybeSettleWave,
+} from "./supervisor-waves.js";
+import {
+  applyWorktreeStatePatch,
+  cleanupWorktree,
+  discardWorktree,
+  finalizeCompletedWorktree,
+  listWorktrees,
+  maybeCleanupWorktreeOnExit,
+  mergeWorktree,
+  pruneWorktrees,
+  resolveTaskWorktreeInfo,
+} from "./supervisor-worktrees.js";
 import { TernAdapter } from "./tern-adapter.js";
 import { UndoLedger } from "./undo-ledger.js";
 
-export interface SupervisorLedger {
-  appendFailure(input: {
-    taskId?: string;
-    workerKind: string;
-    commandOrAction: string;
-    exitCode: number;
-    stderr: string;
-    resolution?: string;
-  }): unknown;
-  appendFileTrail(input: {
-    taskId?: string;
-    sessionId?: string;
-    filePath: string;
-    changeType: string;
-    diffSummary: string;
-  }): unknown;
-}
-
-export interface WorkerInspectorOutput {
-  text: string;
-  meta?: WorkerInspectOutputMeta;
-  truncated?: boolean;
-}
-
-export type WorkerInspectorFn = (
-  tailLines: number,
-  query?: WorkerInspectQuery,
-) => Promise<string | WorkerInspectorOutput> | string | WorkerInspectorOutput;
-
-export interface WorkerContext {
-  taskId: string;
-  emitState: (phase: StateEvent["phase"], summary: string) => void;
-  emitBlock: (block: Omit<BlockEvent, "type" | "taskId" | "workerKind" | "timestamp">) => void;
-  emitProgress: (kind: ProgressKind, text: string) => void;
-  waitForResume: () => Promise<unknown>;
-  askRouter: (question: string, choices?: string[]) => Promise<string>;
-  onSteeringMessage: (handler: (msg: WorkerMessage) => Promise<void> | void) => void;
-  registerInspector: (fn: WorkerInspectorFn) => void;
-  signal: AbortSignal;
-  artifactDir?: string;
-  worktreePath?: string;
-  worktreeBranch?: string;
-  worktreeBaseRef?: string;
-  sednaSessionId?: string;
-  resolvedHerdrAgent?: HerdrAgentKind;
-  herdrOverflowFrom?: HerdrAgentKind;
-  herdrOverflowReason?: HerdrOverflowReason;
-  upstreamReceipts?: Record<string, WorkerDoneReceipt>;
-}
-
-export interface WorkerRunner {
-  execute(spec: WorkerTaskSpec, ctx: WorkerContext): Promise<WorkerDoneReceipt>;
-}
-
-export type TaskStatus = DurableTaskStatus;
-
-export interface TaskRecord {
-  taskId: string;
-  idempotencyKey?: string;
-  workerKind: WorkerKind;
-  goal: string;
-  status: TaskStatus;
-  blockKind?: string;
-  repoRoot?: string;
-  worktreePath?: string;
-  worktreeBranch?: string;
-  worktreeBackend?: "herdr" | "git-worktree";
-  worktreeWorkspaceId?: string;
-  worktreeState?: WorktreeState;
-  worktreeBaseRef?: string;
-  worktreeMergedCommit?: string;
-  sednaSessionId?: string;
-  herdrAgent?: HerdrAgentKind;
-  herdrOverflowFrom?: HerdrAgentKind;
-  herdrOverflowReason?: HerdrOverflowReason;
-  waveId?: string;
-  wakeMode?: WaveWakeMode;
-  waveIndex?: number;
-  waveTotal?: number;
-  attempt?: number;
-  createdAt: string;
-  updatedAt: string;
-  receipt?: WorkerDoneReceipt;
-  error?: string;
-  blockReason?: string;
-}
-
-export interface ConcurrencyOptions {
-  maxGlobal?: number;
-  perWorkerKind?: Partial<Record<WorkerKind, number>>;
-}
-
-export interface HerdrPoolOptions {
-  order?: HerdrAgentKind[];
-  perAgentConcurrency?: Partial<Record<HerdrAgentKind, number>>;
-  failureThreshold?: number;
-  failureWindowMs?: number;
-  cooldownMs?: number;
-  isAgentHealthy?: (agent: HerdrAgentKind) => boolean;
-}
-
-export interface HerdrPoolAgentStatus {
-  agent: HerdrAgentKind;
-  active: number;
-  limit: number;
-  coolingDown: boolean;
-  cooldownRemainingMs: number;
-}
-
-export const DEFAULT_MAX_GLOBAL_CONCURRENCY = 4;
-export const DEFAULT_PER_WORKER_KIND_CONCURRENCY: Readonly<Record<WorkerKind, number>> = {
-  cua: 1,
-  pi: 3,
-  herdr: 3,
-  headless: 4,
-  ego: 2,
-  sedna: 2,
-  dreaming: 1,
-};
-
-export const DEFAULT_HERDR_POOL_ORDER: readonly HerdrAgentKind[] = ["agy", "codex", "devin"];
-export const DEFAULT_HERDR_POOL_CONCURRENCY: Readonly<Partial<Record<HerdrAgentKind, number>>> = {
-  agy: 2,
-  codex: 2,
-  devin: 1,
-};
-export const DEFAULT_HERDR_POOL_FAILURE_THRESHOLD = 2;
-export const DEFAULT_HERDR_POOL_FAILURE_WINDOW_MS = 300_000;
-export const DEFAULT_HERDR_POOL_COOLDOWN_MS = 60_000;
-
-export interface DispatchBatchInput {
-  waveId?: string;
-  goal?: string;
-  wakeMode?: WaveWakeMode;
-  tasks: WorkerTaskSpec[];
-}
-
-export interface DispatchBatchResult {
-  waveId: string;
-  wakeMode: WaveWakeMode;
-  taskIds: string[];
-  records: TaskRecord[];
-}
-
-export interface CancelWaveResult {
-  waveId: string;
-  cancelledTaskIds: string[];
-  status: WaveStatus;
-}
-
-export interface RecoverResult {
-  recoveredBlocked: TaskRecord[];
-  markedInterrupted: TaskRecord[];
-  settledInterruptedWaves: DurableWaveRecord[];
-}
-
-export interface TaskSupervisorOptions {
-  socketPath: string;
-  ledger?: SupervisorLedger;
-  herdr?: HerdrAdapter;
-  tern?: TernAdapter;
-  storePath?: string;
-  durableStore?: DurableTaskStore;
-  undoCheckpointRoot?: string;
-  artifactDir?: string;
-  artifactRetentionMs?: number;
-  artifactMaxFiles?: number;
-  artifactCleanupIntervalMs?: number;
-  cleanupWorktreeOnExit?: boolean;
-  worktreeAutoMerge?: boolean;
-  worktreeMergeStrategy?: WorktreeMergeStrategy;
-  concurrency?: ConcurrencyOptions;
-  herdrPool?: HerdrPoolOptions;
-  pendingVerifyTimeoutMs?: number;
-  onRecoveredResume?: (record: TaskRecord, payload: unknown) => Promise<void> | void;
-}
-
-export interface MergeWorktreeOptions {
-  strategy?: WorktreeMergeStrategy;
-  cleanup?: boolean;
-}
-
-export interface DiscardWorktreeOptions {
-  force?: boolean;
-}
-
-export interface CleanupWorktreeOptions {
-  force?: boolean;
-}
-
-export interface DiscardWorktreeResult {
-  taskId: string;
-  ok: boolean;
-  status: "discarded" | "already_discarded" | "already_merged" | "missing_worktree" | "error";
-  message: string;
-}
-
-export interface DispatchOptions {
-  idempotencyKey?: string;
-}
-
-interface InternalTaskState {
-  record: TaskRecord;
-  spec?: WorkerTaskSpec;
-  controller: AbortController;
-  resumeResolver?: (payload: unknown) => void;
-  resumeRejecter?: (err: Error) => void;
-  isRecoveredBlocked?: boolean;
-  worktree?: HerdrWorktreeResult;
-  resolvedHerdrAgent?: HerdrAgentKind;
-  herdrOverflowFrom?: HerdrAgentKind;
-  herdrOverflowReason?: HerdrOverflowReason;
-  completionPromise?: Promise<TaskRecord>;
-  completionResolver?: (record: TaskRecord) => void;
-  events: WorkerInspectEvent[];
-  messages: WorkerMessage[];
-  steeringInbox: WorkerMessage[];
-  steeringHandler?: (msg: WorkerMessage) => Promise<void> | void;
-  inspector?: WorkerInspectorFn;
-}
-
-interface PendingQueueEntry {
-  spec: WorkerTaskSpec;
-  runner: WorkerRunner;
-  state: InternalTaskState;
-}
-
-interface PendingResumeEntry {
-  state: InternalTaskState;
-  payload: unknown;
-  resolve: (payload: unknown) => void;
-  reject?: (err: Error) => void;
-}
-
-interface PendingVerifyEntry {
-  waveId: string;
-  timer: NodeJS.Timeout;
-}
-
-const DEFAULT_PENDING_VERIFY_TIMEOUT_MS = 5000;
-const HERDR_RATE_LIMIT_RE = /429|rate[ -]?limit|quota|too many requests/i;
-const ALL_HERDR_AGENTS: readonly HerdrAgentKind[] = ["agy", "codex", "devin", "gemini", "pi"];
-const HERDR_POOL_ENV_KEYS: Readonly<Partial<Record<HerdrAgentKind, string>>> = {
-  agy: "PA_HERDR_POOL_AGY",
-  codex: "PA_HERDR_POOL_CODEX",
-  devin: "PA_HERDR_POOL_DEVIN",
-};
-
-interface ResolvedHerdrPoolConfig {
-  order: HerdrAgentKind[];
-  perAgentConcurrency: Record<HerdrAgentKind, number>;
-  failureThreshold: number;
-  failureWindowMs: number;
-  cooldownMs: number;
-  isAgentHealthy?: (agent: HerdrAgentKind) => boolean;
-}
-
-interface HerdrAgentHealthState {
-  failures: number[];
-  cooldownUntil: number;
-}
-
-interface HerdrSlotSelection {
-  agent: HerdrAgentKind;
-  overflowFrom?: HerdrAgentKind;
-  overflowReason?: HerdrOverflowReason;
-}
-
-const MAX_IN_MEMORY_HISTORY = 50;
-const MAX_INSPECT_ITEMS = 10;
-const MAX_INSPECT_OUTPUT_BYTES = 1536;
-const MAX_INSPECT_TOTAL_BYTES = 2048;
-const MAX_PROGRESS_TEXT_BYTES = 512;
-const TERMINAL_TASK_STATUSES = new Set<TaskStatus>([
-  "completed",
-  "failed",
-  "cancelled",
-  "interrupted",
-]);
-
-function isApprovalDenied(payload: unknown): boolean {
-  return (
-    typeof payload === "object" &&
-    payload !== null &&
-    "approved" in payload &&
-    (payload as { approved?: unknown }).approved === false
-  );
-}
-
-function summarizeEventPayload(eventType: string, payload: unknown): string {
-  if (payload && typeof payload === "object") {
-    const record = payload as Record<string, unknown>;
-    if (typeof record.summary === "string" && record.summary.length > 0) {
-      return record.summary;
-    }
-    if (typeof record.reason === "string" && record.reason.length > 0) {
-      return record.reason;
-    }
-    if (typeof record.stderr === "string" && record.stderr.length > 0) {
-      return record.stderr;
-    }
-    if (typeof record.exitCode === "number") {
-      return `exitCode=${record.exitCode}`;
-    }
-    if (typeof record.phase === "string" && record.phase.length > 0) {
-      return `phase=${record.phase}`;
-    }
-  }
-  try {
-    return JSON.stringify(payload ?? eventType);
-  } catch {
-    return eventType;
-  }
-}
-
-function extractAnswerText(payload: unknown): string {
-  if (typeof payload === "string") {
-    return payload;
-  }
-  if (payload && typeof payload === "object" && "answer" in payload) {
-    return String((payload as { answer: unknown }).answer);
-  }
-  return JSON.stringify(payload ?? "");
-}
-
-function parsePositiveInt(value: unknown): number | undefined {
-  if (typeof value === "number" && Number.isInteger(value) && value > 0) {
-    return value;
-  }
-  if (typeof value === "string") {
-    const trimmed = value.trim();
-    if (/^\d+$/.test(trimmed)) {
-      const parsed = Number.parseInt(trimmed, 10);
-      if (Number.isInteger(parsed) && parsed > 0) {
-        return parsed;
-      }
-    }
-  }
-  return undefined;
-}
-
-function resolveMaxGlobalConcurrency(explicit?: number): number {
-  const fromOpt = parsePositiveInt(explicit);
-  if (fromOpt !== undefined) {
-    return fromOpt;
-  }
-  const fromEnv = parsePositiveInt(process.env.PA_MAX_CONCURRENT_TASKS);
-  if (fromEnv !== undefined) {
-    return fromEnv;
-  }
-  return DEFAULT_MAX_GLOBAL_CONCURRENCY;
-}
-
-function resolvePerWorkerKindConcurrency(
-  overrides?: Partial<Record<WorkerKind, number>>,
-): Record<WorkerKind, number> {
-  const resolved: Record<WorkerKind, number> = { ...DEFAULT_PER_WORKER_KIND_CONCURRENCY };
-  if (!overrides) {
-    return resolved;
-  }
-  for (const key of Object.keys(DEFAULT_PER_WORKER_KIND_CONCURRENCY) as WorkerKind[]) {
-    const parsed = parsePositiveInt(overrides[key]);
-    if (parsed !== undefined) {
-      resolved[key] = parsed;
-    }
-  }
-  return resolved;
-}
-
-function resolveHerdrPoolConfig(options?: HerdrPoolOptions): ResolvedHerdrPoolConfig {
-  const order =
-    options?.order && options.order.length > 0
-      ? Array.from(new Set(options.order))
-      : [...DEFAULT_HERDR_POOL_ORDER];
-
-  const perAgentConcurrency: Record<HerdrAgentKind, number> = {
-    agy: DEFAULT_HERDR_POOL_CONCURRENCY.agy ?? 2,
-    codex: DEFAULT_HERDR_POOL_CONCURRENCY.codex ?? 2,
-    devin: DEFAULT_HERDR_POOL_CONCURRENCY.devin ?? 1,
-    gemini: DEFAULT_HERDR_POOL_CONCURRENCY.gemini ?? 1,
-    pi: DEFAULT_HERDR_POOL_CONCURRENCY.pi ?? 1,
-  };
-
-  for (const agent of ALL_HERDR_AGENTS) {
-    const envKey = HERDR_POOL_ENV_KEYS[agent];
-    const fromEnv = envKey ? parsePositiveInt(process.env[envKey]) : undefined;
-    const fromOpt = parsePositiveInt(options?.perAgentConcurrency?.[agent]);
-    if (fromOpt !== undefined) {
-      perAgentConcurrency[agent] = fromOpt;
-    } else if (fromEnv !== undefined) {
-      perAgentConcurrency[agent] = fromEnv;
-    }
-  }
-
-  return {
-    order,
-    perAgentConcurrency,
-    failureThreshold:
-      parsePositiveInt(options?.failureThreshold) ?? DEFAULT_HERDR_POOL_FAILURE_THRESHOLD,
-    failureWindowMs:
-      parsePositiveInt(options?.failureWindowMs) ?? DEFAULT_HERDR_POOL_FAILURE_WINDOW_MS,
-    cooldownMs: parsePositiveInt(options?.cooldownMs) ?? DEFAULT_HERDR_POOL_COOLDOWN_MS,
-    isAgentHealthy: options?.isAgentHealthy,
-  };
-}
-
-function resolveDefaultMergeStrategy(explicit?: WorktreeMergeStrategy): WorktreeMergeStrategy {
-  if (explicit) {
-    return explicit;
-  }
-  const envVal = process.env.PA_WORKTREE_MERGE_STRATEGY?.trim();
-  if (envVal) {
-    const parsed = WorktreeMergeStrategySchema.safeParse(envVal);
-    if (parsed.success) {
-      return parsed.data;
-    }
-  }
-  return "squash";
-}
-
-function inferRepoRootFromWorktreePath(worktreePath?: string): string | undefined {
-  if (!worktreePath) {
-    return undefined;
-  }
-  const resolved = path.resolve(worktreePath);
-  const parent = path.dirname(resolved);
-  if (path.basename(parent) === ".pa-worktrees") {
-    return path.dirname(parent);
-  }
-  return undefined;
-}
-
-function parseSpecJson(specJson?: string): WorkerTaskSpec | undefined {
-  if (!specJson) {
-    return undefined;
-  }
-  try {
-    const parsed = WorkerTaskSpecSchema.safeParse(JSON.parse(specJson));
-    return parsed.success ? parsed.data : undefined;
-  } catch {
-    return undefined;
-  }
-}
-
-function durableRecordToTaskRecord(durable: DurableTaskRecord): TaskRecord {
-  let receipt: WorkerDoneReceipt | undefined;
-  if (durable.receiptJson) {
-    try {
-      const parsed = WorkerDoneReceiptSchema.safeParse(JSON.parse(durable.receiptJson));
-      if (parsed.success) {
-        receipt = parsed.data;
-      }
-    } catch {
-      receipt = undefined;
-    }
-  }
-  const worktreeBackend =
-    durable.worktreeBackend === "herdr"
-      ? "herdr"
-      : durable.worktreeBackend === "git"
-        ? "git-worktree"
-        : undefined;
-  return {
-    taskId: durable.taskId,
-    idempotencyKey: durable.idempotencyKey,
-    workerKind: durable.workerKind,
-    goal: durable.goal,
-    status: durable.status,
-    blockKind: durable.blockKind,
-    blockReason: durable.blockReason,
-    repoRoot: durable.repoRoot,
-    worktreePath: durable.worktreePath,
-    worktreeBranch: durable.worktreeBranch,
-    worktreeBackend,
-    worktreeWorkspaceId: durable.worktreeWorkspaceId,
-    worktreeState: durable.worktreeState,
-    worktreeBaseRef: durable.worktreeBaseRef,
-    worktreeMergedCommit: durable.worktreeMergedCommit,
-    sednaSessionId: durable.sednaSessionId,
-    ...(durable.herdrAgent ? { herdrAgent: durable.herdrAgent } : {}),
-    waveId: durable.waveId,
-    wakeMode: durable.wakeMode,
-    waveIndex: durable.waveIndex,
-    waveTotal: durable.waveTotal,
-    createdAt: durable.createdAt,
-    updatedAt: durable.updatedAt,
-    receipt,
-    error: durable.error,
-  };
-}
-
-interface ResolvedWorktreeInfo {
-  taskId: string;
-  goal: string;
-  status: TaskStatus;
-  repoRoot?: string;
-  worktreePath?: string;
-  branch?: string;
-  workspaceId?: string;
-  baseRef?: string;
-  worktreeState?: WorktreeState;
-  mergedCommit?: string;
-  spec?: WorkerTaskSpec;
-  receipt?: WorkerDoneReceipt;
-  updatedAt: string;
-}
-
-type WorktreeBackendAdapter =
-  { kind: "tern"; adapter: TernAdapter } | { kind: "herdr"; adapter: HerdrAdapter };
+export {
+  type CancelWaveResult,
+  type CleanupWorktreeOptions,
+  type ConcurrencyOptions,
+  type DiscardWorktreeOptions,
+  type DiscardWorktreeResult,
+  type DispatchBatchInput,
+  type DispatchBatchResult,
+  type DispatchOptions,
+  type HerdrPoolAgentStatus,
+  type HerdrPoolOptions,
+  type MergeWorktreeOptions,
+  type RecoverResult,
+  type SupervisorLedger,
+  type TaskRecord,
+  type TaskStatus,
+  type TaskSupervisorOptions,
+  type WorkerContext,
+  type WorkerInspectorFn,
+  type WorkerInspectorOutput,
+  type WorkerRunner,
+} from "./supervisor-types.js";
+export {
+  DEFAULT_HERDR_POOL_CONCURRENCY,
+  DEFAULT_HERDR_POOL_COOLDOWN_MS,
+  DEFAULT_HERDR_POOL_FAILURE_THRESHOLD,
+  DEFAULT_HERDR_POOL_FAILURE_WINDOW_MS,
+  DEFAULT_HERDR_POOL_ORDER,
+  DEFAULT_MAX_GLOBAL_CONCURRENCY,
+  DEFAULT_PER_WORKER_KIND_CONCURRENCY,
+} from "./supervisor-config.js";
 
 export class TaskSupervisor {
-  private readonly bus: SocketBusServer;
-  private readonly ledger?: SupervisorLedger;
+  /** @internal */
+  readonly bus: SocketBusServer;
+  /** @internal */
+  readonly ledger?: SupervisorLedger;
   private readonly worktreeAdapter: WorktreeBackendAdapter;
-  private readonly durableStore?: DurableTaskStore;
+  /** @internal */
+  readonly durableStore?: DurableTaskStore;
   private readonly ownsDurableStore: boolean;
   readonly undoLedger: UndoLedger;
-  private readonly artifactDir?: string;
+  /** @internal */
+  readonly artifactDir?: string;
   private readonly artifactRetentionMs: number;
   private readonly artifactMaxFiles: number;
   private readonly artifactCleanupIntervalMs: number;
   private artifactCleanupTimer?: NodeJS.Timeout;
-  private readonly cleanupWorktreeOnExit: boolean;
-  private readonly worktreeAutoMerge: boolean;
-  private readonly defaultMergeStrategy: WorktreeMergeStrategy;
+  /** @internal */
+  readonly cleanupWorktreeOnExit: boolean;
+  /** @internal */
+  readonly worktreeAutoMerge: boolean;
+  /** @internal */
+  readonly defaultMergeStrategy: WorktreeMergeStrategy;
   private readonly maxGlobalConcurrency: number;
   private readonly perWorkerKindConcurrency: Record<WorkerKind, number>;
   private readonly herdrPool: ResolvedHerdrPoolConfig;
-  private readonly pendingVerifyTimeoutMs: number;
-  private readonly onRecoveredResume?: (
+  /** @internal */
+  readonly pendingVerifyTimeoutMs: number;
+  /** @internal */
+  readonly onRecoveredResume?: (
     record: TaskRecord,
     payload: unknown,
   ) => Promise<void> | void;
-  private readonly runners = new Map<WorkerKind, WorkerRunner>();
-  private readonly tasks = new Map<string, InternalTaskState>();
-  private readonly waves = new Map<string, DurableWaveRecord>();
+  /** @internal */
+  readonly runners = new Map<WorkerKind, WorkerRunner>();
+  /** @internal */
+  readonly tasks = new Map<string, InternalTaskState>();
+  /** @internal */
+  readonly waves = new Map<string, DurableWaveRecord>();
   private readonly pendingQueue: PendingQueueEntry[] = [];
   private readonly pendingResumeQueue: PendingResumeEntry[] = [];
   private readonly activeSlots = new Map<string, WorkerKind>();
   private readonly activeHerdrAgentSlots = new Map<string, HerdrAgentKind>();
   private readonly herdrAgentHealth = new Map<HerdrAgentKind, HerdrAgentHealthState>();
   private herdrPoolCooldownTimer?: NodeJS.Timeout;
-  private readonly pendingVerifyTimers = new Map<string, PendingVerifyEntry>();
-  private readonly cancellingWaves = new Set<string>();
+  /** @internal */
+  readonly pendingVerifyTimers = new Map<string, PendingVerifyEntry>();
+  /** @internal */
+  readonly cancellingWaves = new Set<string>();
   private readonly repoLocks = new Map<string, Promise<void>>();
-  private stopping = false;
+  /** @internal */
+  stopping = false;
 
   constructor(options: TaskSupervisorOptions) {
     this.bus = new SocketBusServer(options.socketPath);
@@ -768,7 +348,8 @@ export class TaskSupervisor {
     return this;
   }
 
-  private createWorktreeViaAdapter(
+  /** @internal */
+  createWorktreeViaAdapter(
     repoRoot: string,
     taskId: string,
     baseBranch?: string,
@@ -779,7 +360,8 @@ export class TaskSupervisor {
     return this.worktreeAdapter.adapter.createWorktree(repoRoot, taskId, baseBranch);
   }
 
-  private removeWorktreeViaAdapter(
+  /** @internal */
+  removeWorktreeViaAdapter(
     repoRoot: string,
     worktreePath: string,
     workspaceId?: string,
@@ -796,7 +378,8 @@ export class TaskSupervisor {
     );
   }
 
-  private async withRepoLock<T>(repoRoot: string, fn: () => Promise<T>): Promise<T> {
+  /** @internal */
+  async withRepoLock<T>(repoRoot: string, fn: () => Promise<T>): Promise<T> {
     const key = safeRealpath(path.resolve(repoRoot));
     const prev = this.repoLocks.get(key) ?? Promise.resolve();
     let release!: () => void;
@@ -816,51 +399,13 @@ export class TaskSupervisor {
     }
   }
 
-  private resolveTaskWorktreeInfo(taskId: string): ResolvedWorktreeInfo | undefined {
-    const state = this.tasks.get(taskId);
-    const persisted = this.durableStore?.getTask(taskId);
-    const persistedRecord = persisted ? durableRecordToTaskRecord(persisted) : undefined;
-    const spec = state?.spec ?? parseSpecJson(persisted?.specJson);
-    const record = state?.record ?? persistedRecord;
-    if (!record) {
-      return undefined;
-    }
-
-    const worktreePath =
-      state?.worktree?.worktreePath ?? record.worktreePath ?? persistedRecord?.worktreePath;
-    const repoRoot =
-      state?.worktree?.repoRoot ??
-      record.repoRoot ??
-      persistedRecord?.repoRoot ??
-      spec?.repoRoot ??
-      inferRepoRootFromWorktreePath(worktreePath);
-    const branch =
-      state?.worktree?.branch ??
-      record.worktreeBranch ??
-      persistedRecord?.worktreeBranch ??
-      (repoRoot && worktreePath ? inferManagedBranch(repoRoot, worktreePath) : undefined);
-
-    return {
-      taskId: record.taskId,
-      goal: record.goal,
-      status: record.status,
-      repoRoot,
-      worktreePath,
-      branch,
-      workspaceId:
-        state?.worktree?.workspaceId ??
-        record.worktreeWorkspaceId ??
-        persistedRecord?.worktreeWorkspaceId,
-      baseRef: record.worktreeBaseRef ?? persistedRecord?.worktreeBaseRef,
-      worktreeState: record.worktreeState ?? persistedRecord?.worktreeState,
-      mergedCommit: record.worktreeMergedCommit ?? persistedRecord?.worktreeMergedCommit,
-      spec,
-      receipt: record.receipt ?? persistedRecord?.receipt,
-      updatedAt: record.updatedAt,
-    };
+  /** @internal */
+  resolveTaskWorktreeInfo(taskId: string): ResolvedWorktreeInfo | undefined {
+    return resolveTaskWorktreeInfo(this, taskId);
   }
 
-  private applyWorktreeStatePatch(
+  /** @internal */
+  applyWorktreeStatePatch(
     taskId: string,
     patch: {
       worktreeState?: WorktreeState;
@@ -869,59 +414,7 @@ export class TaskSupervisor {
       receiptState?: WorktreeState;
     },
   ): void {
-    const state = this.tasks.get(taskId);
-    const now = new Date().toISOString();
-    let updatedReceiptJson: string | undefined;
-
-    if (state) {
-      if (patch.clearLiveWorktree) {
-        state.worktree = undefined;
-      }
-      if (patch.worktreeState !== undefined) {
-        state.record.worktreeState = patch.worktreeState;
-      }
-      if (patch.worktreeMergedCommit !== undefined) {
-        state.record.worktreeMergedCommit = patch.worktreeMergedCommit;
-      }
-      if (patch.receiptState && state.record.receipt?.worktree) {
-        state.record.receipt = {
-          ...state.record.receipt,
-          worktree: {
-            ...state.record.receipt.worktree,
-            state: patch.receiptState,
-          },
-        };
-        updatedReceiptJson = JSON.stringify(state.record.receipt);
-      }
-      state.record.updatedAt = now;
-    }
-
-    if (!updatedReceiptJson && patch.receiptState && this.durableStore) {
-      const persisted = this.durableStore.getTask(taskId);
-      if (persisted?.receiptJson) {
-        try {
-          const parsed = WorkerDoneReceiptSchema.safeParse(JSON.parse(persisted.receiptJson));
-          if (parsed.success && parsed.data.worktree) {
-            updatedReceiptJson = JSON.stringify({
-              ...parsed.data,
-              worktree: {
-                ...parsed.data.worktree,
-                state: patch.receiptState,
-              },
-            });
-          }
-        } catch {
-          // Ignore malformed persisted receipt JSON.
-        }
-      }
-    }
-
-    this.durableStore?.updateWorktreeState(taskId, {
-      worktreeState: patch.worktreeState,
-      worktreeMergedCommit: patch.worktreeMergedCommit,
-      receiptJson: updatedReceiptJson,
-      updatedAt: now,
-    });
+    return applyWorktreeStatePatch(this, taskId, patch);
   }
 
   getTask(taskId: string): TaskRecord | undefined {
@@ -954,513 +447,33 @@ export class TaskSupervisor {
     return Array.from(merged.values());
   }
 
-  async cleanupWorktree(taskId: string, opts: CleanupWorktreeOptions = {}): Promise<boolean> {
-    const initial = this.resolveTaskWorktreeInfo(taskId);
-    if (!initial?.repoRoot || !initial.worktreePath) {
-      return false;
-    }
-
-    return this.withRepoLock(initial.repoRoot, async () => {
-      const info = this.resolveTaskWorktreeInfo(taskId);
-      if (!info?.repoRoot || !info.worktreePath) {
-        return false;
-      }
-      if (
-        !opts.force &&
-        (info.worktreeState === "pending_merge" || info.worktreeState === "conflict")
-      ) {
-        return false;
-      }
-      const hasLiveWorktree = Boolean(this.tasks.get(taskId)?.worktree);
-      const existsOnDisk = fs.existsSync(info.worktreePath);
-      if (!hasLiveWorktree && !existsOnDisk) {
-        return false;
-      }
-
-      await this.removeWorktreeViaAdapter(info.repoRoot, info.worktreePath, info.workspaceId, {
-        force: true,
-        deleteBranch: true,
-        branch: info.branch,
-      });
-
-      const nextState: WorktreeState | undefined =
-        info.worktreeState === "merged" || info.worktreeState === "discarded"
-          ? info.worktreeState
-          : "cleaned";
-      this.applyWorktreeStatePatch(taskId, {
-        worktreeState: nextState,
-        clearLiveWorktree: true,
-        receiptState: nextState,
-      });
-      return true;
-    });
+  cleanupWorktree(taskId: string, opts: CleanupWorktreeOptions = {}): Promise<boolean> {
+    return cleanupWorktree(this, taskId, opts);
   }
 
-  async mergeWorktree(
+  mergeWorktree(
     taskId: string,
     opts: MergeWorktreeOptions = {},
   ): Promise<WorktreeMergeResult> {
-    const initial = this.resolveTaskWorktreeInfo(taskId);
-    if (!initial?.repoRoot || (!initial.worktreePath && !initial.branch)) {
-      return {
-        taskId,
-        ok: false,
-        status: "missing_worktree",
-        conflictedFiles: [],
-        cleaned: false,
-        message: `Task "${taskId}" has no worktree to merge`,
-      };
-    }
-
-    return this.withRepoLock(initial.repoRoot, async () => {
-      const info = this.resolveTaskWorktreeInfo(taskId);
-      if (!info?.repoRoot || (!info.worktreePath && !info.branch)) {
-        return {
-          taskId,
-          ok: false,
-          status: "missing_worktree",
-          conflictedFiles: [],
-          cleaned: false,
-          message: `Task "${taskId}" has no worktree to merge`,
-        };
-      }
-
-      if (info.worktreeState === "merged") {
-        return {
-          taskId,
-          ok: true,
-          status: "merged",
-          repoRoot: info.repoRoot,
-          worktreePath: info.worktreePath,
-          branch: info.branch,
-          commitSha: info.mergedCommit,
-          conflictedFiles: [],
-          cleaned: !info.worktreePath || !fs.existsSync(info.worktreePath),
-          message: `Worktree for task "${taskId}" was already merged`,
-        };
-      }
-
-      if (info.worktreeState === "discarded") {
-        return {
-          taskId,
-          ok: false,
-          status: "missing_worktree",
-          repoRoot: info.repoRoot,
-          worktreePath: info.worktreePath,
-          branch: info.branch,
-          conflictedFiles: [],
-          cleaned: true,
-          message: `Worktree for task "${taskId}" was already discarded`,
-        };
-      }
-
-      const branch =
-        info.branch ??
-        (info.worktreePath ? inferManagedBranch(info.repoRoot, info.worktreePath) : undefined);
-      if (!branch) {
-        return {
-          taskId,
-          ok: false,
-          status: "missing_worktree",
-          repoRoot: info.repoRoot,
-          worktreePath: info.worktreePath,
-          conflictedFiles: [],
-          cleaned: false,
-          message: `Task "${taskId}" has no worktree branch to merge`,
-        };
-      }
-
-      const wtExists = info.worktreePath ? fs.existsSync(info.worktreePath) : false;
-      const brExists = await branchExists(info.repoRoot, branch);
-      if (!wtExists && !brExists) {
-        return {
-          taskId,
-          ok: false,
-          status: "missing_worktree",
-          repoRoot: info.repoRoot,
-          worktreePath: info.worktreePath,
-          branch,
-          conflictedFiles: [],
-          cleaned: false,
-          message: `Worktree and branch "${branch}" for task "${taskId}" are missing`,
-        };
-      }
-
-      const strategy = opts.strategy ?? info.spec?.mergeStrategy ?? this.defaultMergeStrategy;
-      const mergeResult = await mergeWorktreeBranch({
-        repoRoot: info.repoRoot,
-        worktreePath: info.worktreePath,
-        branch,
-        baseRef: info.baseRef,
-        taskId,
-        goal: info.goal,
-        strategy,
-      });
-
-      const shouldCleanup = opts.cleanup !== false;
-      let cleaned = false;
-
-      if (mergeResult.status === "merged") {
-        if (shouldCleanup) {
-          try {
-            if (info.worktreePath && fs.existsSync(info.worktreePath)) {
-              await this.removeWorktreeViaAdapter(
-                info.repoRoot,
-                info.worktreePath,
-                info.workspaceId,
-                {
-                  force: true,
-                  deleteBranch: true,
-                  branch,
-                },
-              );
-            } else {
-              await deleteWorktreeBranch(info.repoRoot, info.worktreePath ?? "", branch);
-            }
-            cleaned = true;
-          } catch {
-            cleaned = false;
-          }
-        }
-        this.applyWorktreeStatePatch(taskId, {
-          worktreeState: "merged",
-          worktreeMergedCommit: mergeResult.commitSha,
-          clearLiveWorktree: cleaned,
-          receiptState: "merged",
-        });
-      } else if (mergeResult.status === "no_changes") {
-        if (shouldCleanup) {
-          try {
-            if (info.worktreePath && fs.existsSync(info.worktreePath)) {
-              await this.removeWorktreeViaAdapter(
-                info.repoRoot,
-                info.worktreePath,
-                info.workspaceId,
-                {
-                  force: true,
-                  deleteBranch: true,
-                  branch,
-                },
-              );
-            } else {
-              await deleteWorktreeBranch(info.repoRoot, info.worktreePath ?? "", branch);
-            }
-            cleaned = true;
-          } catch {
-            cleaned = false;
-          }
-        }
-        if (cleaned) {
-          this.applyWorktreeStatePatch(taskId, {
-            worktreeState: "cleaned",
-            clearLiveWorktree: true,
-            receiptState: "cleaned",
-          });
-        }
-      } else if (mergeResult.status === "conflict") {
-        this.applyWorktreeStatePatch(taskId, {
-          worktreeState: "conflict",
-          receiptState: "conflict",
-        });
-      } else if (mergeResult.status === "dirty_main_repo") {
-        this.applyWorktreeStatePatch(taskId, {
-          worktreeState: "pending_merge",
-          receiptState: "pending_merge",
-        });
-      }
-
-      return { ...mergeResult, cleaned };
-    });
+    return mergeWorktree(this, taskId, opts);
   }
 
-  async discardWorktree(
+  discardWorktree(
     taskId: string,
     opts: DiscardWorktreeOptions = {},
   ): Promise<DiscardWorktreeResult> {
-    const initial = this.resolveTaskWorktreeInfo(taskId);
-    if (!initial) {
-      return {
-        taskId,
-        ok: false,
-        status: "missing_worktree",
-        message: `Unknown task "${taskId}"`,
-      };
-    }
-    if (!initial.repoRoot) {
-      if (initial.worktreeState === "discarded") {
-        return {
-          taskId,
-          ok: true,
-          status: "already_discarded",
-          message: `Worktree for task "${taskId}" was already discarded`,
-        };
-      }
-      if (initial.worktreeState === "merged") {
-        return {
-          taskId,
-          ok: false,
-          status: "already_merged",
-          message: `Worktree for task "${taskId}" was already merged`,
-        };
-      }
-      return {
-        taskId,
-        ok: false,
-        status: "missing_worktree",
-        message: `Task "${taskId}" has no worktree repository root`,
-      };
-    }
-
-    return this.withRepoLock(initial.repoRoot, async () => {
-      const info = this.resolveTaskWorktreeInfo(taskId);
-      if (!info?.repoRoot) {
-        return {
-          taskId,
-          ok: false,
-          status: "missing_worktree",
-          message: `Task "${taskId}" has no worktree`,
-        };
-      }
-
-      if (info.worktreeState === "discarded") {
-        return {
-          taskId,
-          ok: true,
-          status: "already_discarded",
-          message: `Worktree for task "${taskId}" was already discarded`,
-        };
-      }
-
-      if (info.worktreeState === "merged" && !opts.force) {
-        return {
-          taskId,
-          ok: false,
-          status: "already_merged",
-          message: `Worktree for task "${taskId}" was already merged`,
-        };
-      }
-
-      const branch =
-        info.branch ??
-        (info.worktreePath ? inferManagedBranch(info.repoRoot, info.worktreePath) : undefined);
-      const wtExists = info.worktreePath ? fs.existsSync(info.worktreePath) : false;
-      const brExists = branch ? await branchExists(info.repoRoot, branch) : false;
-      if (!wtExists && !brExists) {
-        const shouldConverge =
-          opts.force === true ||
-          info.worktreeState === "active" ||
-          info.worktreeState === "pending_merge" ||
-          info.worktreeState === "conflict";
-        if (shouldConverge) {
-          this.applyWorktreeStatePatch(taskId, {
-            worktreeState: "discarded",
-            clearLiveWorktree: true,
-            receiptState: "discarded",
-          });
-          return {
-            taskId,
-            ok: true,
-            status: "discarded",
-            message: `Worktree and branch for task "${taskId}" are already gone; marked as discarded`,
-          };
-        }
-        return {
-          taskId,
-          ok: false,
-          status: "missing_worktree",
-          message: `Worktree for task "${taskId}" does not exist`,
-        };
-      }
-
-      try {
-        if (info.worktreePath && wtExists) {
-          await this.removeWorktreeViaAdapter(info.repoRoot, info.worktreePath, info.workspaceId, {
-            force: true,
-            deleteBranch: true,
-            branch,
-          });
-        } else if (branch) {
-          await deleteWorktreeBranch(info.repoRoot, info.worktreePath ?? "", branch);
-        }
-
-        this.applyWorktreeStatePatch(taskId, {
-          worktreeState: "discarded",
-          clearLiveWorktree: true,
-          receiptState: "discarded",
-        });
-
-        return {
-          taskId,
-          ok: true,
-          status: "discarded",
-          message: `Discarded worktree for task "${taskId}"`,
-        };
-      } catch (err) {
-        return {
-          taskId,
-          ok: false,
-          status: "error",
-          message: `Failed to discard worktree: ${err instanceof Error ? err.message : String(err)}`,
-        };
-      }
-    });
+    return discardWorktree(this, taskId, opts);
   }
 
-  async listWorktrees(repoRoot?: string): Promise<WorktreeSummary[]> {
-    const taskByPath = new Map<string, TaskRecord>();
-    const roots = new Set<string>();
-    const normalizedFilter = repoRoot ? safeRealpath(path.resolve(repoRoot)) : undefined;
-
-    if (normalizedFilter) {
-      roots.add(path.resolve(repoRoot as string));
-    }
-
-    const collectTask = (rec: TaskRecord) => {
-      if (!rec.worktreePath) {
-        return;
-      }
-      const inferredRoot = rec.repoRoot ?? inferRepoRootFromWorktreePath(rec.worktreePath);
-      if (normalizedFilter && inferredRoot) {
-        if (safeRealpath(path.resolve(inferredRoot)) !== normalizedFilter) {
-          return;
-        }
-      } else if (normalizedFilter && !inferredRoot) {
-        return;
-      }
-      if (!normalizedFilter && inferredRoot) {
-        roots.add(path.resolve(inferredRoot));
-      }
-      taskByPath.set(safeRealpath(rec.worktreePath), rec);
-    };
-
-    if (this.durableStore) {
-      for (const persisted of this.durableStore.listTasksWithWorktree()) {
-        collectTask(durableRecordToTaskRecord(persisted));
-      }
-    }
-    for (const state of this.tasks.values()) {
-      collectTask(state.record);
-    }
-
-    const summaries: WorktreeSummary[] = [];
-    const seenPaths = new Set<string>();
-
-    for (const root of roots) {
-      if (!fs.existsSync(root)) {
-        continue;
-      }
-      let mainHead: string | undefined;
-      let entries: Awaited<ReturnType<typeof listGitWorktrees>> = [];
-      try {
-        mainHead = await getGitHeadSha(root);
-        entries = await listGitWorktrees(root);
-      } catch {
-        continue;
-      }
-
-      for (const entry of entries) {
-        if (!entry.managed) {
-          continue;
-        }
-        const realKey = safeRealpath(entry.worktreePath);
-        seenPaths.add(realKey);
-        const matched = taskByPath.get(realKey);
-        let dirty = false;
-        let aheadCount = 0;
-        let changedFilesCount = 0;
-        if (fs.existsSync(entry.worktreePath)) {
-          try {
-            const st = await getWorktreeStatus(
-              entry.worktreePath,
-              matched?.worktreeBaseRef ?? mainHead,
-            );
-            dirty = st.dirty;
-            aheadCount = st.aheadCount;
-            changedFilesCount = st.changedFilesCount;
-          } catch {
-            // Leave counts at zero if worktree metadata is unreadable.
-          }
-        }
-        summaries.push({
-          taskId: matched?.taskId,
-          repoRoot: root,
-          worktreePath: entry.worktreePath,
-          branch: entry.branch ?? matched?.worktreeBranch,
-          state: matched?.worktreeState ?? "orphan",
-          dirty,
-          aheadCount,
-          changedFilesCount,
-          updatedAt: matched?.updatedAt,
-        });
-      }
-    }
-
-    for (const [realKey, rec] of taskByPath.entries()) {
-      if (seenPaths.has(realKey)) {
-        continue;
-      }
-      if (
-        rec.worktreeState === "pending_merge" ||
-        rec.worktreeState === "conflict" ||
-        rec.worktreeState === "active"
-      ) {
-        const inferredRoot = rec.repoRoot ?? inferRepoRootFromWorktreePath(rec.worktreePath) ?? "";
-        summaries.push({
-          taskId: rec.taskId,
-          repoRoot: inferredRoot,
-          worktreePath: rec.worktreePath ?? "",
-          branch: rec.worktreeBranch,
-          state: rec.worktreeState,
-          dirty: false,
-          aheadCount: 0,
-          changedFilesCount: 0,
-          updatedAt: rec.updatedAt,
-        });
-      }
-    }
-
-    summaries.sort((a, b) => {
-      if (a.updatedAt && b.updatedAt) {
-        return b.updatedAt.localeCompare(a.updatedAt);
-      }
-      if (a.updatedAt) return -1;
-      if (b.updatedAt) return 1;
-      return a.worktreePath.localeCompare(b.worktreePath);
-    });
-
-    return summaries;
+  listWorktrees(repoRoot?: string): Promise<WorktreeSummary[]> {
+    return listWorktrees(this, repoRoot);
   }
 
-  async pruneWorktrees(
+  pruneWorktrees(
     repoRoot: string,
     opts: PruneOrphanWorktreesOptions = {},
   ): Promise<PruneOrphanWorktreesResult> {
-    return this.withRepoLock(repoRoot, async () => {
-      const protectedPaths = new Set<string>();
-      const consider = (rec: TaskRecord) => {
-        if (!rec.worktreePath) {
-          return;
-        }
-        const isActiveTask =
-          rec.status === "queued" || rec.status === "running" || rec.status === "blocked";
-        const isProtectedWorktree =
-          rec.worktreeState === "pending_merge" || rec.worktreeState === "conflict";
-        if (isActiveTask || isProtectedWorktree) {
-          protectedPaths.add(rec.worktreePath);
-        }
-      };
-
-      if (this.durableStore) {
-        for (const persisted of this.durableStore.listTasksWithWorktree()) {
-          consider(durableRecordToTaskRecord(persisted));
-        }
-      }
-      for (const state of this.tasks.values()) {
-        consider(state.record);
-      }
-
-      return pruneOrphanWorktrees(repoRoot, protectedPaths, opts);
-    });
+    return pruneWorktrees(this, repoRoot, opts);
   }
 
   async waitForTask(taskId: string): Promise<TaskRecord> {
@@ -1475,180 +488,7 @@ export class TaskSupervisor {
   }
 
   recover(): RecoverResult {
-    if (!this.durableStore) {
-      return { recoveredBlocked: [], markedInterrupted: [], settledInterruptedWaves: [] };
-    }
-
-    const recoveredBlocked: TaskRecord[] = [];
-    const markedInterrupted: TaskRecord[] = [];
-    const active = this.durableStore.listActiveTasks();
-
-    for (const durable of active) {
-      const existing = this.tasks.get(durable.taskId);
-      if (existing && !existing.isRecoveredBlocked && existing.completionPromise) {
-        continue;
-      }
-
-      if (durable.status === "blocked") {
-        const record = durableRecordToTaskRecord(durable);
-        const controller = new AbortController();
-        const state: InternalTaskState = {
-          record,
-          controller,
-          isRecoveredBlocked: true,
-          events: [],
-          messages: [],
-          steeringInbox: [],
-        };
-
-        state.completionPromise = new Promise<TaskRecord>((resolveCompletion) => {
-          state.resumeResolver = (payload: unknown) => {
-            const resumedAt = Date.now();
-            void (async () => {
-              try {
-                if (this.onRecoveredResume) {
-                  await this.onRecoveredResume({ ...state.record }, payload);
-                } else if (isApprovalDenied(payload)) {
-                  const message = "Approval denied";
-                  state.record.status = "cancelled";
-                  state.record.error = message;
-                  state.record.blockKind = undefined;
-                  state.record.blockReason = undefined;
-                  state.record.updatedAt = new Date().toISOString();
-                  this.persistTask(state.record);
-                  this.emitExitEvent({
-                    type: "exit",
-                    taskId: state.record.taskId,
-                    workerKind: state.record.workerKind,
-                    exitCode: 1,
-                    stderr: message,
-                    durationMs: Math.max(0, Date.now() - resumedAt),
-                    ...(state.record.waveId ? { waveId: state.record.waveId } : {}),
-                    timestamp: state.record.updatedAt,
-                  });
-                  if (state.record.waveId) {
-                    this.maybeSettleWave(state.record.waveId);
-                  }
-                  resolveCompletion({ ...state.record });
-                  return;
-                }
-                state.record.status = "completed";
-                state.record.updatedAt = new Date().toISOString();
-                this.persistTask(state.record);
-                this.emitExitEvent({
-                  type: "exit",
-                  taskId: state.record.taskId,
-                  workerKind: state.record.workerKind,
-                  exitCode: 0,
-                  durationMs: Math.max(0, Date.now() - resumedAt),
-                  ...(state.record.waveId ? { waveId: state.record.waveId } : {}),
-                  timestamp: state.record.updatedAt,
-                });
-                if (state.record.waveId) {
-                  this.maybeSettleWave(state.record.waveId);
-                }
-                resolveCompletion({ ...state.record });
-              } catch (err) {
-                const message = err instanceof Error ? err.message : String(err);
-                const cancelled = state.controller.signal.aborted;
-                if (this.ledger && !cancelled) {
-                  this.ledger.appendFailure({
-                    taskId: state.record.taskId,
-                    workerKind: state.record.workerKind,
-                    commandOrAction: state.record.goal,
-                    exitCode: 1,
-                    stderr: message,
-                  });
-                }
-                state.record.status = cancelled ? "cancelled" : "failed";
-                state.record.error = message;
-                state.record.updatedAt = new Date().toISOString();
-                this.persistTask(state.record);
-                this.emitExitEvent({
-                  type: "exit",
-                  taskId: state.record.taskId,
-                  workerKind: state.record.workerKind,
-                  exitCode: 1,
-                  stderr: message,
-                  durationMs: Math.max(0, Date.now() - resumedAt),
-                  ...(state.record.waveId ? { waveId: state.record.waveId } : {}),
-                  timestamp: state.record.updatedAt,
-                });
-                if (state.record.waveId) {
-                  this.maybeSettleWave(state.record.waveId);
-                }
-                resolveCompletion({ ...state.record });
-              }
-            })();
-          };
-
-          state.resumeRejecter = (err: Error) => {
-            if (this.stopping) {
-              // Preserve persisted "blocked" status across graceful shutdown.
-              resolveCompletion({ ...state.record });
-              return;
-            }
-            const message = err.message || "Cancelled by supervisor";
-            state.record.status = "cancelled";
-            state.record.error = message;
-            state.record.blockKind = undefined;
-            state.record.blockReason = undefined;
-            state.record.updatedAt = new Date().toISOString();
-            this.persistTask(state.record);
-            this.emitExitEvent({
-              type: "exit",
-              taskId: state.record.taskId,
-              workerKind: state.record.workerKind,
-              exitCode: 1,
-              stderr: message,
-              durationMs: 0,
-              ...(state.record.waveId ? { waveId: state.record.waveId } : {}),
-              timestamp: state.record.updatedAt,
-            });
-            if (state.record.waveId) {
-              this.maybeSettleWave(state.record.waveId);
-            }
-            resolveCompletion({ ...state.record });
-          };
-        });
-
-        this.tasks.set(record.taskId, state);
-        recoveredBlocked.push({ ...record });
-      } else {
-        const record = durableRecordToTaskRecord(durable);
-        record.status = "interrupted";
-        record.error = "Process interrupted before completion";
-        record.updatedAt = new Date().toISOString();
-
-        this.tasks.set(record.taskId, {
-          record,
-          controller: new AbortController(),
-          events: [],
-          messages: [],
-          steeringInbox: [],
-        });
-        this.persistTask(record);
-        this.ledger?.appendFailure({
-          taskId: record.taskId,
-          workerKind: record.workerKind,
-          commandOrAction: record.goal,
-          exitCode: 1,
-          stderr: record.error,
-        });
-        markedInterrupted.push({ ...record });
-      }
-    }
-
-    const settledInterruptedWaves: DurableWaveRecord[] = [];
-    for (const activeWave of this.durableStore.listWaves(["active"])) {
-      this.waves.set(activeWave.waveId, { ...activeWave, taskIds: [...activeWave.taskIds] });
-      const settled = this.maybeSettleWave(activeWave.waveId);
-      if (settled) {
-        settledInterruptedWaves.push(settled);
-      }
-    }
-
-    return { recoveredBlocked, markedInterrupted, settledInterruptedWaves };
+    return recover(this);
   }
 
   getWave(waveId: string): DurableWaveRecord | undefined {
@@ -1681,215 +521,19 @@ export class TaskSupervisor {
     return Array.from(merged.values()).sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
   }
 
-  async dispatchBatch(input: DispatchBatchInput): Promise<DispatchBatchResult> {
-    const parsed = BatchDispatchSpecSchema.parse({
-      waveId: input.waveId,
-      goal: input.goal,
-      wakeMode: input.wakeMode ?? "all",
-      tasks: input.tasks,
-    });
-    const waveId = parsed.waveId ?? `wave-${crypto.randomUUID().slice(0, 8)}`;
-    const wakeMode = parsed.wakeMode;
-
-    if (this.waves.has(waveId) || this.durableStore?.getWave(waveId)) {
-      throw new Error(`Wave "${waveId}" already exists`);
-    }
-
-    const seenTaskIds = new Set<string>();
-    const seenIdempotencyKeys = new Set<string>();
-    for (const task of parsed.tasks) {
-      if (seenTaskIds.has(task.taskId)) {
-        throw new Error(`Duplicate taskId "${task.taskId}" in wave "${waveId}"`);
-      }
-      seenTaskIds.add(task.taskId);
-
-      if (!this.runners.has(task.workerKind)) {
-        throw new Error(`No runner registered for workerKind "${task.workerKind}"`);
-      }
-
-      const existing = this.tasks.get(task.taskId);
-      if (
-        existing &&
-        (existing.record.status === "queued" ||
-          existing.record.status === "running" ||
-          existing.record.status === "blocked")
-      ) {
-        throw new Error(`Task "${task.taskId}" is already active`);
-      }
-
-      const metadataKey =
-        typeof task.metadata?.idempotencyKey === "string" &&
-        task.metadata.idempotencyKey.trim().length > 0
-          ? task.metadata.idempotencyKey.trim()
-          : undefined;
-      if (metadataKey) {
-        if (seenIdempotencyKeys.has(metadataKey)) {
-          throw new Error(`Duplicate idempotencyKey "${metadataKey}" in wave "${waveId}"`);
-        }
-        seenIdempotencyKeys.add(metadataKey);
-        if (this.durableStore) {
-          const persisted = this.durableStore.getTaskByIdempotencyKey(metadataKey);
-          if (persisted) {
-            throw new Error(
-              `Cannot reuse idempotencyKey "${metadataKey}" in wave "${waveId}" (already used by task "${persisted.taskId}" with status "${persisted.status}")`,
-            );
-          }
-        }
-      }
-    }
-
-    const now = new Date().toISOString();
-    const taskIds = parsed.tasks.map((t) => t.taskId);
-    const waveRecord: DurableWaveRecord = {
-      waveId,
-      goal: parsed.goal,
-      wakeMode,
-      totalCount: parsed.tasks.length,
-      status: "active",
-      taskIds,
-      createdAt: now,
-      updatedAt: now,
-    };
-    this.waves.set(waveId, { ...waveRecord, taskIds: [...taskIds] });
-    this.durableStore?.upsertWave(waveRecord);
-
-    const records: TaskRecord[] = [];
-    for (let i = 0; i < parsed.tasks.length; i += 1) {
-      const task = parsed.tasks[i];
-      if (!task) {
-        continue;
-      }
-      const record = await this.dispatch({
-        ...task,
-        waveId,
-        wakeMode,
-        waveIndex: i,
-        waveTotal: parsed.tasks.length,
-      });
-      records.push(record);
-    }
-
-    return {
-      waveId,
-      wakeMode,
-      taskIds,
-      records,
-    };
+  dispatchBatch(input: DispatchBatchInput): Promise<DispatchBatchResult> {
+    return dispatchBatch(this, input);
   }
 
   cancelWave(waveId: string, reason = "Wave cancelled by supervisor"): CancelWaveResult {
-    const wave = this.loadWave(waveId);
-    if (!wave) {
-      throw new Error(`Unknown waveId: ${waveId}`);
-    }
-    if (wave.status !== "active") {
-      return { waveId, cancelledTaskIds: [], status: wave.status };
-    }
-
-    for (const [taskId, entry] of Array.from(this.pendingVerifyTimers.entries())) {
-      if (entry.waveId === waveId) {
-        clearTimeout(entry.timer);
-        this.pendingVerifyTimers.delete(taskId);
-      }
-    }
-
-    this.cancellingWaves.add(waveId);
-    const cancelledTaskIds: string[] = [];
-    const cancelledIdSet = new Set<string>();
-    try {
-      for (const taskId of wave.taskIds) {
-        const status = this.getTaskStatus(taskId);
-        if (status === "queued" || status === "running" || status === "blocked") {
-          cancelledTaskIds.push(taskId);
-          cancelledIdSet.add(taskId);
-          this.cancelTask(taskId, reason);
-        }
-      }
-    } finally {
-      this.cancellingWaves.delete(waveId);
-    }
-
-    let completedCount = 0;
-    let failedCount = 0;
-    let cancelledCount = 0;
-    let interruptedCount = 0;
-    for (const taskId of wave.taskIds) {
-      const status = this.getTaskStatus(taskId);
-      if (cancelledIdSet.has(taskId) || status === "cancelled") {
-        cancelledCount += 1;
-      } else if (status === "completed") {
-        completedCount += 1;
-      } else if (status === "failed") {
-        failedCount += 1;
-      } else if (status === "interrupted") {
-        interruptedCount += 1;
-      }
-    }
-
-    const now = new Date().toISOString();
-    wave.status = "cancelled";
-    wave.updatedAt = now;
-    wave.settledAt = now;
-    this.waves.set(waveId, { ...wave, taskIds: [...wave.taskIds] });
-    this.durableStore?.updateWaveStatus(waveId, "cancelled", { settledAt: now, updatedAt: now });
-    this.emitWaveSettledEvent(wave, {
-      completedCount,
-      failedCount,
-      cancelledCount,
-      interruptedCount,
-      timestamp: now,
-    });
-
-    return {
-      waveId,
-      cancelledTaskIds,
-      status: "cancelled",
-    };
+    return cancelWave(this, waveId, reason);
   }
 
   ackTaskSettled(
     oldTaskId: string,
     opts?: { replacedByTaskId?: string },
   ): DurableWaveRecord | undefined {
-    const pending = this.pendingVerifyTimers.get(oldTaskId);
-    let waveId = pending?.waveId;
-    if (pending) {
-      clearTimeout(pending.timer);
-      this.pendingVerifyTimers.delete(oldTaskId);
-    }
-
-    if (!waveId) {
-      waveId = this.findActiveWaveIdForTask(oldTaskId);
-    }
-    if (!waveId) {
-      return undefined;
-    }
-
-    if (opts?.replacedByTaskId) {
-      const wave = this.loadWave(waveId);
-      if (wave?.status !== "active") {
-        return wave ? { ...wave, taskIds: [...wave.taskIds] } : undefined;
-      }
-      const idx = wave.taskIds.indexOf(oldTaskId);
-      if (idx !== -1) {
-        const nextTaskIds = [...wave.taskIds];
-        nextTaskIds[idx] = opts.replacedByTaskId;
-        const updatedAt = new Date().toISOString();
-        const updatedWave: DurableWaveRecord = {
-          ...wave,
-          taskIds: nextTaskIds,
-          updatedAt,
-        };
-        this.waves.set(waveId, updatedWave);
-        this.durableStore?.replaceWaveTaskId(waveId, oldTaskId, opts.replacedByTaskId);
-        return (
-          this.maybeSettleWave(waveId) ?? { ...updatedWave, taskIds: [...updatedWave.taskIds] }
-        );
-      }
-      return this.maybeSettleWave(waveId) ?? { ...wave, taskIds: [...wave.taskIds] };
-    }
-
-    return this.maybeSettleWave(waveId) ?? this.getWave(waveId);
+    return ackTaskSettled(this, oldTaskId, opts);
   }
 
   async dispatch(rawSpec: WorkerTaskSpec, options?: DispatchOptions): Promise<TaskRecord> {
@@ -2051,13 +695,15 @@ export class TaskSupervisor {
     return true;
   }
 
-  private recordHerdrAgentSuccess(agent: HerdrAgentKind): void {
+  /** @internal */
+  recordHerdrAgentSuccess(agent: HerdrAgentKind): void {
     const health = this.getHerdrAgentHealth(agent);
     health.failures = [];
     health.cooldownUntil = 0;
   }
 
-  private recordHerdrAgentFailure(
+  /** @internal */
+  recordHerdrAgentFailure(
     agent: HerdrAgentKind,
     errorText: string,
     now = Date.now(),
@@ -2203,7 +849,8 @@ export class TaskSupervisor {
     }
   }
 
-  private releaseSlot(taskId: string): void {
+  /** @internal */
+  releaseSlot(taskId: string): void {
     this.activeSlots.delete(taskId);
     this.activeHerdrAgentSlots.delete(taskId);
   }
@@ -2323,7 +970,8 @@ export class TaskSupervisor {
     }
   }
 
-  private sleepWithAbort(ms: number, signal: AbortSignal): Promise<void> {
+  /** @internal */
+  sleepWithAbort(ms: number, signal: AbortSignal): Promise<void> {
     if (ms <= 0 || signal.aborted) {
       return Promise.resolve();
     }
@@ -2340,7 +988,8 @@ export class TaskSupervisor {
     });
   }
 
-  private drainQueue(): void {
+  /** @internal */
+  drainQueue(): void {
     if (this.stopping) {
       return;
     }
@@ -2450,45 +1099,18 @@ export class TaskSupervisor {
     this.scheduleHerdrCooldownTimerIfNeeded();
   }
 
-  private loadWave(waveId: string): DurableWaveRecord | undefined {
-    const inMemory = this.waves.get(waveId);
-    if (inMemory) {
-      return inMemory;
-    }
-    const persisted = this.durableStore?.getWave(waveId);
-    if (persisted) {
-      const copy: DurableWaveRecord = { ...persisted, taskIds: [...persisted.taskIds] };
-      this.waves.set(waveId, copy);
-      return copy;
-    }
-    return undefined;
+  /** @internal */
+  loadWave(waveId: string): DurableWaveRecord | undefined {
+    return loadWave(this, waveId);
   }
 
-  private findActiveWaveIdForTask(taskId: string): string | undefined {
-    const taskWaveId = this.tasks.get(taskId)?.record.waveId;
-    if (taskWaveId) {
-      const wave = this.loadWave(taskWaveId);
-      if (wave && wave.status === "active") {
-        return wave.waveId;
-      }
-    }
-    for (const wave of this.waves.values()) {
-      if (wave.status === "active" && wave.taskIds.includes(taskId)) {
-        return wave.waveId;
-      }
-    }
-    if (this.durableStore) {
-      for (const wave of this.durableStore.listWaves(["active"])) {
-        if (wave.taskIds.includes(taskId)) {
-          this.waves.set(wave.waveId, { ...wave, taskIds: [...wave.taskIds] });
-          return wave.waveId;
-        }
-      }
-    }
-    return undefined;
+  /** @internal */
+  findActiveWaveIdForTask(taskId: string): string | undefined {
+    return findActiveWaveIdForTask(this, taskId);
   }
 
-  private getTaskStatus(taskId: string): TaskStatus | undefined {
+  /** @internal */
+  getTaskStatus(taskId: string): TaskStatus | undefined {
     const inMemory = this.tasks.get(taskId)?.record.status;
     if (inMemory) {
       return inMemory;
@@ -2496,95 +1118,23 @@ export class TaskSupervisor {
     return this.durableStore?.getTask(taskId)?.status;
   }
 
-  private markPendingVerify(taskId: string, waveId: string): void {
-    const existing = this.pendingVerifyTimers.get(taskId);
-    if (existing) {
-      clearTimeout(existing.timer);
-    }
-    const timer = setTimeout(() => {
-      const current = this.pendingVerifyTimers.get(taskId);
-      if (!current || current.timer !== timer) {
-        return;
-      }
-      this.pendingVerifyTimers.delete(taskId);
-      this.maybeSettleWave(waveId);
-    }, this.pendingVerifyTimeoutMs);
-    timer.unref?.();
-    this.pendingVerifyTimers.set(taskId, { waveId, timer });
+  /** @internal */
+  markPendingVerify(taskId: string, waveId: string): void {
+    return markPendingVerify(this, taskId, waveId);
   }
 
-  private hasPendingVerifyForWave(waveId: string): boolean {
-    for (const entry of this.pendingVerifyTimers.values()) {
-      if (entry.waveId === waveId) {
-        return true;
-      }
-    }
-    return false;
+  /** @internal */
+  hasPendingVerifyForWave(waveId: string): boolean {
+    return hasPendingVerifyForWave(this, waveId);
   }
 
-  private maybeSettleWave(waveId: string): DurableWaveRecord | undefined {
-    if (this.cancellingWaves.has(waveId)) {
-      return undefined;
-    }
-    const wave = this.loadWave(waveId);
-    if (wave?.status !== "active") {
-      return undefined;
-    }
-    if (this.hasPendingVerifyForWave(waveId)) {
-      return undefined;
-    }
-
-    let completedCount = 0;
-    let failedCount = 0;
-    let cancelledCount = 0;
-    let interruptedCount = 0;
-    for (const taskId of wave.taskIds) {
-      const record = this.getTask(taskId);
-      if (!record || !TERMINAL_TASK_STATUSES.has(record.status)) {
-        return undefined;
-      }
-      if (record.status === "completed" && record.receipt?.verification?.passed === false) {
-        failedCount += 1;
-      } else if (record.status === "completed") {
-        completedCount += 1;
-      } else if (record.status === "failed") {
-        failedCount += 1;
-      } else if (record.status === "cancelled") {
-        cancelledCount += 1;
-      } else if (record.status === "interrupted") {
-        interruptedCount += 1;
-      }
-    }
-
-    const total = wave.taskIds.length;
-    let nextStatus: WaveStatus;
-    if (total > 0 && completedCount === total) {
-      nextStatus = "completed";
-    } else if (total > 0 && cancelledCount === total) {
-      nextStatus = "cancelled";
-    } else if (interruptedCount > 0 && failedCount === 0) {
-      nextStatus = "interrupted";
-    } else {
-      nextStatus = "partial_failed";
-    }
-
-    const now = new Date().toISOString();
-    wave.status = nextStatus;
-    wave.updatedAt = now;
-    wave.settledAt = now;
-    this.waves.set(waveId, { ...wave, taskIds: [...wave.taskIds] });
-    this.durableStore?.updateWaveStatus(waveId, nextStatus, { settledAt: now, updatedAt: now });
-    this.emitWaveSettledEvent(wave, {
-      completedCount,
-      failedCount,
-      cancelledCount,
-      interruptedCount,
-      timestamp: now,
-    });
-    return { ...wave, taskIds: [...wave.taskIds] };
+  /** @internal */
+  maybeSettleWave(waveId: string): DurableWaveRecord | undefined {
+    return maybeSettleWave(this, waveId);
   }
 
-  private emitWaveSettledEvent(
+  /** @internal */
+  emitWaveSettledEvent(
     wave: DurableWaveRecord,
     counts: {
       completedCount: number;
@@ -2594,25 +1144,7 @@ export class TaskSupervisor {
       timestamp: string;
     },
   ): void {
-    const startMs = Date.parse(wave.createdAt);
-    const endMs = Date.parse(counts.timestamp);
-    const durationMs =
-      Number.isFinite(startMs) && Number.isFinite(endMs) ? Math.max(0, endMs - startMs) : 0;
-    const event: WaveSettledEvent = {
-      type: "wave_settled",
-      waveId: wave.waveId,
-      wakeMode: wave.wakeMode,
-      status: wave.status,
-      ...(wave.goal !== undefined ? { goal: wave.goal } : {}),
-      taskIds: [...wave.taskIds],
-      completedCount: counts.completedCount,
-      failedCount: counts.failedCount,
-      cancelledCount: counts.cancelledCount,
-      interruptedCount: counts.interruptedCount,
-      durationMs,
-      timestamp: counts.timestamp,
-    };
-    this.bus.emit(event);
+    return emitWaveSettledEvent(this, wave, counts);
   }
 
   resumeTask(taskId: string, payload?: unknown): void {
@@ -2782,761 +1314,43 @@ export class TaskSupervisor {
     return msg;
   }
 
-  async inspectTask(
+  inspectTask(
     taskId: string,
     tailLinesOrQuery: number | WorkerInspectQuery = DEFAULT_INSPECT_TAIL_LINES,
   ): Promise<WorkerInspectResult> {
-    const state = this.tasks.get(taskId);
-    const persisted = !state ? this.durableStore?.getTask(taskId) : undefined;
-    const record = state?.record ?? (persisted ? durableRecordToTaskRecord(persisted) : undefined);
-    if (!record) {
-      throw new Error(`Unknown taskId: ${taskId}`);
-    }
-
-    const query: WorkerInspectQuery =
-      typeof tailLinesOrQuery === "number"
-        ? { tailLines: Math.max(1, Math.floor(tailLinesOrQuery)) }
-        : WorkerInspectQuerySchema.parse(tailLinesOrQuery);
-    const safeTailLines = Math.max(1, Math.floor(query.tailLines ?? DEFAULT_INSPECT_TAIL_LINES));
-    const mode = resolveInspectMode(query);
-    const explicitDrilldown = hasExplicitDrilldownQuery(query);
-    const capOutput = (text: string, maxBytes: number) =>
-      mode === "tail" ? truncateUtf8Tail(text, maxBytes) : truncateUtf8Head(text, maxBytes);
-
-    const recentEvents: WorkerInspectEvent[] = this.durableStore
-      ? this.durableStore
-          .listEvents(taskId, 200)
-          .slice(-MAX_INSPECT_ITEMS)
-          .map((ev) => ({
-            eventType: ev.eventType,
-            summary: summarizeEventPayload(ev.eventType, ev.payload),
-            createdAt: ev.createdAt,
-          }))
-      : (state?.events ?? []).slice(-MAX_INSPECT_ITEMS).map((ev) => ({ ...ev }));
-
-    const recentMessages: WorkerMessage[] = this.durableStore
-      ? this.durableStore.listMessages(taskId, MAX_INSPECT_ITEMS)
-      : (state?.messages ?? []).slice(-MAX_INSPECT_ITEMS).map((msg) => ({ ...msg }));
-
-    let outputTail: string | undefined;
-    let outputMeta: WorkerInspectOutputMeta | undefined;
-    let truncated = false;
-
-    const receiptArtifactPath = findWorkerOutputArtifactPath(record.receipt);
-
-    if (state?.inspector) {
-      try {
-        const raw = await state.inspector(safeTailLines, query);
-        if (raw && typeof raw === "object" && "text" in raw && typeof raw.text === "string") {
-          outputTail = raw.text;
-          outputMeta = raw.meta;
-          if (raw.truncated) {
-            truncated = true;
-          }
-          const capped = capOutput(outputTail, MAX_INSPECT_OUTPUT_BYTES);
-          outputTail = capped.value;
-          if (capped.truncated) {
-            truncated = true;
-          }
-        } else {
-          const text = typeof raw === "string" ? raw : String(raw ?? "");
-          if (explicitDrilldown) {
-            const fromArtifact = receiptArtifactPath
-              ? queryOutputFile(receiptArtifactPath, query, MAX_INSPECT_OUTPUT_BYTES)
-              : null;
-            if (fromArtifact) {
-              outputTail = fromArtifact.text;
-              outputMeta = fromArtifact.meta;
-              truncated = fromArtifact.truncated;
-            } else {
-              const queried = queryOutputText(text, query, MAX_INSPECT_OUTPUT_BYTES);
-              outputTail = queried.text;
-              outputMeta = queried.meta;
-              truncated = queried.truncated;
-            }
-          } else {
-            const capped = capOutput(text, MAX_INSPECT_OUTPUT_BYTES);
-            outputTail = capped.value;
-            if (capped.truncated) {
-              truncated = true;
-            }
-          }
-        }
-      } catch (err) {
-        outputTail = `[inspector error: ${err instanceof Error ? err.message : String(err)}]`;
-        const capped = capOutput(outputTail, MAX_INSPECT_OUTPUT_BYTES);
-        outputTail = capped.value;
-        if (capped.truncated) {
-          truncated = true;
-        }
-      }
-    }
-
-    if (outputTail === undefined && receiptArtifactPath) {
-      const fromArtifact = queryOutputFile(receiptArtifactPath, query, MAX_INSPECT_OUTPUT_BYTES);
-      if (fromArtifact) {
-        outputTail = fromArtifact.text;
-        outputMeta = fromArtifact.meta;
-        truncated = fromArtifact.truncated;
-      }
-    }
-
-    if (outputTail === undefined || (!explicitDrilldown && outputTail.trim().length === 0)) {
-      const fallbackParts: string[] = [];
-      if (record.receipt) {
-        fallbackParts.push(record.receipt.summary);
-        const evidence = record.receipt.verification.evidence.trim();
-        if (evidence.length > 0 && evidence !== record.receipt.summary.trim()) {
-          fallbackParts.push(`Evidence: ${evidence}`);
-        }
-      } else if (record.error && record.error.trim().length > 0) {
-        fallbackParts.push(`Error: ${record.error.trim()}`);
-      }
-      if (fallbackParts.length > 0) {
-        const joinedFallback = fallbackParts.join("\n");
-        if (explicitDrilldown) {
-          const queried = queryOutputText(joinedFallback, query, MAX_INSPECT_OUTPUT_BYTES);
-          outputTail = queried.text;
-          outputMeta = queried.meta;
-          if (queried.truncated) {
-            truncated = true;
-          }
-        } else {
-          const capped = capOutput(joinedFallback, MAX_INSPECT_OUTPUT_BYTES);
-          outputTail = capped.value;
-          if (capped.truncated) {
-            truncated = true;
-          }
-        }
-      }
-    }
-
-    const result: WorkerInspectResult = {
-      taskId: record.taskId,
-      workerKind: record.workerKind,
-      status: record.status,
-      goal: record.goal,
-      blockKind: record.blockKind,
-      blockReason: record.blockReason,
-      recentEvents,
-      recentMessages,
-      outputTail,
-      ...(outputMeta ? { outputMeta } : {}),
-      truncated,
-    };
-
-    while (Buffer.byteLength(JSON.stringify(result), "utf8") > MAX_INSPECT_TOTAL_BYTES) {
-      result.truncated = true;
-      if (result.recentMessages.length > 0) {
-        result.recentMessages.shift();
-      } else if (result.recentEvents.length > 0) {
-        result.recentEvents.shift();
-      } else if (result.outputMeta?.artifactPath) {
-        result.outputMeta = { ...result.outputMeta, artifactPath: undefined };
-      } else if (result.outputTail !== undefined && result.outputTail.length > 0) {
-        const currentBytes = Buffer.byteLength(result.outputTail, "utf8");
-        const nextBytes = Math.max(0, Math.floor(currentBytes / 2) - 1);
-        const trimmed = capOutput(result.outputTail, nextBytes);
-        result.outputTail = trimmed.value.length > 0 ? trimmed.value : undefined;
-      } else if (result.outputMeta !== undefined) {
-        result.outputMeta = undefined;
-      } else if (result.blockReason && result.blockReason.length > 16) {
-        const currentBytes = Buffer.byteLength(result.blockReason, "utf8");
-        const nextBytes = Math.max(16, Math.floor(currentBytes / 2));
-        result.blockReason = truncateUtf8Head(result.blockReason, nextBytes).value;
-      } else if (result.goal.length > 16) {
-        const currentBytes = Buffer.byteLength(result.goal, "utf8");
-        const nextBytes = Math.max(16, Math.floor(currentBytes / 2));
-        result.goal = truncateUtf8Head(result.goal, nextBytes).value;
-      } else {
-        break;
-      }
-    }
-
-    return WorkerInspectResultSchema.parse(result);
+    return inspectTask(this, taskId, tailLinesOrQuery);
   }
 
-  private async runTask(
+  private runTask(
     spec: WorkerTaskSpec,
     runner: WorkerRunner,
     state: InternalTaskState,
     upstreamReceipts?: Record<string, WorkerDoneReceipt>,
   ): Promise<TaskRecord> {
-    const startedAt = Date.now();
-    let attempt = 1;
-    state.record.attempt = attempt;
-    state.record.status = "running";
-    state.record.updatedAt = new Date().toISOString();
-    this.persistTask(state.record, {
-      ...(state.resolvedHerdrAgent ? { herdrAgent: state.resolvedHerdrAgent } : {}),
-    });
-    this.emitStateEvent(spec.taskId, spec.workerKind, "starting", `Starting ${spec.goal}`);
-
-    const ctx: WorkerContext = {
-      taskId: spec.taskId,
-      emitState: (phase, summary) => {
-        if (state.record.status !== "blocked") {
-          state.record.status = "running";
-        }
-        state.record.updatedAt = new Date().toISOString();
-        this.persistTask(state.record);
-        this.emitStateEvent(spec.taskId, spec.workerKind, phase, summary);
-      },
-      emitBlock: (block) => {
-        state.record.status = "blocked";
-        state.record.blockKind = block.blockKind;
-        state.record.blockReason = block.reason;
-        state.record.updatedAt = new Date().toISOString();
-        this.persistTask(state.record, { blockKind: block.blockKind });
-        const event: BlockEvent = {
-          type: "block",
-          taskId: spec.taskId,
-          workerKind: spec.workerKind,
-          ...block,
-          ...(state.record.waveId ? { waveId: state.record.waveId } : {}),
-          timestamp: state.record.updatedAt,
-        };
-        this.bus.emit(event);
-        this.durableStore?.appendEvent(event.taskId, event.type, event);
-        this.pushInspectEvent(event.taskId, event.type, block.reason, event.timestamp);
-        if (spec.workerKind !== "cua") {
-          this.releaseSlot(spec.taskId);
-          this.drainQueue();
-        }
-      },
-      emitProgress: (kind, text) => {
-        this.emitProgressEvent(spec.taskId, spec.workerKind, kind, text);
-      },
-      waitForResume: () => {
-        if (state.controller.signal.aborted) {
-          return Promise.reject(
-            state.controller.signal.reason instanceof Error
-              ? state.controller.signal.reason
-              : new Error("Task aborted"),
-          );
-        }
-        return new Promise((resolve, reject) => {
-          state.resumeResolver = resolve;
-          state.resumeRejecter = reject;
-        });
-      },
-      askRouter: async (question, choices) => {
-        this.recordMessage(state, "worker_to_router", "question", question);
-        const normalizedChoices = choices
-          ?.map((c) => c.trim())
-          .filter((c) => c.length > 0)
-          .slice(0, 6);
-        ctx.emitBlock({
-          blockKind: "need_input",
-          reason: question,
-          choices:
-            normalizedChoices && normalizedChoices.length > 0 ? normalizedChoices : undefined,
-          resumeHint: "Answer via /resume <taskId> <answer> or Router auto-answer",
-        });
-        const payload = await ctx.waitForResume();
-        const answer = extractAnswerText(payload);
-        this.recordMessage(
-          state,
-          "router_to_worker",
-          "answer",
-          answer.length > 0 ? answer : "(empty)",
-        );
-        return answer;
-      },
-      onSteeringMessage: (handler) => {
-        state.steeringHandler = handler;
-        if (state.steeringInbox.length === 0) {
-          return;
-        }
-        const pending = state.steeringInbox.splice(0, state.steeringInbox.length);
-        let chain: Promise<void> | undefined;
-        for (const msg of pending) {
-          const invoke = () => {
-            try {
-              const res = handler(msg);
-              if (res && typeof (res as Promise<void>).then === "function") {
-                return (res as Promise<void>).catch(() => {
-                  // Ignore handler error to keep draining queued messages in order.
-                });
-              }
-            } catch {
-              // Ignore sync handler error to keep draining queued messages in order.
-            }
-            return undefined;
-          };
-          if (chain) {
-            chain = chain.then(() => invoke());
-          } else {
-            chain = invoke();
-          }
-        }
-      },
-      registerInspector: (fn) => {
-        state.inspector = fn;
-      },
-      signal: state.controller.signal,
-      ...(this.artifactDir ? { artifactDir: this.artifactDir } : {}),
-      worktreePath: state.record.worktreePath,
-      worktreeBranch: state.record.worktreeBranch,
-      worktreeBaseRef: state.record.worktreeBaseRef,
-      sednaSessionId: state.record.sednaSessionId,
-      ...(state.resolvedHerdrAgent ? { resolvedHerdrAgent: state.resolvedHerdrAgent } : {}),
-      ...(state.herdrOverflowFrom ? { herdrOverflowFrom: state.herdrOverflowFrom } : {}),
-      ...(state.herdrOverflowReason ? { herdrOverflowReason: state.herdrOverflowReason } : {}),
-      ...(upstreamReceipts && Object.keys(upstreamReceipts).length > 0 ? { upstreamReceipts } : {}),
-    };
-
-    try {
-      if ((spec.workerKind === "pi" || spec.workerKind === "herdr") && spec.repoRoot) {
-        const worktree = await this.createWorktreeViaAdapter(
-          spec.repoRoot,
-          spec.taskId,
-          spec.branchBase,
-        );
-        const worktreeBaseRef = await getGitHeadSha(worktree.repoRoot);
-        state.worktree = worktree;
-        state.record.repoRoot = worktree.repoRoot;
-        state.record.worktreePath = worktree.worktreePath;
-        state.record.worktreeBranch = worktree.branch;
-        state.record.worktreeBackend = worktree.backend;
-        state.record.worktreeWorkspaceId = worktree.workspaceId;
-        state.record.worktreeState = "active";
-        state.record.worktreeBaseRef = worktreeBaseRef;
-        state.record.updatedAt = new Date().toISOString();
-        ctx.worktreePath = worktree.worktreePath;
-        ctx.worktreeBranch = worktree.branch;
-        ctx.worktreeBaseRef = worktreeBaseRef;
-        this.persistTask(state.record);
-        if (state.controller.signal.aborted) {
-          throw state.controller.signal.reason instanceof Error
-            ? state.controller.signal.reason
-            : new Error("Task aborted");
-        }
-      }
-
-      const maxAttempts = spec.retryPolicy?.maxAttempts ?? 1;
-      const backoffMs = spec.retryPolicy?.backoffMs ?? 0;
-      const escalateAgent = spec.retryPolicy?.escalateAgent;
-      const verifierGate = spec.verifierGate;
-      const verifierRunner = verifierGate ? this.runners.get(verifierGate.kind) : undefined;
-      const maxFixCycles = verifierGate?.maxFixCycles ?? 1;
-
-      let retryAttemptsUsed = 0;
-      let fixCyclesUsed = 0;
-      let currentSpec: WorkerTaskSpec = spec;
-      let receipt: WorkerDoneReceipt | undefined;
-
-      const buildFinalReceipt = (rawReceipt: WorkerDoneReceipt): WorkerDoneReceipt => {
-        const parsedReceipt = WorkerDoneReceiptSchema.parse(rawReceipt);
-        const herdrMeta = this.getHerdrEventMeta(spec.taskId);
-        return {
-          ...parsedReceipt,
-          ...(parsedReceipt.herdrAgent === undefined && herdrMeta.herdrAgent !== undefined
-            ? { herdrAgent: herdrMeta.herdrAgent }
-            : {}),
-          ...(parsedReceipt.herdrOverflowFrom === undefined &&
-          herdrMeta.herdrOverflowFrom !== undefined
-            ? { herdrOverflowFrom: herdrMeta.herdrOverflowFrom }
-            : {}),
-          ...(parsedReceipt.herdrOverflowReason === undefined &&
-          herdrMeta.herdrOverflowReason !== undefined
-            ? { herdrOverflowReason: herdrMeta.herdrOverflowReason }
-            : {}),
-        };
-      };
-
-      const applyRetryEscalation = (failureText: string) => {
-        if (escalateAgent) {
-          if (spec.workerKind === "herdr" && state.resolvedHerdrAgent) {
-            this.recordHerdrAgentFailure(state.resolvedHerdrAgent, failureText);
-          }
-          currentSpec = { ...currentSpec, herdrAgent: escalateAgent };
-          ctx.resolvedHerdrAgent = escalateAgent;
-          state.resolvedHerdrAgent = escalateAgent;
-          state.record.herdrAgent = escalateAgent;
-          this.persistTask(state.record, { herdrAgent: escalateAgent });
-        }
-      };
-
-      while (true) {
-        let candidateReceipt: WorkerDoneReceipt;
-        try {
-          const rawReceipt = await runner.execute(currentSpec, ctx);
-          candidateReceipt = buildFinalReceipt(rawReceipt);
-        } catch (err) {
-          if (state.controller.signal.aborted || retryAttemptsUsed + 1 >= maxAttempts) {
-            throw err;
-          }
-          const message = err instanceof Error ? err.message : String(err);
-          retryAttemptsUsed += 1;
-          attempt += 1;
-          state.record.attempt = attempt;
-          this.durableStore?.updateTaskAttempt(spec.taskId, attempt);
-          applyRetryEscalation(message);
-          this.emitStateEvent(
-            spec.taskId,
-            spec.workerKind,
-            "running",
-            `Retrying task ${spec.taskId} (attempt ${attempt}/${maxAttempts}): ${message}`,
-          );
-          if (backoffMs > 0) {
-            await this.sleepWithAbort(backoffMs, state.controller.signal);
-            if (state.controller.signal.aborted) {
-              throw state.controller.signal.reason instanceof Error
-                ? state.controller.signal.reason
-                : new Error("Task aborted");
-            }
-          }
-          continue;
-        }
-
-        if (candidateReceipt.status === "failed") {
-          if (!state.controller.signal.aborted && retryAttemptsUsed + 1 < maxAttempts) {
-            const failureText = candidateReceipt.verification.evidence || candidateReceipt.summary;
-            retryAttemptsUsed += 1;
-            attempt += 1;
-            state.record.attempt = attempt;
-            this.durableStore?.updateTaskAttempt(spec.taskId, attempt);
-            applyRetryEscalation(failureText);
-            this.emitStateEvent(
-              spec.taskId,
-              spec.workerKind,
-              "running",
-              `Retrying task ${spec.taskId} (attempt ${attempt}/${maxAttempts}): ${failureText}`,
-            );
-            if (backoffMs > 0) {
-              await this.sleepWithAbort(backoffMs, state.controller.signal);
-              if (state.controller.signal.aborted) {
-                throw state.controller.signal.reason instanceof Error
-                  ? state.controller.signal.reason
-                  : new Error("Task aborted");
-              }
-            }
-            continue;
-          }
-          receipt = candidateReceipt;
-          break;
-        }
-
-        if (candidateReceipt.status === "completed" && verifierGate && verifierRunner) {
-          this.emitStateEvent(
-            spec.taskId,
-            spec.workerKind,
-            "verifying",
-            `Running ${verifierGate.kind} verifier gate (attempt ${attempt})`,
-          );
-          const verifierSpec: WorkerTaskSpec = {
-            taskId: `${spec.taskId}-verify-${attempt}`,
-            workerKind: verifierGate.kind,
-            goal: `Verify task ${spec.taskId}: ${spec.goal}`,
-            instructions: verifierGate.commandOrPrompt,
-            cwd: ctx.worktreePath ?? spec.cwd,
-            ...(spec.timeoutMs ? { timeoutMs: spec.timeoutMs } : {}),
-            ...(spec.metadata ? { metadata: spec.metadata } : {}),
-          };
-          const verifierCtx: WorkerContext = {
-            taskId: verifierSpec.taskId,
-            emitState: (phase, summary) => {
-              this.emitStateEvent(spec.taskId, spec.workerKind, phase, summary);
-            },
-            emitBlock: () => {
-              // Verifier runs inline under the parent task slot.
-            },
-            emitProgress: (kind, text) => {
-              this.emitProgressEvent(spec.taskId, spec.workerKind, kind, text);
-            },
-            waitForResume: () => Promise.resolve(undefined),
-            askRouter: () => Promise.resolve(""),
-            onSteeringMessage: () => {},
-            registerInspector: () => {},
-            signal: state.controller.signal,
-            ...(this.artifactDir ? { artifactDir: this.artifactDir } : {}),
-            worktreePath: ctx.worktreePath,
-            worktreeBranch: ctx.worktreeBranch,
-            worktreeBaseRef: ctx.worktreeBaseRef,
-            sednaSessionId: ctx.sednaSessionId,
-            ...(ctx.upstreamReceipts ? { upstreamReceipts: ctx.upstreamReceipts } : {}),
-          };
-
-          let verifierPassed = false;
-          let verifierEvidence = "";
-          try {
-            const rawVerifierReceipt = await verifierRunner.execute(verifierSpec, verifierCtx);
-            const parsedVerifier = WorkerDoneReceiptSchema.parse(rawVerifierReceipt);
-            verifierPassed =
-              parsedVerifier.status === "completed" && parsedVerifier.verification.passed !== false;
-            verifierEvidence = parsedVerifier.verification.evidence || parsedVerifier.summary;
-          } catch (err) {
-            verifierPassed = false;
-            verifierEvidence = err instanceof Error ? err.message : String(err);
-          }
-
-          if (verifierPassed) {
-            receipt = candidateReceipt;
-            break;
-          }
-
-          if (state.controller.signal.aborted) {
-            throw state.controller.signal.reason instanceof Error
-              ? state.controller.signal.reason
-              : new Error("Task aborted");
-          }
-
-          if (fixCyclesUsed < maxFixCycles) {
-            fixCyclesUsed += 1;
-            attempt += 1;
-            state.record.attempt = attempt;
-            this.durableStore?.updateTaskAttempt(spec.taskId, attempt);
-            currentSpec = {
-              ...currentSpec,
-              instructions: `${currentSpec.instructions}\n\n[Verifier Failure — Fix Cycle ${fixCyclesUsed}/${maxFixCycles}]\n${verifierEvidence}\nPlease fix the issues above and re-run.`,
-            };
-            this.emitStateEvent(
-              spec.taskId,
-              spec.workerKind,
-              "running",
-              `Verifier failed; starting fix cycle ${fixCyclesUsed}/${maxFixCycles} (attempt ${attempt})`,
-            );
-            continue;
-          }
-
-          receipt = {
-            ...candidateReceipt,
-            status: "failed",
-            verification: {
-              passed: false,
-              evidence: verifierEvidence || "Verifier gate failed",
-            },
-          };
-          break;
-        }
-
-        receipt = candidateReceipt;
-        break;
-      }
-
-      const exitCode = receipt.status === "failed" ? 1 : 0;
-
-      if (spec.workerKind === "herdr" && state.resolvedHerdrAgent) {
-        if (receipt.status === "failed") {
-          this.recordHerdrAgentFailure(
-            state.resolvedHerdrAgent,
-            receipt.verification.evidence || receipt.summary,
-          );
-        } else if (receipt.status === "completed") {
-          this.recordHerdrAgentSuccess(state.resolvedHerdrAgent);
-        }
-      }
-
-      if (this.ledger) {
-        for (const trail of receipt.fileTrails) {
-          this.ledger.appendFileTrail({
-            taskId: spec.taskId,
-            sessionId: receipt.ledgerSessionId,
-            filePath: trail.path,
-            changeType: trail.changeType,
-            diffSummary: trail.diffSummary,
-          });
-        }
-        if (exitCode !== 0) {
-          this.ledger.appendFailure({
-            taskId: spec.taskId,
-            workerKind: spec.workerKind,
-            commandOrAction: spec.goal,
-            exitCode,
-            stderr: receipt.verification.evidence || receipt.summary,
-          });
-        }
-      }
-
-      state.record.receipt = receipt;
-      state.record.status = exitCode === 0 ? "completed" : "failed";
-      state.record.blockKind = undefined;
-      state.record.blockReason = undefined;
-      state.record.updatedAt = new Date().toISOString();
-      this.persistTask(state.record, { receiptJson: JSON.stringify(receipt) });
-
-      let finalReceipt = receipt;
-      if (
-        state.record.status === "completed" &&
-        receipt.status === "completed" &&
-        receipt.verification.passed &&
-        state.record.worktreePath &&
-        fs.existsSync(state.record.worktreePath)
-      ) {
-        finalReceipt = await this.finalizeCompletedWorktree(spec, state, receipt);
-      } else if (state.record.status === "completed") {
-        await this.maybeCleanupWorktreeOnExit(spec.taskId);
-      }
-
-      if (state.record.waveId && receipt.status === "completed" && !receipt.verification.passed) {
-        const wave = this.loadWave(state.record.waveId);
-        if (wave && wave.status === "active" && wave.wakeMode === "all") {
-          this.markPendingVerify(spec.taskId, state.record.waveId);
-        }
-      }
-
-      this.emitExitEvent({
-        type: "exit",
-        taskId: spec.taskId,
-        workerKind: spec.workerKind,
-        exitCode,
-        receipt: finalReceipt,
-        durationMs: Math.max(0, Date.now() - startedAt),
-        ...(state.record.waveId ? { waveId: state.record.waveId } : {}),
-        timestamp: state.record.updatedAt,
-      });
-
-      return { ...state.record };
-    } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
-      const cancelled = state.controller.signal.aborted;
-
-      if (!cancelled && spec.workerKind === "herdr" && state.resolvedHerdrAgent) {
-        this.recordHerdrAgentFailure(state.resolvedHerdrAgent, message);
-      }
-
-      if (this.ledger && !cancelled) {
-        this.ledger.appendFailure({
-          taskId: spec.taskId,
-          workerKind: spec.workerKind,
-          commandOrAction: spec.goal,
-          exitCode: 1,
-          stderr: message,
-        });
-      }
-
-      state.record.status = cancelled ? "cancelled" : "failed";
-      state.record.error = message;
-      state.record.blockKind = undefined;
-      state.record.blockReason = undefined;
-      state.record.updatedAt = new Date().toISOString();
-      this.persistTask(state.record);
-
-      if (cancelled) {
-        await this.maybeCleanupWorktreeOnExit(spec.taskId);
-      }
-
-      this.emitExitEvent({
-        type: "exit",
-        taskId: spec.taskId,
-        workerKind: spec.workerKind,
-        exitCode: 1,
-        stderr: message,
-        durationMs: Math.max(0, Date.now() - startedAt),
-        ...(state.record.waveId ? { waveId: state.record.waveId } : {}),
-        timestamp: state.record.updatedAt,
-      });
-
-      return { ...state.record };
-    } finally {
-      this.releaseSlot(spec.taskId);
-      state.completionResolver?.({ ...state.record });
-      if (state.record.waveId) {
-        this.maybeSettleWave(state.record.waveId);
-      }
-      this.drainQueue();
-    }
+    return runTask(this, spec, runner, state, upstreamReceipts);
   }
 
-  private async finalizeCompletedWorktree(
+  /** @internal */
+  finalizeCompletedWorktree(
     spec: WorkerTaskSpec,
     state: InternalTaskState,
     receipt: WorkerDoneReceipt,
   ): Promise<WorkerDoneReceipt> {
-    const worktreePath = state.record.worktreePath;
-    if (!worktreePath) {
-      return receipt;
-    }
-
-    let wtStatus: Awaited<ReturnType<typeof getWorktreeStatus>>;
-    try {
-      wtStatus = await getWorktreeStatus(worktreePath, state.record.worktreeBaseRef);
-    } catch {
-      return receipt;
-    }
-
-    let updatedReceipt: WorkerDoneReceipt = {
-      ...receipt,
-      worktree: receipt.worktree ?? {
-        path: worktreePath,
-        branch: state.record.worktreeBranch,
-        baseRef: state.record.worktreeBaseRef,
-        headSha: wtStatus.headSha,
-        dirty: wtStatus.dirty,
-        aheadCount: wtStatus.aheadCount,
-        state: state.record.worktreeState ?? "active",
-      },
-    };
-
-    const setReceiptWorktreeState = (nextState: WorktreeState) => {
-      updatedReceipt = {
-        ...updatedReceipt,
-        worktree: updatedReceipt.worktree
-          ? { ...updatedReceipt.worktree, state: nextState }
-          : undefined,
-      };
-      state.record.receipt = updatedReceipt;
-    };
-
-    if (!wtStatus.dirty && wtStatus.aheadCount === 0) {
-      try {
-        await this.cleanupWorktree(spec.taskId, { force: true });
-        state.record.worktreeState = "cleaned";
-        setReceiptWorktreeState("cleaned");
-      } catch {
-        // Ignore cleanup errors on task exit; keep existing state.
-      }
-      state.record.updatedAt = new Date().toISOString();
-      this.persistTask(state.record, { receiptJson: JSON.stringify(updatedReceipt) });
-      return updatedReceipt;
-    }
-
-    const shouldAutoMerge = spec.autoMerge ?? this.worktreeAutoMerge;
-    if (shouldAutoMerge) {
-      const strategy = spec.mergeStrategy ?? this.defaultMergeStrategy;
-      const mergeRes = await this.mergeWorktree(spec.taskId, { strategy });
-      let nextState: WorktreeState = "pending_merge";
-      if (mergeRes.status === "merged") {
-        nextState = "merged";
-        state.record.worktreeMergedCommit = mergeRes.commitSha;
-      } else if (mergeRes.status === "no_changes") {
-        nextState = mergeRes.cleaned ? "cleaned" : "pending_merge";
-      } else if (mergeRes.status === "conflict") {
-        nextState = "conflict";
-      } else if (mergeRes.status === "dirty_main_repo") {
-        nextState = "pending_merge";
-      }
-      state.record.worktreeState = nextState;
-      setReceiptWorktreeState(nextState);
-      state.record.updatedAt = new Date().toISOString();
-      this.persistTask(state.record, { receiptJson: JSON.stringify(updatedReceipt) });
-      return updatedReceipt;
-    }
-
-    state.record.worktreeState = "pending_merge";
-    setReceiptWorktreeState("pending_merge");
-    state.record.updatedAt = new Date().toISOString();
-    this.persistTask(state.record, { receiptJson: JSON.stringify(updatedReceipt) });
-    return updatedReceipt;
+    return finalizeCompletedWorktree(this, spec, state, receipt);
   }
 
-  private async maybeCleanupWorktreeOnExit(taskId: string): Promise<void> {
-    if (!this.cleanupWorktreeOnExit) {
-      return;
-    }
-    try {
-      await this.cleanupWorktree(taskId);
-    } catch {
-      // Ignore worktree cleanup errors on task exit.
-    }
+  /** @internal */
+  maybeCleanupWorktreeOnExit(taskId: string): Promise<void> {
+    return maybeCleanupWorktreeOnExit(this, taskId);
   }
 
-  private persistTask(record: TaskRecord, extra?: UpsertTaskExtra): void {
+  /** @internal */
+  persistTask(record: TaskRecord, extra?: UpsertTaskExtra): void {
     this.durableStore?.upsertTask(record, extra);
   }
 
-  private getHerdrEventMeta(taskId: string): {
+  /** @internal */
+  getHerdrEventMeta(taskId: string): {
     herdrAgent?: HerdrAgentKind;
     herdrOverflowFrom?: HerdrAgentKind;
     herdrOverflowReason?: HerdrOverflowReason;
@@ -3562,7 +1376,8 @@ export class TaskSupervisor {
     return meta;
   }
 
-  private emitExitEvent(event: ExitEvent): void {
+  /** @internal */
+  emitExitEvent(event: ExitEvent): void {
     const waveId = event.waveId ?? this.tasks.get(event.taskId)?.record.waveId;
     const herdrMeta = this.getHerdrEventMeta(event.taskId);
     const enriched: ExitEvent = {
@@ -3590,7 +1405,8 @@ export class TaskSupervisor {
     );
   }
 
-  private emitProgressEvent(
+  /** @internal */
+  emitProgressEvent(
     taskId: string,
     workerKind: WorkerKind,
     kind: ProgressKind,
@@ -3657,7 +1473,8 @@ export class TaskSupervisor {
     return true;
   }
 
-  private emitStateEvent(
+  /** @internal */
+  emitStateEvent(
     taskId: string,
     workerKind: WorkerKind,
     phase: StateEvent["phase"],
@@ -3680,7 +1497,8 @@ export class TaskSupervisor {
     this.pushInspectEvent(taskId, event.type, summary, event.timestamp);
   }
 
-  private pushInspectEvent(
+  /** @internal */
+  pushInspectEvent(
     taskId: string,
     eventType: string,
     summary: string,
@@ -3696,7 +1514,8 @@ export class TaskSupervisor {
     }
   }
 
-  private recordMessage(
+  /** @internal */
+  recordMessage(
     state: InternalTaskState,
     direction: WorkerMessage["direction"],
     mode: WorkerMessage["mode"],

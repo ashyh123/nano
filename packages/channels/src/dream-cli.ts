@@ -3,7 +3,7 @@ import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { DreamScheduler, evaluateDreamSchedule, MemoryStore } from "@pa/memory";
 import { createDeepSeekDreamPatchGenerator } from "@pa/router";
-import { loadDotEnv } from "./cli.js";
+import { loadDotEnv } from "./runtime-env.js";
 
 export interface DreamCliArgs {
   mode: "scheduled" | "now" | "status" | "diff" | "rollback";

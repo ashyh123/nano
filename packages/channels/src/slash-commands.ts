@@ -4,38 +4,43 @@ import { AutonomyLevelSchema, type LayeredCard, parseAgentRef } from "@pa/protoc
 import { type AttentionRouter, parseDailyBudgetUsd } from "@pa/router";
 import type { TaskSupervisor } from "@pa/supervisor";
 import {
-  extractSuggestedCommand,
-  formatCancelWaveCard,
-  formatCostSummary,
-  formatDigestItems,
-  formatDiscardResultCard,
-  formatDraftList,
-  formatDreamEvalResult,
-  formatEvalSummary,
-  formatGraphEntity,
-  formatMergeResultCard,
-  formatMissionStatus,
-  formatObeliskSearchCard,
-  formatPruneWorktreesBody,
-  formatRecapBody,
-  formatRecipeList,
-  formatRoutesBody,
-  formatSkillList,
-  formatSlotsCard,
-  formatTraceSpans,
-  formatUndoList,
-  formatUndoResult,
-  formatWorktreesBody,
   parseCancelWaveCommand,
   parseCostWindow,
   parseMergeCommand,
   parseRoutesLimit,
   parseWorktreesCommand,
-  recordEvalFeedbackSafe,
-  resolveCostWindowSinceIso,
-  runOfflineRecallEvalForMemory,
-} from "./cli.js";
+} from "./command-args.js";
+import { recordEvalFeedbackSafe, runOfflineRecallEvalForMemory } from "./eval-feedback.js";
 import { makeSystemCard } from "./formatter.js";
+import {
+  formatDreamEvalResult,
+  formatEvalSummary,
+  formatGraphEntity,
+  formatObeliskSearchCard,
+  formatRecapBody,
+  formatRoutesBody,
+  formatSlotsCard,
+} from "./memory-format.js";
+import {
+  extractSuggestedCommand,
+  formatCostSummary,
+  formatDigestItems,
+  formatDraftList,
+  formatMissionStatus,
+  formatRecipeList,
+  formatSkillList,
+  formatTraceSpans,
+  formatUndoList,
+  formatUndoResult,
+  resolveCostWindowSinceIso,
+} from "./report-format.js";
+import {
+  formatCancelWaveCard,
+  formatDiscardResultCard,
+  formatMergeResultCard,
+  formatPruneWorktreesBody,
+  formatWorktreesBody,
+} from "./task-format.js";
 
 export interface SharedSlashCommandContext {
   memory: MemoryStore;

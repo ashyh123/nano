@@ -1,6 +1,4 @@
 #!/usr/bin/env node
-import { randomUUID } from "node:crypto";
-import fs from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import {
@@ -8,28 +6,16 @@ import {
   DEFAULT_DREAM_IDLE_MINUTES,
   DEFAULT_DREAM_SCHEDULE_HOUR,
   DEFAULT_DREAM_SCHEDULE_MINUTE,
-  type DreamPatchGenerator,
   DreamScheduler,
   ensurePrivateDir,
   MemoryStore,
 } from "@pa/memory";
-import {
-  type CardImage,
-  type CronJob,
-  type DreamRunRecord,
-  type HerdrAgentKind,
-  type HerdrOverflowReason,
-  type LayeredCard,
-  LayeredCardSchema,
-  parseAgentRef,
-  type ReceiptWorktreeSummary,
-  type SednaWebhookEvent,
-  type TelemetrySummary,
-  type WaveStatus,
-  type WaveWakeMode,
-  type WorkerDoneReceipt,
-  type WorkerTaskSpec,
-  WorkerTaskSpecSchema,
+import type {
+  CronJob,
+  DreamRunRecord,
+  LayeredCard,
+  WorkerDoneReceipt,
+  WorkerTaskSpec,
 } from "@pa/protocol";
 import {
   AttentionRouter,
@@ -40,8 +26,6 @@ import {
   parseDailyNudgeCap,
   parseMaxToolCallsPerTurn,
   parseQuietHours,
-  type RouterImageAttachment,
-  type RouterModelBackend,
   ThinRouter,
   type WorkerCompletionUpdate,
 } from "@pa/router";
@@ -54,38 +38,7 @@ import {
   PiWorker,
   TernAgentWorker,
 } from "@pa/workers";
-import { z } from "zod";
-import type {
-  ChannelInboundMessage,
-  FeishuAdapterConfig,
-  TelegramAdapterConfig,
-} from "./adapter.js";
-import { syncAllBrowserProfiles } from "./browser-collector.js";
-import {
-  buildDoctorCard,
-  buildHelpCard,
-  buildWorkerCompletionFallbackCard,
-  buildWorkerCompletionUpdate,
-  computeExitReason,
-  createWorkerCompletionCoalescer,
-  findDreamRunFromExit,
-  formatCronJobsBody,
-  formatDreamDiffBody,
-  formatDreamProposalsBody,
-  formatDreamStatusBody,
-  formatInspectBody,
-  formatPromptBudgetBody,
-  formatSettledInterruptedWavesCard,
-  formatTasksBody,
-  formatTernStatusBody,
-  loadDotEnv,
-  mapExitEventToRouteOutcome,
-  parseCronAddArgs,
-  parseDispatchArgs,
-  recordEvalFeedbackSafe,
-  resolveCostWindowSinceIso,
-  resolveSessionDirs,
-} from "./cli.js";
+import type { ChannelInboundMessage } from "./adapter.js";
 import {
   type CommandCenterAdapter,
   CommandCenterManager,
@@ -93,25 +46,67 @@ import {
 } from "./command-center.js";
 import { CronScheduler } from "./cron-scheduler.js";
 import {
-  FeishuAdapter,
-  type FeishuConnectionMode,
-  type FeishuReceiveIdType,
-  type FeishuReplyInThreadMode,
-  type FeishuWsClientFactory,
-} from "./feishu-adapter.js";
-import { makeSystemCard } from "./formatter.js";
-import { HeartbeatRunner } from "./heartbeat.js";
-import { extractMediaFromReceipt, TaskProgressTracker } from "./progress-tracker.js";
-import { syncQqViaSsh } from "./qq-ssh-collector.js";
-import { normalizeQqWebhookToVaultItem, parseQqAllowlist } from "./qq-webhook.js";
-import { type PopupRunner, ReminderService, runRemindCommand } from "./reminder-service.js";
+  type DaemonOptions,
+  type DaemonRuntime,
+  DEFAULT_WEBHOOK_PORT,
+  type FeishuTargetContext,
+  parsePort,
+  resolveFeishuOptions,
+  resolveTelegramOptions,
+} from "./daemon-config.js";
+import type {
+  DaemonContext,
+  HerdrRoleMeta,
+  InboundContext,
+  ReplyTarget,
+  RouterFactoryContext,
+  ThinRouterWithWaveCompletion,
+  WorkerCompletionOptions,
+  WorkerCompletionUpdateWithWave,
+} from "./daemon-context.js";
+import { executeDaemonCronJob } from "./daemon-cron.js";
+import { handleDaemonSupervisorEvent } from "./daemon-events.js";
+import { handleDaemonInboundMessage } from "./daemon-inbound.js";
+import { createDaemonRouter } from "./daemon-router-factory.js";
+import { buildDaemonWebhookOptions } from "./daemon-webhook.js";
+import { FeishuAdapter } from "./feishu-adapter.js";
 import {
-  DEFAULT_SESSION_KEY,
-  isEphemeralSessionKey,
-  type RouterCreateMeta,
-  RouterSessionPool,
-  resolveThreadSessionKey,
-} from "./router-pool.js";
+  FEISHU_LAST_TARGET_FILENAME,
+  loadFeishuLastTarget,
+  saveFeishuLastTarget,
+} from "./feishu-last-target.js";
+import { makeSystemCard } from "./formatter.js";
+import { isSuppressedImMemoryCard } from "./im-card-policy.js";
+import { extractChatId, extractFeishuChatId } from "./inbound-message.js";
+import { buildMissionSnapshot } from "./mission-snapshot.js";
+import { TaskProgressTracker } from "./progress-tracker.js";
+import { ReminderService } from "./reminder-service.js";
+import { resolveCostWindowSinceIso } from "./report-format.js";
+import { DEFAULT_SESSION_KEY, type RouterCreateMeta, RouterSessionPool } from "./router-pool.js";
+import { loadDotEnv, resolveSessionDirs } from "./runtime-env.js";
+import { formatSettledInterruptedWavesCard } from "./task-format.js";
+import { TelegramAdapter } from "./telegram-adapter.js";
+import { startBrowserSyncJob, startQqSyncJob } from "./vault-sync-jobs.js";
+import { DEFAULT_WEBHOOK_HOST, SednaWebhookServer } from "./webhook-server.js";
+import {
+  buildWorkerCompletionFallbackCard,
+  createWorkerCompletionCoalescer,
+} from "./worker-completion.js";
+
+export {
+  type DaemonFeishuOptions,
+  type DaemonOptions,
+  type DaemonRuntime,
+  type DaemonTelegramOptions,
+  type FeishuTargetContext,
+} from "./daemon-config.js";
+export {
+  loadFeishuLastTarget,
+  saveFeishuLastTarget,
+} from "./feishu-last-target.js";
+export {
+  buildMissionSnapshot,
+} from "./mission-snapshot.js";
 
 export {
   formatCostSummary,
@@ -131,65 +126,7 @@ export {
   resolveCostWindowSinceIso,
 } from "./cli.js";
 
-import { handleSharedSlashCommand } from "./slash-commands.js";
-import { TelegramAdapter } from "./telegram-adapter.js";
-import { startBrowserSyncJob, startQqSyncJob } from "./vault-sync-jobs.js";
-import {
-  DEFAULT_WEBHOOK_HOST,
-  type IngestEvent,
-  type QuickCapturePayload,
-  SednaWebhookServer,
-} from "./webhook-server.js";
-
-const DEFAULT_WEBHOOK_PORT = 18790;
-const FEISHU_LAST_TARGET_FILENAME = "feishu-last-target.json";
 const MAX_MESSAGE_SESSION_ALIASES = 500;
-
-const FeishuLastTargetSchema = z.object({
-  receiveId: z.string().trim().min(1),
-  updatedAt: z.string().optional(),
-});
-
-export function loadFeishuLastTarget(
-  dataDir: string,
-): { receiveId: string; updatedAt?: string } | null {
-  const filePath = path.join(dataDir, FEISHU_LAST_TARGET_FILENAME);
-  try {
-    if (!fs.existsSync(filePath)) {
-      return null;
-    }
-    const raw = JSON.parse(fs.readFileSync(filePath, "utf8")) as unknown;
-    const parsed = FeishuLastTargetSchema.safeParse(raw);
-    return parsed.success ? parsed.data : null;
-  } catch {
-    return null;
-  }
-}
-
-export function saveFeishuLastTarget(dataDir: string, receiveId: string): void {
-  const trimmed = receiveId.trim();
-  if (!trimmed) {
-    return;
-  }
-  const filePath = path.join(dataDir, FEISHU_LAST_TARGET_FILENAME);
-  const tmpPath = `${filePath}.tmp-${process.pid}-${randomUUID().slice(0, 8)}`;
-  try {
-    fs.mkdirSync(dataDir, { recursive: true });
-    const payload = JSON.stringify(
-      { receiveId: trimmed, updatedAt: new Date().toISOString() },
-      null,
-      2,
-    );
-    fs.writeFileSync(tmpPath, `${payload}\n`, "utf8");
-    fs.renameSync(tmpPath, filePath);
-  } catch {
-    try {
-      fs.rmSync(tmpPath, { force: true });
-    } catch {
-      // Ignore cleanup failures.
-    }
-  }
-}
 
 function isDeniedResumePayload(payload: unknown): boolean {
   return (
@@ -198,324 +135,6 @@ function isDeniedResumePayload(payload: unknown): boolean {
     "approved" in payload &&
     (payload as { approved?: unknown }).approved === false
   );
-}
-
-/**
- * Builds the loopback Mission Control snapshot including execution mode,
- * bounded Project Item summaries, and strictly aggregate-only Personal Vault stats
- * (never raw URLs, titles, excerpts, or message bodies).
- */
-export function buildMissionSnapshot(params: {
-  memory: MemoryStore;
-  supervisor: Pick<TaskSupervisor, "listTasks">;
-  attentionRouter: Pick<AttentionRouter, "getMuteUntil">;
-  todayStart?: string;
-}): Record<string, unknown> {
-  const todayStart = params.todayStart ?? resolveCostWindowSinceIso("today");
-  const vaultStats = params.memory.vault.getStats();
-  const items = params.memory.items.listItems({ limit: 30 }).map((item) => ({
-    slug: item.slug,
-    title: item.title,
-    status: item.status,
-    contextBytes: Buffer.byteLength(item.contextMd, "utf8"),
-    materialsCount: item.materials.length,
-    deliveriesCount: item.deliveries.length,
-    materials: item.materials.slice(-5),
-    deliveries: item.deliveries.slice(-5),
-    updatedAt: item.updatedAt,
-  }));
-  return {
-    ok: true,
-    executionMode: params.memory.items.getExecutionMode(),
-    tasks: params.supervisor.listTasks(),
-    drafts: params.memory.drafts.listDrafts({ limit: 50 }),
-    activity: params.memory.activity.listRecent(50),
-    autonomy: params.memory.activity.listAutonomySettings(),
-    muteUntil: params.attentionRouter.getMuteUntil(),
-    telemetry: params.memory.telemetry.summarize({ sinceIso: todayStart }),
-    items,
-    vault: {
-      totalItems: vaultStats.totalItems,
-      totalChunks: vaultStats.totalChunks,
-      totalBytes: vaultStats.totalBytes,
-      byDomain: { ...vaultStats.byDomain },
-      byPrivacyTier: { ...vaultStats.byPrivacyTier },
-      sources: vaultStats.bySource.map((src) => ({
-        sourceId: src.sourceId,
-        domain: src.domain,
-        privacyTier: src.privacyTier,
-        itemCount: src.itemCount,
-        bytes: src.bytes,
-        ...(src.lastSyncedAt ? { lastSyncedAt: src.lastSyncedAt } : {}),
-      })),
-    },
-  };
-}
-
-const RouterPromptPayloadSchema = z.object({
-  prompt: z.string().min(1),
-});
-
-const HeartbeatPayloadSchema = z
-  .object({
-    message: z.string().optional(),
-  })
-  .default({});
-
-const CronWorkerDispatchPayloadSchema = WorkerTaskSpecSchema.extend({
-  taskId: z.string().min(1).optional(),
-  instructions: z.string().min(1).optional(),
-});
-
-export interface DaemonTelegramOptions extends TelegramAdapterConfig {
-  defaultChatId?: string;
-  fetchImpl?: typeof fetch;
-  apiBaseUrl?: string;
-}
-
-export interface FeishuTargetContext {
-  receiveId: string;
-  replyToMessageId?: string;
-  rootId?: string;
-  threadId?: string;
-  chatType?: string;
-}
-
-export interface DaemonFeishuOptions extends FeishuAdapterConfig {
-  defaultReceiveId?: string;
-  receiveIdType?: FeishuReceiveIdType;
-  fetchImpl?: typeof fetch;
-  apiBaseUrl?: string;
-  outboundImages?: boolean;
-  dialogueCardMode?: boolean;
-  replyInThreadMode?: FeishuReplyInThreadMode;
-  wsClientFactory?: FeishuWsClientFactory;
-}
-
-export interface DaemonOptions {
-  dataDir?: string;
-  dbPath?: string;
-  l0Dir?: string;
-  socketPath?: string;
-  repoRoot?: string;
-  routerSessionDir?: string;
-  workerSessionDir?: string;
-  webhookHost?: string;
-  webhookPort?: number;
-  webhookSecret?: string;
-  enableDreamScheduler?: boolean;
-  alwaysSurfaceDreamCard?: boolean;
-  enableCronScheduler?: boolean;
-  enableWorkerCompletionCallback?: boolean;
-  workerCompletionCoalesceMs?: number;
-  routerBackend?: RouterModelBackend;
-  startImAdapters?: boolean;
-  cronPollIntervalMs?: number;
-  popupRunner?: PopupRunner;
-  dreamGenerator?: DreamPatchGenerator;
-  calmGuard?: CalmGuard;
-  attentionRouter?: AttentionRouter;
-  commandCenterAdapter?: CommandCenterAdapter | null;
-  telegram?: DaemonTelegramOptions;
-  feishu?: DaemonFeishuOptions;
-  onCard?: (card: LayeredCard) => void;
-  logger?: (message: string) => void;
-}
-
-export interface DaemonRuntime {
-  memory: MemoryStore;
-  supervisor: TaskSupervisor;
-  router: ThinRouter;
-  routerPool: RouterSessionPool;
-  attentionRouter: AttentionRouter;
-  commandCenter: CommandCenterManager;
-  dreamScheduler: DreamScheduler;
-  cronScheduler: CronScheduler;
-  reminderService: ReminderService;
-  webhookServer: SednaWebhookServer | null;
-  webhookAddress: { host: string; port: number } | null;
-  telegram: TelegramAdapter | null;
-  feishu: FeishuAdapter | null;
-  socketClient: SocketBusClient;
-  startupCatchUpPromise?: Promise<DreamRunRecord | null>;
-  recovery: { recoveredBlockedCount: number; markedInterruptedCount: number };
-  handleInboundMessage: (
-    message: ChannelInboundMessage,
-    reply: (card: LayeredCard) => Promise<void>,
-    meta?: { feishuReceiveId?: string; feishuTarget?: FeishuTargetContext },
-  ) => Promise<void>;
-  stop: () => Promise<void>;
-}
-
-const SUPPRESSED_IM_MEMORY_TITLES: ReadonlySet<string> = new Set([
-  "Memory Provenance",
-  "Worker Receipt Provenance",
-  "已记录",
-]);
-
-function isSuppressedImMemoryCard(card: LayeredCard): boolean {
-  return card.kind === "memory" && SUPPRESSED_IM_MEMORY_TITLES.has(card.title);
-}
-
-function isNeedInputDecisionCard(card: LayeredCard): boolean {
-  return (
-    Boolean(card.taskId) &&
-    ((card.kind === "memory" && card.title === "Auto-Answered Worker Input") ||
-      (card.kind === "task" && card.title === "Task Blocked (need_input)"))
-  );
-}
-
-function parsePort(raw: string | undefined, fallback: number): number {
-  if (raw === undefined || raw.trim() === "") {
-    return fallback;
-  }
-  const parsed = Number(raw);
-  if (!Number.isInteger(parsed) || parsed < 0 || parsed > 65535) {
-    return fallback;
-  }
-  return parsed;
-}
-
-function parseCsvList(raw: string | undefined): string[] | undefined {
-  if (!raw) {
-    return undefined;
-  }
-  const items = raw
-    .split(",")
-    .map((entry) => entry.trim())
-    .filter((entry) => entry.length > 0);
-  return items.length > 0 ? items : undefined;
-}
-
-function extractChatId(message: ChannelInboundMessage): string | undefined {
-  const chatId = message.metadata?.chatId;
-  return typeof chatId === "string" && chatId.length > 0 ? chatId : undefined;
-}
-
-function extractInboundImages(message: ChannelInboundMessage): RouterImageAttachment[] {
-  const raw = message.metadata?.images;
-  if (!Array.isArray(raw)) {
-    return [];
-  }
-  const images: RouterImageAttachment[] = [];
-  for (const item of raw) {
-    if (typeof item !== "object" || item === null || Array.isArray(item)) {
-      continue;
-    }
-    const candidate = item as Record<string, unknown>;
-    if (
-      typeof candidate.mimeType !== "string" ||
-      candidate.mimeType.length === 0 ||
-      typeof candidate.data !== "string" ||
-      candidate.data.length === 0
-    ) {
-      continue;
-    }
-    images.push({
-      mimeType: candidate.mimeType,
-      data: candidate.data,
-      ...(typeof candidate.localPath === "string" ? { localPath: candidate.localPath } : {}),
-      ...(typeof candidate.name === "string" ? { name: candidate.name } : {}),
-    });
-  }
-  return images;
-}
-
-function extractFeishuChatId(message: ChannelInboundMessage): string | undefined {
-  const metadataChatId = extractChatId(message);
-  if (metadataChatId) {
-    return metadataChatId;
-  }
-  if (typeof message.sessionId === "string" && message.sessionId.length > 0) {
-    const stripped = message.sessionId.startsWith("feishu:")
-      ? message.sessionId.slice("feishu:".length)
-      : message.sessionId;
-    return stripped.length > 0 ? stripped : undefined;
-  }
-  return undefined;
-}
-
-function parseJsonPayload(raw: string): unknown {
-  const trimmed = raw.trim();
-  if (!trimmed) {
-    return {};
-  }
-  return JSON.parse(trimmed);
-}
-
-function resolveTelegramOptions(
-  explicit: DaemonTelegramOptions | undefined,
-): DaemonTelegramOptions | null {
-  if (explicit) {
-    return explicit;
-  }
-  const botToken = process.env.TELEGRAM_BOT_TOKEN?.trim();
-  if (!botToken) {
-    return null;
-  }
-  const allowedChatIds = parseCsvList(process.env.TELEGRAM_ALLOWED_CHAT_IDS);
-  const pollingIntervalRaw = process.env.TELEGRAM_POLLING_INTERVAL_MS?.trim();
-  const pollingIntervalMs =
-    pollingIntervalRaw && /^\d+$/.test(pollingIntervalRaw)
-      ? Number.parseInt(pollingIntervalRaw, 10)
-      : undefined;
-  const defaultChatId =
-    process.env.TELEGRAM_CHAT_ID?.trim() ||
-    process.env.TELEGRAM_DEFAULT_CHAT_ID?.trim() ||
-    allowedChatIds?.[0];
-
-  return {
-    botToken,
-    ...(allowedChatIds ? { allowedChatIds } : {}),
-    ...(pollingIntervalMs && pollingIntervalMs > 0 ? { pollingIntervalMs } : {}),
-    ...(defaultChatId ? { defaultChatId } : {}),
-  };
-}
-
-function resolveFeishuOptions(
-  explicit: DaemonFeishuOptions | undefined,
-): DaemonFeishuOptions | null {
-  if (explicit) {
-    return explicit;
-  }
-  const appId = process.env.FEISHU_APP_ID?.trim();
-  const appSecret = process.env.FEISHU_APP_SECRET?.trim();
-  if (!appId || !appSecret) {
-    return null;
-  }
-  const verificationToken = process.env.FEISHU_VERIFICATION_TOKEN?.trim();
-  const encryptKey = process.env.FEISHU_ENCRYPT_KEY?.trim();
-  const webhookPath = process.env.FEISHU_WEBHOOK_PATH?.trim();
-  const defaultReceiveId =
-    process.env.FEISHU_RECEIVE_ID?.trim() || process.env.FEISHU_DEFAULT_RECEIVE_ID?.trim();
-  const receiveIdTypeRaw = process.env.FEISHU_RECEIVE_ID_TYPE?.trim();
-  const receiveIdType: FeishuReceiveIdType | undefined =
-    receiveIdTypeRaw === "chat_id" || receiveIdTypeRaw === "open_id" ? receiveIdTypeRaw : undefined;
-  const connectionModeRaw = process.env.FEISHU_CONNECTION_MODE?.trim();
-  const connectionMode: FeishuConnectionMode =
-    connectionModeRaw === "webhook" ? "webhook" : "websocket";
-  const outboundImages =
-    process.env.PA_FEISHU_OUTBOUND_IMAGES !== undefined
-      ? process.env.PA_FEISHU_OUTBOUND_IMAGES !== "0"
-      : undefined;
-  const replyInThreadRaw = process.env.PA_FEISHU_REPLY_IN_THREAD?.trim().toLowerCase();
-  const replyInThreadMode: FeishuReplyInThreadMode | undefined =
-    replyInThreadRaw === "always" || replyInThreadRaw === "off" || replyInThreadRaw === "auto"
-      ? replyInThreadRaw
-      : undefined;
-
-  return {
-    appId,
-    appSecret,
-    connectionMode,
-    ...(verificationToken ? { verificationToken } : {}),
-    ...(encryptKey ? { encryptKey } : {}),
-    ...(webhookPath ? { webhookPath } : {}),
-    ...(defaultReceiveId ? { defaultReceiveId } : {}),
-    ...(receiveIdType ? { receiveIdType } : {}),
-    ...(outboundImages !== undefined ? { outboundImages } : {}),
-    ...(replyInThreadMode ? { replyInThreadMode } : {}),
-  };
 }
 
 export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<DaemonRuntime> {
@@ -674,37 +293,6 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
       log(`feishu hydrated lastReceiveId from ${FEISHU_LAST_TARGET_FILENAME}`);
     }
   }
-
-  type ReplyTarget = (card: LayeredCard) => Promise<void>;
-  interface WaveDispatchedInfo {
-    waveId: string;
-    goal?: string;
-    wakeMode: WaveWakeMode;
-    taskIds: string[];
-    specs: WorkerTaskSpec[];
-    epoch?: number;
-  }
-  interface WaveCompletionMeta {
-    waveId: string;
-    goal?: string;
-    status?: WaveStatus;
-  }
-  interface WorkerCompletionOptions {
-    consumedTaskIds?: string[];
-    waveMeta?: WaveCompletionMeta;
-    expectedEpoch?: number;
-  }
-  type HerdrRoleMeta = {
-    herdrAgent?: HerdrAgentKind;
-    herdrOverflowFrom?: HerdrAgentKind;
-    herdrOverflowReason?: HerdrOverflowReason;
-  };
-  type WorkerCompletionUpdateWithWave = WorkerCompletionUpdate & {
-    waveIndex?: number;
-    worktree?: ReceiptWorktreeSummary;
-    telemetry?: TelemetrySummary;
-    images?: CardImage[];
-  } & HerdrRoleMeta;
   const enrichHerdrEvent = <T extends { taskId: string; workerKind: string } & HerdrRoleMeta>(
     event: T,
     taskRecord?: HerdrRoleMeta,
@@ -731,22 +319,6 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
         ? { herdrOverflowReason: taskRecord.herdrOverflowReason }
         : {}),
     };
-  };
-  type ThinRouterOptionsWithWave = ConstructorParameters<typeof ThinRouter>[0] & {
-    onWaveDispatched?: (info: WaveDispatchedInfo) => void;
-    onTaskDispatched?: (
-      record: Parameters<
-        NonNullable<ConstructorParameters<typeof ThinRouter>[0]["onTaskDispatched"]>
-      >[0],
-      spec: WorkerTaskSpec,
-      epoch?: number | { epoch?: number },
-    ) => void;
-  };
-  type ThinRouterWithWaveCompletion = {
-    handleWorkerCompletion: (
-      updates: WorkerCompletionUpdate[],
-      options?: WorkerCompletionOptions,
-    ) => Promise<Awaited<ReturnType<ThinRouter["handleWorkerCompletion"]>> | null>;
   };
 
   const getRouterEpoch = (routerInstance: unknown): number | undefined => {
@@ -822,12 +394,6 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
       body: `${card.body}\n\n所属批次：${waveId}`,
     };
   };
-
-  interface InboundContext {
-    reply: ReplyTarget;
-    feishuTarget?: FeishuTargetContext;
-    boundTaskIds: Set<string>;
-  }
   const activeInboundContextBySession = new Map<string, InboundContext>();
 
   const telegramHasDefaultTarget = Boolean(telegramOpts?.defaultChatId);
@@ -995,7 +561,7 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
 
   const cronScheduler = new CronScheduler({
     dbPath: cronDbPath,
-    onTrigger: executeCronJob,
+    onTrigger: (job) => executeCronJob(job),
     pollIntervalMs: options.cronPollIntervalMs,
   });
 
@@ -1067,145 +633,47 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
     return p;
   };
 
+  const routerFactoryContext: RouterFactoryContext = {
+    taskReplyTargets,
+    taskFeishuTargets,
+    taskEpochs,
+    taskSessionKeys,
+    waveReplyTargets,
+    waveFeishuTargets,
+    waveEpochs,
+    waveSessionKeys,
+    waveUpdates,
+    waveTaskIdHistory,
+    settledWaveIds,
+    dispatchedSpecs,
+    activeNeedInputTaskIds,
+    recordWaveTaskHistory,
+    options,
+    log,
+    memory,
+    supervisor,
+    reminderService,
+    calmGuard,
+    dailyBudgetUsd,
+    maxToolCallsPerTurn,
+    progressTracker,
+    activeInboundContextBySession,
+    activeRouters,
+    broadcastToIm,
+    withBatchHint,
+    getRouterEpoch,
+    get dreamScheduler() {
+      return dreamScheduler;
+    },
+    get suppressingPooledDreamCards() {
+      return suppressingPooledDreamCards;
+    },
+  };
   const createRouterForSession = (
     sessionKey: string,
     sessionDir?: string,
     meta?: RouterCreateMeta,
-  ): ThinRouter => {
-    const ephemeral = meta?.ephemeral ?? isEphemeralSessionKey(sessionKey);
-    const persistSession = meta?.persistSession ?? !ephemeral;
-    const epochRef: { router?: ThinRouter } = {};
-    const routerOptions: ThinRouterOptionsWithWave = {
-      memory,
-      supervisor,
-      reminders: reminderService,
-      ...(options.routerBackend ? { backend: options.routerBackend } : {}),
-      ...(sessionDir !== undefined ? { sessionDir } : {}),
-      persistSession,
-      calmGuard,
-      ...(dailyBudgetUsd !== undefined ? { dailyBudgetUsd } : {}),
-      maxToolCallsPerTurn,
-      alwaysSurfaceDreamCard: options.alwaysSurfaceDreamCard ?? false,
-      channel: "daemon",
-      ...(!ephemeral
-        ? {
-            onActivity: () => {
-              dreamScheduler?.recordUserActivity();
-            },
-          }
-        : {}),
-      onWaveDispatched: (info) => {
-        waveSessionKeys.set(info.waveId, sessionKey);
-        const epoch = info.epoch ?? getRouterEpoch(epochRef.router);
-        if (epoch !== undefined) {
-          waveEpochs.set(info.waveId, epoch);
-        }
-        progressTracker?.registerWave(info.waveId, {
-          ...(info.goal ? { goal: info.goal } : {}),
-          taskIds: info.taskIds,
-          wakeMode: info.wakeMode,
-        });
-        for (const taskId of info.taskIds) {
-          recordWaveTaskHistory(info.waveId, taskId);
-          taskSessionKeys.set(taskId, sessionKey);
-          if (epoch !== undefined) {
-            taskEpochs.set(taskId, epoch);
-          }
-        }
-        const activeCtx = activeInboundContextBySession.get(sessionKey);
-        if (activeCtx) {
-          if (!settledWaveIds.has(info.waveId)) {
-            waveReplyTargets.set(info.waveId, activeCtx.reply);
-            if (activeCtx.feishuTarget) {
-              waveFeishuTargets.set(info.waveId, activeCtx.feishuTarget);
-            }
-          }
-          for (const taskId of info.taskIds) {
-            activeCtx.boundTaskIds.add(taskId);
-            taskReplyTargets.set(taskId, activeCtx.reply);
-            if (activeCtx.feishuTarget) {
-              taskFeishuTargets.set(taskId, activeCtx.feishuTarget);
-            }
-          }
-        }
-      },
-      onTaskDispatched: (record, spec, epochOrMeta) => {
-        dispatchedSpecs.set(record.taskId, spec);
-        taskSessionKeys.set(record.taskId, sessionKey);
-        const callbackEpoch = typeof epochOrMeta === "number" ? epochOrMeta : epochOrMeta?.epoch;
-        const epoch =
-          callbackEpoch ?? (record as { epoch?: number }).epoch ?? getRouterEpoch(epochRef.router);
-        if (epoch !== undefined) {
-          taskEpochs.set(record.taskId, epoch);
-        }
-        const waveId = spec.waveId ?? record.waveId;
-        if (waveId) {
-          waveSessionKeys.set(waveId, sessionKey);
-          if (epoch !== undefined && !waveEpochs.has(waveId)) {
-            waveEpochs.set(waveId, epoch);
-          }
-          const waveRecord = supervisor.getWave(waveId);
-          progressTracker?.registerWave(waveId, {
-            ...(waveRecord?.goal ? { goal: waveRecord.goal } : { goal: spec.goal }),
-            taskIds: waveRecord?.taskIds ?? [record.taskId],
-            ...(spec.wakeMode || waveRecord?.wakeMode
-              ? { wakeMode: spec.wakeMode ?? waveRecord?.wakeMode }
-              : {}),
-          });
-          recordWaveTaskHistory(waveId, record.taskId);
-        }
-        const activeCtx = activeInboundContextBySession.get(sessionKey);
-        if (activeCtx) {
-          activeCtx.boundTaskIds.add(record.taskId);
-          taskReplyTargets.set(record.taskId, activeCtx.reply);
-          if (activeCtx.feishuTarget) {
-            taskFeishuTargets.set(record.taskId, activeCtx.feishuTarget);
-          }
-          if (waveId && !settledWaveIds.has(waveId)) {
-            waveReplyTargets.set(waveId, activeCtx.reply);
-            if (activeCtx.feishuTarget) {
-              waveFeishuTargets.set(waveId, activeCtx.feishuTarget);
-            }
-          }
-        }
-      },
-      onCard: (card) => {
-        if (suppressingPooledDreamCards && card.kind === "memory") {
-          return;
-        }
-        options.onCard?.(card);
-        if (
-          card.taskId &&
-          activeNeedInputTaskIds.has(card.taskId) &&
-          isNeedInputDecisionCard(card)
-        ) {
-          const isAutoAnswer =
-            card.kind === "memory" && card.title === "Auto-Answered Worker Input";
-          const ownerRouter = epochRef.router;
-          if (
-            !isAutoAnswer ||
-            !ownerRouter ||
-            ownerRouter.calm.shouldSurfaceBackgroundEvent({ kind: "need_input_auto" }).surface
-          ) {
-            const waveId = supervisor.getTask(card.taskId)?.waveId;
-            const targetReply =
-              taskReplyTargets.get(card.taskId) ??
-              (waveId ? waveReplyTargets.get(waveId) : undefined) ??
-              broadcastToIm;
-            void targetReply(withBatchHint(card, waveId)).catch((err) => {
-              log(
-                `need_input card send error: ${err instanceof Error ? err.message : String(err)}`,
-              );
-            });
-          }
-        }
-      },
-    };
-    const instance = new ThinRouter(routerOptions);
-    epochRef.router = instance;
-    activeRouters.add(instance);
-    return instance;
-  };
+  ): ThinRouter => createDaemonRouter(routerFactoryContext, sessionKey, sessionDir, meta);
 
   const routerPool = new RouterSessionPool({
     createRouter: createRouterForSession,
@@ -1412,157 +880,84 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
     },
   });
 
-  async function executeCronJob(job: CronJob): Promise<void> {
-    if (job.actionKind === "popup_reminder") {
-      reminderService.triggerReminderJob(job);
-      return;
-    }
+  const ctx: DaemonContext = {
+    taskReplyTargets,
+    taskFeishuTargets,
+    taskEpochs,
+    taskSessionKeys,
+    waveReplyTargets,
+    waveFeishuTargets,
+    waveEpochs,
+    waveSessionKeys,
+    waveUpdates,
+    waveTaskIdHistory,
+    settledWaveIds,
+    dispatchedSpecs,
+    activeNeedInputTaskIds,
+    recordWaveTaskHistory,
+    options,
+    log,
+    memory,
+    supervisor,
+    reminderService,
+    calmGuard,
+    dailyBudgetUsd,
+    maxToolCallsPerTurn,
+    progressTracker,
+    activeInboundContextBySession,
+    activeRouters,
+    broadcastToIm,
+    withBatchHint,
+    getRouterEpoch,
+    dataDir,
+    repoRoot,
+    tern,
+    dreamGenerator,
+    recovered,
+    telegram,
+    feishu,
+    feishuOpts,
+    attentionRouter,
+    commandCenter,
+    cronScheduler,
+    router,
+    routerPool,
+    messageSessionAliases,
+    missionListeners,
+    emitMissionEvent,
+    scheduleCommandCenterRefresh,
+    recordMessageSessionAlias,
+    notifyAllRoutersDreamCompleted,
+    getRouterForTask,
+    runOnSessionQueue,
+    broadcastCard,
+    shouldSuppressExitCardOnIm,
+    canRunWorkerCompletionCallback,
+    deliverWorkerCompletionBatch,
+    enqueueExitCompletion,
+    enrichHerdrEvent,
+    markWaveSettled,
+    storeWaveUpdate,
+    get dreamScheduler() {
+      return dreamScheduler;
+    },
+    get suppressingPooledDreamCards() {
+      return suppressingPooledDreamCards;
+    },
+    get lastPersistedFeishuReceiveId() {
+      return lastPersistedFeishuReceiveId;
+    },
+    set lastPersistedFeishuReceiveId(value) {
+      lastPersistedFeishuReceiveId = value;
+    },
+    get webhookAddress() {
+      return webhookAddress;
+    },
+  };
 
-    const rawPayload = parseJsonPayload(job.payloadJson);
-
-    if (job.actionKind === "heartbeat") {
-      const payload = HeartbeatPayloadSchema.parse(rawPayload);
-      const heartbeatFilePath = path.join(dataDir, "HEARTBEAT.md");
-      if (hasConfiguredLlmKey()) {
-        const hbRunner = new HeartbeatRunner({
-          heartbeatFilePath,
-          minIntervalMs: 0,
-          evaluate: async (checklist) => {
-            const prompt = [
-              "Run this proactive HEARTBEAT checklist quietly.",
-              "If nothing needs the user's attention right now, respond with exactly: HEARTBEAT_OK",
-              "Otherwise summarize only actionable items concisely in Chinese.",
-              "",
-              checklist,
-            ].join("\n");
-            const res = await routerPool.runOnSessionQueue("system:heartbeat", (r) =>
-              r.handleMessage(prompt),
-            );
-            return res.reply;
-          },
-        });
-        const hbResult = await hbRunner.run().catch(() => null);
-        if (hbResult?.status === "ok_silent") {
-          return;
-        }
-        if (hbResult?.status === "alert") {
-          options.onCard?.(hbResult.card);
-          await broadcastToIm(hbResult.card);
-          return;
-        }
-      }
-
-      const tasks = supervisor.listTasks();
-      const activeCount = tasks.filter(
-        (t) => t.status === "running" || t.status === "blocked" || t.status === "queued",
-      ).length;
-      const hasBlocked = tasks.some((t) => t.status === "blocked");
-      const hasFailed = tasks.some((t) => t.status === "failed");
-      const heartbeatStatus = hasBlocked ? "blocked" : hasFailed ? "failed" : "ok";
-      const lines = [
-        `Job: ${job.name}`,
-        `Timestamp: ${new Date().toISOString()}`,
-        `ActiveTasks: ${activeCount}`,
-      ];
-      if (payload.message) {
-        lines.push(`Message: ${payload.message}`);
-      }
-      const heartbeatCard = makeSystemCard("Daemon Heartbeat", lines.join("\n"));
-      options.onCard?.(heartbeatCard);
-      const decision = router.calm.shouldSurfaceBackgroundEvent({
-        kind: "heartbeat",
-        status: heartbeatStatus,
-      });
-      if (decision.surface) {
-        await broadcastToIm(heartbeatCard);
-      }
-      return;
-    }
-
-    if (job.actionKind === "router_prompt") {
-      const payload = RouterPromptPayloadSchema.parse(rawPayload);
-      if (!hasConfiguredLlmKey()) {
-        const skippedCard = makeSystemCard(
-          `Cron Skipped (${job.name})`,
-          `No LLM API key configured for router_prompt: "${payload.prompt}"`,
-        );
-        options.onCard?.(skippedCard);
-        const decision = router.calm.shouldSurfaceBackgroundEvent({
-          kind: "cron",
-          status: "skipped",
-        });
-        if (decision.surface) {
-          await broadcastToIm(skippedCard);
-        }
-        return;
-      }
-      const cronSessionKey = `system:cron:${job.id}`;
-      const result = await runOnSessionQueue(cronSessionKey, null, (sessionRouter) => {
-        sessionRouter.refreshMemorySnapshotIfIdle();
-        return sessionRouter.handleMessage(payload.prompt);
-      });
-      const hasAttentionCard = result.cards.some(
-        (card) => card.status === "failed" || card.status === "blocked",
-      );
-      const decision = router.calm.shouldSurfaceBackgroundEvent({
-        kind: "cron",
-        status: hasAttentionCard ? "failed" : "completed",
-      });
-      if (decision.surface) {
-        for (const card of result.cards) {
-          await broadcastToIm(card);
-        }
-      }
-      return;
-    }
-
-    const parsedSpec = CronWorkerDispatchPayloadSchema.parse(rawPayload);
-    const taskId = parsedSpec.taskId ?? `${parsedSpec.workerKind}-${randomUUID().slice(0, 8)}`;
-    const spec: WorkerTaskSpec = {
-      ...parsedSpec,
-      taskId,
-      instructions: parsedSpec.instructions ?? parsedSpec.goal,
-      cwd: parsedSpec.cwd ?? process.cwd(),
-    };
-    let record: Awaited<ReturnType<typeof router.dispatchTask>>;
-    try {
-      record = await router.dispatchTask(spec);
-    } catch (err) {
-      const blockedCard = makeSystemCard(
-        `Cron Worker Dispatch Blocked (${job.name})`,
-        err instanceof Error ? err.message : String(err),
-      );
-      options.onCard?.(blockedCard);
-      const decision = router.calm.shouldSurfaceBackgroundEvent({
-        kind: "cron",
-        status: "blocked",
-        error: err instanceof Error ? err.message : String(err),
-      });
-      if (decision.surface) {
-        await broadcastToIm(blockedCard);
-      }
-      return;
-    }
-    dispatchedSpecs.set(record.taskId, { ...spec, taskId: record.taskId });
-    const dispatchedCard = LayeredCardSchema.parse({
-      id: randomUUID(),
-      kind: "task",
-      title: `Cron Worker Dispatched (${job.name})`,
-      body: `Dispatched ${record.taskId} [${record.workerKind}]: ${record.goal}`,
-      taskId: record.taskId,
-      status: record.status,
-      provenance: [],
-      createdAt: new Date().toISOString(),
-    });
-    options.onCard?.(dispatchedCard);
-    const decision = router.calm.shouldSurfaceBackgroundEvent({
-      kind: "cron",
-      status: record.status,
-    });
-    if (decision.surface) {
-      await broadcastToIm(dispatchedCard);
-    }
-  }
+  const executeCronJob = (
+    job: CronJob,
+  ): Promise<void> => executeDaemonCronJob(ctx, job);
 
   if (options.enableCronScheduler) {
     cronScheduler.start(options.cronPollIntervalMs);
@@ -1579,1024 +974,11 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
     }
   }
 
-  async function handleInboundMessage(
+  const handleInboundMessage = (
     message: ChannelInboundMessage,
     reply: (card: LayeredCard) => Promise<void>,
     meta?: { feishuReceiveId?: string; feishuTarget?: FeishuTargetContext },
-  ): Promise<void> {
-    dreamScheduler.recordUserActivity();
-    const line = message.text.trim();
-    const images = extractInboundImages(message);
-    if (!line && images.length === 0) {
-      return;
-    }
-
-    const feishuReceiveId =
-      meta?.feishuTarget?.receiveId ??
-      meta?.feishuReceiveId ??
-      (message.channel === "feishu"
-        ? feishuOpts?.receiveIdType === "open_id" && message.senderId !== "unknown"
-          ? message.senderId
-          : (extractFeishuChatId(message) ??
-            (message.senderId !== "unknown" ? message.senderId : undefined))
-        : undefined);
-    const metaMessageId =
-      typeof message.metadata?.messageId === "string" && message.metadata.messageId.length > 0
-        ? message.metadata.messageId
-        : undefined;
-    const metaRootId =
-      meta?.feishuTarget?.rootId ??
-      (typeof message.metadata?.rootId === "string" && message.metadata.rootId.length > 0
-        ? message.metadata.rootId
-        : undefined);
-    const metaThreadId =
-      meta?.feishuTarget?.threadId ??
-      (typeof message.metadata?.threadId === "string" && message.metadata.threadId.length > 0
-        ? message.metadata.threadId
-        : undefined);
-    const metaChatType =
-      typeof message.metadata?.chatType === "string" && message.metadata.chatType.length > 0
-        ? message.metadata.chatType
-        : undefined;
-    const feishuTarget: FeishuTargetContext | undefined =
-      meta?.feishuTarget ??
-      (feishuReceiveId
-        ? {
-            receiveId: feishuReceiveId,
-            ...(metaMessageId ? { replyToMessageId: metaMessageId } : {}),
-            ...(metaRootId ? { rootId: metaRootId } : {}),
-            ...(metaThreadId ? { threadId: metaThreadId } : {}),
-            ...(metaChatType ? { chatType: metaChatType } : {}),
-          }
-        : undefined);
-    const resolvedFeishuTargetId = feishuTarget?.receiveId ?? feishuReceiveId;
-    if (
-      message.channel === "feishu" &&
-      resolvedFeishuTargetId &&
-      resolvedFeishuTargetId !== lastPersistedFeishuReceiveId
-    ) {
-      lastPersistedFeishuReceiveId = resolvedFeishuTargetId;
-      saveFeishuLastTarget(dataDir, resolvedFeishuTargetId);
-      feishu?.setLastReceiveId(resolvedFeishuTargetId);
-    }
-
-    let sessionKey: string;
-    if (message.channel === "feishu" && metaRootId && messageSessionAliases.has(metaRootId)) {
-      sessionKey = messageSessionAliases.get(metaRootId) ?? DEFAULT_SESSION_KEY;
-      if (metaThreadId) {
-        recordMessageSessionAlias(metaThreadId, sessionKey);
-      }
-    } else if (
-      message.channel === "feishu" &&
-      metaThreadId &&
-      messageSessionAliases.has(metaThreadId)
-    ) {
-      sessionKey = messageSessionAliases.get(metaThreadId) ?? DEFAULT_SESSION_KEY;
-    } else {
-      sessionKey = resolveThreadSessionKey({
-        channel: message.channel,
-        feishuReceiveId: resolvedFeishuTargetId,
-        threadId: metaThreadId,
-        rootId: metaRootId,
-      });
-    }
-    if (message.channel === "feishu") {
-      if (metaMessageId) {
-        recordMessageSessionAlias(metaMessageId, sessionKey);
-      }
-      if (metaThreadId) {
-        recordMessageSessionAlias(metaThreadId, sessionKey);
-      }
-    }
-
-    const sendReply = async (card: LayeredCard): Promise<void> => {
-      options.onCard?.(card);
-      await reply(card);
-    };
-
-    if (line.startsWith("/approve ") || line.startsWith("/deny ")) {
-      const isApprove = line.startsWith("/approve ");
-      const taskId = parseAgentRef(line.slice(isApprove ? "/approve ".length : "/deny ".length));
-      if (!taskId) {
-        await sendReply(
-          makeSystemCard("Usage", isApprove ? "/approve <taskId>" : "/deny <taskId>"),
-        );
-        return;
-      }
-      try {
-        supervisor.resumeTask(taskId, { approved: isApprove });
-        if (!isApprove) {
-          recordEvalFeedbackSafe(
-            memory,
-            {
-              category: "worker_first_pass",
-              signalType: "approval_denied",
-              sourceSessionId: sessionKey,
-              input: `Denied blocked task ${taskId}`,
-            },
-            log,
-          );
-        }
-        await sendReply(
-          LayeredCardSchema.parse({
-            id: randomUUID(),
-            kind: "task",
-            title: isApprove ? "Task Approved" : "Task Denied",
-            body: `${isApprove ? "Approved" : "Denied"} blocked task ${taskId}.`,
-            taskId,
-            status: "running",
-            provenance: [],
-            createdAt: new Date().toISOString(),
-          }),
-        );
-      } catch (err) {
-        await sendReply(
-          makeSystemCard(
-            isApprove ? "Approve Failed" : "Deny Failed",
-            err instanceof Error ? err.message : String(err),
-          ),
-        );
-      }
-      return;
-    }
-
-    if (line === "/resume" || line.startsWith("/resume ")) {
-      const rest = line.slice("/resume".length).trim();
-      const match = /^(\S+)(?:\s+([\s\S]+))?$/.exec(rest);
-      const taskId = parseAgentRef(match?.[1] ?? "");
-      const answer = match?.[2]?.trim() ?? "";
-      if (!taskId) {
-        await sendReply(makeSystemCard("Usage", "/resume <taskId> [answer...]"));
-        return;
-      }
-      try {
-        if (answer.length > 0) {
-          supervisor.resumeTask(taskId, { answer });
-        } else {
-          supervisor.resumeTask(taskId);
-        }
-        await sendReply(
-          LayeredCardSchema.parse({
-            id: randomUUID(),
-            kind: "task",
-            title: "Task Resumed",
-            body:
-              answer.length > 0
-                ? `Resumed blocked task ${taskId} with answer: ${answer}`
-                : `Resumed blocked task ${taskId}.`,
-            taskId,
-            status: "running",
-            provenance: [],
-            createdAt: new Date().toISOString(),
-          }),
-        );
-      } catch (err) {
-        await sendReply(
-          makeSystemCard("Resume Failed", err instanceof Error ? err.message : String(err)),
-        );
-      }
-      return;
-    }
-
-    if (line === "/msg" || line.startsWith("/msg ")) {
-      const rest = line.slice("/msg".length).trim();
-      const match = /^(\S+)\s+([\s\S]+)$/.exec(rest);
-      const taskId = parseAgentRef(match?.[1] ?? "");
-      const text = match?.[2]?.trim() ?? "";
-      if (!taskId || !text) {
-        await sendReply(makeSystemCard("Usage", "/msg <taskId> <text>"));
-        return;
-      }
-      try {
-        await supervisor.sendMessage(taskId, text, "steer");
-        const taskStatus = supervisor.getTask(taskId)?.status;
-        await sendReply(
-          LayeredCardSchema.parse({
-            id: randomUUID(),
-            kind: "task",
-            title: "Message Sent to Worker",
-            body: `Sent steer message to ${taskId}: ${text}`,
-            taskId,
-            ...(taskStatus ? { status: taskStatus } : {}),
-            provenance: [],
-            createdAt: new Date().toISOString(),
-          }),
-        );
-      } catch (err) {
-        await sendReply(
-          makeSystemCard("Message Failed", err instanceof Error ? err.message : String(err)),
-        );
-      }
-      return;
-    }
-
-    if (line === "/inspect" || line.startsWith("/inspect ")) {
-      const taskId = parseAgentRef(line.slice("/inspect".length));
-      if (!taskId) {
-        await sendReply(makeSystemCard("Usage", "/inspect <taskId>"));
-        return;
-      }
-      try {
-        const snapshot = await supervisor.inspectTask(taskId);
-        await sendReply(
-          LayeredCardSchema.parse({
-            id: randomUUID(),
-            kind: "task",
-            title: `Task Snapshot (${snapshot.taskId})`,
-            body: formatInspectBody(snapshot),
-            taskId: snapshot.taskId,
-            status: snapshot.status,
-            provenance: [],
-            createdAt: new Date().toISOString(),
-          }),
-        );
-      } catch (err) {
-        await sendReply(
-          makeSystemCard("Inspect Failed", err instanceof Error ? err.message : String(err)),
-        );
-      }
-      return;
-    }
-
-    if (
-      await handleSharedSlashCommand(line, {
-        memory,
-        supervisor,
-        attentionRouter,
-        dataDir,
-        repoRoot,
-        sendCard: sendReply,
-        getPromptBudgetBody: () =>
-          runOnSessionQueue(sessionKey, null, async (sessionRouter) =>
-            formatPromptBudgetBody(sessionRouter),
-          ),
-        ...(webhookAddress
-          ? { missionUrl: `http://${webhookAddress.host}:${webhookAddress.port}/mission` }
-          : {}),
-        emitMissionEvent,
-        scheduleCommandCenterRefresh,
-        sessionKey,
-        log,
-      })
-    ) {
-      return;
-    }
-
-    if (line === "/new") {
-      await routerPool.resetSession(sessionKey);
-      await sendReply(makeSystemCard("New Session", "Started a fresh persistent Router session."));
-      return;
-    }
-
-    if (line === "/compact") {
-      const compacted = await runOnSessionQueue(sessionKey, null, (sessionRouter) =>
-        sessionRouter.triggerAutoCompaction(),
-      );
-      if (compacted) {
-        await reply(makeSystemCard("Session Compacted", "Triggered Router session compaction."));
-      } else {
-        await sendReply(
-          makeSystemCard("Compaction Skipped", "No active Pi session to compact yet."),
-        );
-      }
-      return;
-    }
-
-    if (line === "/center" || line.startsWith("/center ")) {
-      const arg = line.slice("/center".length).trim().toLowerCase();
-      if (arg === "reset") {
-        commandCenter.reset();
-        await sendReply(
-          makeSystemCard("Command Center Reset", "Cleared saved command-center.json state."),
-        );
-        return;
-      }
-      if (!arg || arg === "refresh") {
-        try {
-          const result = await commandCenter.refreshNow();
-          const status = result.updated
-            ? `updated (${result.messageId ?? "unknown"})`
-            : result.sent
-              ? `sent (${result.messageId ?? "unknown"})`
-              : "preview-only (no live adapter)";
-          await sendReply(
-            LayeredCardSchema.parse({
-              ...result.card,
-              body: `Status: ${status}\n\n${result.card.body}`,
-            }),
-          );
-        } catch (err) {
-          await sendReply(
-            makeSystemCard(
-              "Command Center Error",
-              err instanceof Error ? err.message : String(err),
-            ),
-          );
-        }
-        return;
-      }
-      await sendReply(makeSystemCard("Usage", "/center [refresh|reset]"));
-      return;
-    }
-
-    if (line === "/mode" || line.startsWith("/mode ")) {
-      const arg = line.slice("/mode".length).trim().toLowerCase();
-      if (!arg) {
-        const current = memory.items.getExecutionMode();
-        await sendReply(
-          makeSystemCard(
-            "执行挡位（Execution Mode）",
-            [
-              `当前挡位：**\`${current}\`**`,
-              "",
-              "- `fast`：优先低成本/快速模型（升档阈值 `0.85`）",
-              "- `balanced`：默认均衡挡位（升档阈值 `0.68`）",
-              "- `ultimate`：复杂推理优先前沿模型（升档阈值 `0.25`）",
-              "",
-              "切换命令：`/mode fast`、`/mode balanced` 或 `/mode ultimate`",
-              "注：命中 `local_only_sensitive` 时仍强制本地 MLX 或 Fail-Closed，不受挡位影响。",
-            ].join("\n"),
-          ),
-        );
-        return;
-      }
-      if (arg === "fast" || arg === "balanced" || arg === "ultimate") {
-        const saved = memory.items.setExecutionMode(arg);
-        await sendReply(
-          makeSystemCard(
-            "执行挡位已切换",
-            `已持久化为 **\`${saved}\`**（\`local_only_sensitive\` 隐私红线始终优先）。`,
-          ),
-        );
-        return;
-      }
-      await sendReply(
-        makeSystemCard("用法提示", "支持挡位：`/mode fast`、`/mode balanced`、`/mode ultimate`"),
-      );
-      return;
-    }
-
-    if (line === "/item" || line.startsWith("/item ")) {
-      const arg = line.slice("/item".length).trim();
-      const tokens = arg ? arg.split(/\s+/) : [];
-      const sub = (tokens[0] ?? "list").toLowerCase();
-
-      if (sub === "list") {
-        const items = memory.items.listItems({ limit: 20 });
-        if (items.length === 0) {
-          await sendReply(
-            makeSystemCard(
-              "Project Items（项目空间）",
-              "暂无项目空间。示例：\n`/item new nano-v3 重构记忆层 | 保持 16KB 预算并补齐回归测试`",
-            ),
-          );
-          return;
-        }
-        const rows = items.map(
-          (it) =>
-            `- **\`${it.slug}\`** [${it.status}] · ${it.title}（资料 ${it.materials.length} / 交付 ${it.deliveries.length}）`,
-        );
-        await sendReply(
-          makeSystemCard(
-            "Project Items（项目空间）",
-            `${rows.join("\n")}\n\n查看详情：\`/item show <slug>\``,
-          ),
-        );
-        return;
-      }
-
-      if (sub === "new" && tokens.length >= 3) {
-        const slug = (tokens[1] ?? "").toLowerCase();
-        const rest = arg.replace(/^new\s+\S+\s+/i, "").trim();
-        const [rawTitle, rawGoal] = rest.includes("|") ? rest.split("|", 2) : [rest, rest];
-        const title = (rawTitle ?? "").trim();
-        const goal = (rawGoal ?? "").trim() || title;
-        try {
-          const item = memory.items.upsertItem({ slug, title, goal, status: "in_progress" });
-          await sendReply(
-            makeSystemCard(
-              "已创建项目空间",
-              [
-                `Slug: \`${item.slug}\``,
-                `标题: ${item.title}`,
-                `目标: ${item.goal}`,
-                `状态: \`${item.status}\``,
-              ].join("\n"),
-            ),
-          );
-        } catch (err) {
-          await sendReply(
-            makeSystemCard("创建项目空间失败", err instanceof Error ? err.message : String(err)),
-          );
-        }
-        return;
-      }
-
-      if (sub === "show" && tokens[1]) {
-        const item = memory.items.getItem(tokens[1]);
-        if (!item) {
-          await sendReply(makeSystemCard("未找到项目空间", `不存在 \`${tokens[1]}\`。`));
-          return;
-        }
-        const parts = [
-          `**${item.title}** (\`${item.slug}\` · \`${item.status}\`)`,
-          `目标：${item.goal}`,
-          ...(item.workspacePath ? [`目录：\`${item.workspacePath}\``] : []),
-          "",
-          "**活简报 `context.md`：**",
-          item.contextMd.trim() || "（空）",
-          "",
-          `**参考资料 (${item.materials.length})**：${
-            item.materials
-              .slice(-5)
-              .map((m) => `\`${m.location}\``)
-              .join("、") || "无"
-          }`,
-          `**交付物 (${item.deliveries.length})**：${
-            item.deliveries
-              .slice(-5)
-              .map((d) => `\`${d.location}\``)
-              .join("、") || "无"
-          }`,
-        ];
-        await sendReply(makeSystemCard(`Item · ${item.slug}`, parts.join("\n")));
-        return;
-      }
-
-      if (sub === "context" && tokens.length >= 3) {
-        const slug = tokens[1] ?? "";
-        const note = arg.replace(/^context\s+\S+\s+/i, "").trim();
-        const updated = memory.items.updateContext(slug, note, { append: true });
-        await sendReply(
-          makeSystemCard(
-            updated ? "已追加项目简报" : "未找到项目空间",
-            updated
-              ? `\`${updated.slug}\` 的 \`context.md\` 已更新（当前 ${Buffer.byteLength(updated.contextMd, "utf8")} B / 2,048 B）。`
-              : `不存在 \`${slug}\`。`,
-          ),
-        );
-        return;
-      }
-
-      if (sub === "done" && tokens[1]) {
-        const updated = memory.items.setStatus(tokens[1], "completed");
-        await sendReply(
-          makeSystemCard(
-            updated ? "项目空间已完成" : "未找到项目空间",
-            updated
-              ? `\`${updated.slug}\` 状态已更新为 \`completed\`。`
-              : `不存在 \`${tokens[1]}\`。`,
-          ),
-        );
-        return;
-      }
-
-      await sendReply(
-        makeSystemCard(
-          "Item 用法",
-          [
-            "- `/item list`：列出项目空间",
-            "- `/item new <slug> <标题> | <目标>`：创建项目空间",
-            "- `/item show <slug>`：查看目标、`context.md`、资料与交付物",
-            "- `/item context <slug> <补充说明>`：追加滚动简报",
-            "- `/item done <slug>`：标记完成",
-          ].join("\n"),
-        ),
-      );
-      return;
-    }
-
-    if (line === "/vault" || line.startsWith("/vault ")) {
-      const arg = line.slice("/vault".length).trim().toLowerCase();
-      if (arg === "sync" || arg === "sync browser" || arg === "sync qq") {
-        const lines: string[] = [];
-        if (arg === "sync" || arg === "sync browser") {
-          const summaries = await syncAllBrowserProfiles(memory.vault, {
-            privacyTier: "local_only_sensitive",
-          });
-          if (summaries.length === 0) {
-            lines.push("- **浏览器**: 未发现可同步的 Ego-lite / Sedna Profile");
-          } else {
-            for (const s of summaries) {
-              lines.push(
-                [
-                  `- **${s.profile}**`,
-                  `历史: +${s.historyInserted} / ~${s.historyUpdated} (过滤噪音 ${s.historySkippedNoise}, 拦截 ${s.historySkippedBlocked})`,
-                  `书签: +${s.bookmarksInserted} / 跳过 ${s.bookmarksUnchanged + s.bookmarksSkippedNoise}`,
-                  ...(s.error ? [`⚠️ ${s.error}`] : []),
-                ].join(" | "),
-              );
-            }
-          }
-        }
-        if (arg === "sync qq" || (arg === "sync" && process.env.PA_QQ_SYNC_ENABLED === "1")) {
-          const qqSummary = await syncQqViaSsh(memory.vault, {
-            allowGroups: parseQqAllowlist(process.env.PA_QQ_ALLOW_GROUPS),
-            privacyTier: "local_only_sensitive",
-          });
-          lines.push(
-            [
-              `- **QQ (${qqSummary.host})**`,
-              `拉取 ${qqSummary.fetched} | 新增 +${qqSummary.inserted} | 未变 ${qqSummary.unchanged} | 过滤 ${qqSummary.skippedFiltered}`,
-              `游标 seq: ${qqSummary.fromSeq} → ${qqSummary.toSeq}`,
-              ...(qqSummary.error ? [`⚠️ ${qqSummary.error}`] : []),
-            ].join(" | "),
-          );
-        }
-        await sendReply(
-          makeSystemCard(
-            "Personal Vault 同步完成",
-            `${lines.join("\n")}\n\n隐私级别默认锁定为 \`local_only_sensitive\`（仅本地 FTS5 / 本地 MLX，绝不发送云端）。`,
-          ),
-        );
-        return;
-      }
-
-      const stats = memory.vault.getStats();
-      const sourceLines =
-        stats.bySource.length > 0
-          ? stats.bySource
-              .slice(0, 12)
-              .map(
-                (s) =>
-                  `- \`${s.sourceId}\` (${s.domain} · \`${s.privacyTier}\`): **${s.itemCount}** 条 (${s.bytes} B)`,
-              )
-          : ["- 暂无入库数据。发送 `/vault sync` 可增量同步 Ego-lite / Sedna 浏览器。"];
-      const tierSummary = Object.entries(stats.byPrivacyTier)
-        .map(([k, v]) => `\`${k}\`: ${v}`)
-        .join(", ");
-      await sendReply(
-        makeSystemCard(
-          "Personal Vault 概览",
-          [
-            `总计: **${stats.totalItems}** 条 / **${stats.totalChunks}** 切片 / **${stats.totalEmbeddings}** 量化向量 / **${stats.totalBytes}** B`,
-            ...(tierSummary ? [`隐私分布: ${tierSummary}`] : []),
-            "",
-            ...sourceLines,
-          ].join("\n"),
-        ),
-      );
-      return;
-    }
-
-    if (line === "/forget" || line.startsWith("/forget ")) {
-      const arg = line.slice("/forget".length).trim();
-      if (!arg) {
-        await sendReply(
-          makeSystemCard(
-            "用法提示",
-            "先预览再确认删除：\n- 预览: `/forget <关键词|sourceId|itemId>`\n- 执行: `/forget --confirm <关键词|sourceId|itemId>`",
-          ),
-        );
-        return;
-      }
-      const isConfirm = arg.startsWith("--confirm ");
-      const selector = isConfirm ? arg.slice("--confirm ".length).trim() : arg;
-      if (!selector) {
-        await sendReply(makeSystemCard("用法提示", "请提供要遗忘的关键词、sourceId 或 itemId。"));
-        return;
-      }
-      const res = memory.forget({
-        selector,
-        mode: isConfirm ? "execute" : "dry_run",
-      });
-      const detail = [
-        `目标: \`${selector}\``,
-        `- Vault: **${res.vaultItems}** 条 (${res.vaultChunks} 切片)`,
-        `- L1 叙事/主题/槽位: **${res.l1Narratives}** / **${res.l1Topics}** / **${res.l1Slots}**`,
-        `- L1.5 图谱边/实体: **${res.l1GraphEdges}** / **${res.l1GraphEntities}**`,
-        `- 向量清理: **${res.l1Embeddings}**`,
-        `- L0 提案 / Dream 快照清理: **${res.l0Proposals}** / **${res.dreamSnapshotsScrubbed}**`,
-        `- 防复活黑名单新增: **${res.blockedEntriesAdded}**`,
-      ].join("\n");
-      if (!isConfirm) {
-        await sendReply(
-          makeSystemCard(
-            res.totalAffected > 0 ? "遗忘预览（未删除）" : "未找到匹配记忆",
-            res.totalAffected > 0
-              ? `${detail}\n\n确认永久删除并加入防复活黑名单，请发送：\n\`/forget --confirm ${selector}\``
-              : detail,
-          ),
-        );
-        return;
-      }
-      await sendReply(makeSystemCard("已完成全链路遗忘", detail));
-      return;
-    }
-
-    if (line === "/tasks") {
-      await sendReply(
-        LayeredCardSchema.parse({
-          id: randomUUID(),
-          kind: "task",
-          title: "Supervisor Tasks",
-          body: formatTasksBody(supervisor),
-          provenance: [],
-          createdAt: new Date().toISOString(),
-        }),
-      );
-      return;
-    }
-
-    if (line === "/help") {
-      await sendReply(buildHelpCard());
-      return;
-    }
-
-    if (line === "/doctor") {
-      await sendReply(
-        await buildDoctorCard({
-          memory,
-          supervisor,
-          reminderService,
-          cronScheduler,
-          feishuHealth: feishu ? feishu.getHealth() : null,
-          repoRoot,
-          activeRouterSessions: routerPool.size(),
-        }),
-      );
-      return;
-    }
-
-    if (line === "/tern" || line === "/herdr") {
-      try {
-        const [st, agents] = await Promise.all([
-          tern.status(),
-          tern.checkInstalledAgents(["gemini", "codex", "devin", "pi", "agy"]),
-        ]);
-        const sessions = st.available ? await tern.listSessions().catch(() => []) : [];
-        const pool = supervisor.getHerdrPoolStatus();
-        await sendReply(
-          makeSystemCard(
-            "Tern Status",
-            formatTernStatusBody({ status: st, sessions, agents, pool }),
-          ),
-        );
-      } catch (err) {
-        await sendReply(
-          makeSystemCard("Tern Unavailable", err instanceof Error ? err.message : String(err)),
-        );
-      }
-      return;
-    }
-
-    if (line === "/dream" || line.startsWith("/dream ")) {
-      const arg = line.slice("/dream".length).trim();
-
-      if (arg === "" || arg === "status") {
-        await sendReply(makeSystemCard("Dream Status", formatDreamStatusBody(memory)));
-        return;
-      }
-
-      if (arg === "diff") {
-        await sendReply(makeSystemCard("Dream Diff", formatDreamDiffBody(memory)));
-        return;
-      }
-
-      if (arg === "proposals") {
-        await sendReply(makeSystemCard("Dream L0 Proposals", formatDreamProposalsBody(memory)));
-        return;
-      }
-
-      if (arg === "approve" || arg.startsWith("approve ")) {
-        const id = arg.slice("approve".length).trim();
-        if (!id) {
-          await sendReply(makeSystemCard("Usage", "/dream approve <id>"));
-          return;
-        }
-        try {
-          const approved = memory.approveL0Proposal(id);
-          for (const activeRouter of routerPool.listRouters()) {
-            activeRouter.refreshL0Snapshot();
-          }
-          await sendReply(
-            makeSystemCard(
-              "Dream L0 Proposal Approved",
-              `Approved and applied proposal ${approved.proposal.id} to ${approved.proposal.targetFile} (L0 total ${approved.l0.bytes}/8192 B): ${approved.proposal.proposedAddition}`,
-            ),
-          );
-        } catch (err) {
-          await sendReply(
-            makeSystemCard(
-              "Dream L0 Proposal Approve Failed",
-              err instanceof Error ? err.message : String(err),
-            ),
-          );
-        }
-        return;
-      }
-
-      if (arg === "reject" || arg.startsWith("reject ")) {
-        const id = arg.slice("reject".length).trim();
-        if (!id) {
-          await sendReply(makeSystemCard("Usage", "/dream reject <id>"));
-          return;
-        }
-        const resolved = memory.dream.resolveL0Proposal(id, "rejected");
-        if (resolved) {
-          recordEvalFeedbackSafe(
-            memory,
-            {
-              category: "dream_conflict",
-              signalType: "dream_reject",
-              sourceSessionId: sessionKey,
-              input: `Rejected dream L0 proposal ${resolved.id} (${resolved.targetFile}): ${resolved.proposedAddition}`,
-              antiPattern: resolved.proposedAddition,
-            },
-            log,
-          );
-        }
-        await sendReply(
-          makeSystemCard(
-            resolved ? "Dream L0 Proposal Rejected" : "Dream L0 Proposal Not Found",
-            resolved
-              ? `Rejected proposal ${resolved.id} (${resolved.targetFile}): ${resolved.proposedAddition}`
-              : `No pending L0 proposal found with id "${id}".`,
-          ),
-        );
-        return;
-      }
-
-      if (arg === "rollback") {
-        try {
-          const result = memory.dream.rollback();
-          recordEvalFeedbackSafe(
-            memory,
-            {
-              category: "dream_conflict",
-              signalType: "dream_rollback",
-              sourceSessionId: sessionKey,
-              input: `Rolled back dream run ${result.rolledBackRunId}`,
-            },
-            log,
-          );
-          await sendReply(
-            makeSystemCard(
-              "Dream Rollback",
-              [
-                `RolledBackRunId: ${result.rolledBackRunId}`,
-                `RestoredSlots: ${result.restoredSlots}`,
-                `RestoredTopics: ${result.restoredTopics}`,
-                `RestoredNarratives: ${result.restoredNarratives}`,
-              ].join("\n"),
-            ),
-          );
-        } catch (err) {
-          await sendReply(
-            makeSystemCard(
-              "Dream Rollback Failed",
-              err instanceof Error ? err.message : String(err),
-            ),
-          );
-        }
-        return;
-      }
-
-      if (arg === "now" || arg === "now --force") {
-        if (!options.dreamGenerator && !hasConfiguredLlmKey()) {
-          await sendReply(
-            makeSystemCard(
-              "No LLM API Key Configured",
-              "Set DEEPSEEK_API_KEY (or another configured LLM key) to run Dream consolidation.",
-            ),
-          );
-          return;
-        }
-        const force = arg.includes("--force");
-        try {
-          await memory.obelisk.rebuildIndex();
-        } catch {
-          // Best-effort index refresh; ignore failures and continue dreaming.
-        }
-        const obeliskSessions = await memory.obelisk
-          .listSessionsAfter(memory.dream.getObeliskWatermark() ?? undefined)
-          .catch(() => []);
-        const record = await memory.dream.run({
-          triggerMode: "manual",
-          force,
-          externalSessions: obeliskSessions,
-          generator: dreamGenerator,
-        });
-        notifyAllRoutersDreamCompleted(record);
-        await sendReply(
-          makeSystemCard(
-            `Dream Run (${record.status})`,
-            [
-              `RunId: ${record.id}`,
-              `RunDate: ${record.runDate}`,
-              `Status: ${record.status}`,
-              `Diff: ${record.diffSummary ?? "none"}`,
-              `ZoneBBytes: ${record.zoneBBytes ?? "n/a"}`,
-              ...(record.error ? [`Error: ${record.error}`] : []),
-            ].join("\n"),
-          ),
-        );
-        return;
-      }
-
-      await sendReply(
-        makeSystemCard(
-          "Usage",
-          "Usage: /dream [status | diff | rollback | now [--force] | proposals | approve <id> | reject <id>]",
-        ),
-      );
-      return;
-    }
-
-    if (line === "/cron" || line.startsWith("/cron ")) {
-      const arg = line.slice("/cron".length).trim();
-
-      if (arg === "" || arg === "list") {
-        await sendReply(makeSystemCard("Cron Jobs", formatCronJobsBody(cronScheduler)));
-        return;
-      }
-
-      if (arg.startsWith("add ")) {
-        const parsed = parseCronAddArgs(arg.slice("add ".length));
-        if (!parsed) {
-          await sendReply(makeSystemCard("Usage", "/cron add <name> <expr> <prompt>"));
-          return;
-        }
-        try {
-          const job = cronScheduler.addJob({
-            name: parsed.name,
-            scheduleExpr: parsed.expr,
-            actionKind: "router_prompt",
-            payload: { prompt: parsed.prompt },
-          });
-          await sendReply(
-            makeSystemCard(
-              "Cron Job Added",
-              `Added ${job.name} (${job.scheduleExpr}), nextRunAt=${job.nextRunAt ?? "none"}`,
-            ),
-          );
-        } catch (err) {
-          await sendReply(
-            makeSystemCard("Cron Add Failed", err instanceof Error ? err.message : String(err)),
-          );
-        }
-        return;
-      }
-
-      if (arg.startsWith("del ")) {
-        const name = arg.slice("del ".length).trim();
-        if (!name) {
-          await sendReply(makeSystemCard("Usage", "/cron del <name>"));
-          return;
-        }
-        const removed = cronScheduler.removeJob(name);
-        await sendReply(
-          makeSystemCard(
-            removed ? "Cron Job Deleted" : "Cron Job Not Found",
-            removed ? `Deleted cron job "${name}".` : `No cron job named "${name}".`,
-          ),
-        );
-        return;
-      }
-
-      await sendReply(
-        makeSystemCard("Usage", "Usage: /cron [list | add <name> <expr> <prompt> | del <name>]"),
-      );
-      return;
-    }
-
-    if (
-      line === "/remind" ||
-      line.startsWith("/remind ") ||
-      line === "/reminders" ||
-      line.startsWith("/reminders ")
-    ) {
-      await sendReply(await runRemindCommand(reminderService, line));
-      return;
-    }
-
-    if (line === "/dispatch" || line.startsWith("/dispatch ")) {
-      const parsed = parseDispatchArgs(line.slice("/dispatch".length), process.cwd(), repoRoot);
-      if (!parsed.ok) {
-        await sendReply(makeSystemCard(parsed.title, parsed.message));
-        return;
-      }
-      if (
-        parsed.spec.workerKind === "dreaming" &&
-        !options.dreamGenerator &&
-        !hasConfiguredLlmKey()
-      ) {
-        await sendReply(
-          makeSystemCard(
-            "No LLM API Key Configured",
-            "Set DEEPSEEK_API_KEY (or another configured LLM key) to run Dream consolidation.",
-          ),
-        );
-        return;
-      }
-      let record: Awaited<ReturnType<typeof router.dispatchTask>>;
-      let dispatchEpoch: number | undefined;
-      try {
-        const dispatchCtx: InboundContext = {
-          reply,
-          ...(feishuTarget ? { feishuTarget } : {}),
-          boundTaskIds: new Set<string>(),
-        };
-        const dispatched = await runOnSessionQueue(
-          sessionKey,
-          dispatchCtx,
-          async (sessionRouter) => {
-            const dispatchedRecord = await sessionRouter.dispatchTask(parsed.spec);
-            return {
-              record: dispatchedRecord,
-              epoch: getRouterEpoch(sessionRouter),
-            };
-          },
-        );
-        record = dispatched.record;
-        dispatchEpoch = dispatched.epoch;
-      } catch (err) {
-        await sendReply(
-          makeSystemCard(
-            "Worker Dispatch Blocked",
-            err instanceof Error ? err.message : String(err),
-          ),
-        );
-        return;
-      }
-      dispatchedSpecs.set(record.taskId, { ...parsed.spec, taskId: record.taskId });
-      taskSessionKeys.set(record.taskId, sessionKey);
-      taskReplyTargets.set(record.taskId, reply);
-      if (feishuTarget) {
-        taskFeishuTargets.set(record.taskId, feishuTarget);
-      }
-      const dispatchWaveId = parsed.spec.waveId ?? record.waveId;
-      if (dispatchWaveId && !waveSessionKeys.has(dispatchWaveId)) {
-        waveSessionKeys.set(dispatchWaveId, sessionKey);
-      }
-      if (dispatchEpoch !== undefined && !taskEpochs.has(record.taskId)) {
-        taskEpochs.set(record.taskId, dispatchEpoch);
-      }
-      await sendReply(
-        LayeredCardSchema.parse({
-          id: randomUUID(),
-          kind: "task",
-          title: "Worker Dispatched",
-          body: `Dispatched ${record.taskId} [${parsed.spec.workerKind}]: ${parsed.spec.goal}${parsed.summarySuffix ?? ""}`,
-          taskId: record.taskId,
-          status: record.status,
-          provenance: [],
-          createdAt: new Date().toISOString(),
-        }),
-      );
-      return;
-    }
-
-    if (!options.routerBackend && !hasConfiguredLlmKey()) {
-      await sendReply(
-        makeSystemCard(
-          "No LLM API Key Configured",
-          "Set an LLM API key for natural-language Router triage. Available commands: /doctor, /slots, /recap, /graph <entity>, /cost [today|7d|30d], /trace <id>, /eval [status|run|failures], /digest [flush], /undo [list|<taskId>], /center [refresh|reset], /evo [skills|approve <slug>|disable <slug>|memory-ci], /draft [list|approve <id>|dismiss <id>], /recipes [list|materialize <slug>], /mission [mute <min>|unmute|autonomy <cap> <watch|assist|autonomous>], /new, /compact, /prompt-budget, /obelisk <query>, /approve <id>, /deny <id>, /resume <id> [answer...], /msg <id> <text>, /inspect <id>, /tasks, /cancel-wave <waveId>, /worktrees [prune [--force]], /merge <taskId> [--strategy=squash|ff-only|merge], /discard <taskId>, /routes [limit], /dream [status|diff|rollback|now|proposals|approve|reject], /cron [list|add|del], /remind <when> <msg>, /reminders [--all], /tern (/herdr), /dispatch <pi|headless|ego|sedna|cua|herdr|dreaming> [auto|agy|codex|devin|gemini|pi|force] <goal>.",
-        ),
-      );
-      return;
-    }
-
-    try {
-      const boundTaskIds = new Set<string>();
-      const ctx: InboundContext = {
-        reply,
-        ...(feishuTarget ? { feishuTarget } : {}),
-        boundTaskIds,
-      };
-      const result = await runOnSessionQueue(sessionKey, ctx, (sessionRouter) =>
-        sessionRouter.handleMessage(line, images.length > 0 ? { images } : undefined),
-      );
-      for (const taskId of result.dispatchedTaskIds) {
-        taskSessionKeys.set(taskId, sessionKey);
-        const waveId = supervisor.getTask(taskId)?.waveId;
-        if (waveId && !waveReplyTargets.has(waveId) && !settledWaveIds.has(waveId)) {
-          waveSessionKeys.set(waveId, sessionKey);
-          waveReplyTargets.set(waveId, reply);
-          if (feishuTarget) {
-            waveFeishuTargets.set(waveId, feishuTarget);
-          }
-        }
-        if (boundTaskIds.has(taskId)) {
-          continue;
-        }
-        taskReplyTargets.set(taskId, reply);
-        if (feishuTarget) {
-          taskFeishuTargets.set(taskId, feishuTarget);
-        }
-      }
-      for (const card of result.cards) {
-        if (isSuppressedImMemoryCard(card)) {
-          continue;
-        }
-        await reply(card);
-      }
-    } catch (err) {
-      await sendReply(
-        makeSystemCard("Router Error", err instanceof Error ? err.message : String(err)),
-      );
-    }
-  }
+  ): Promise<void> => handleDaemonInboundMessage(ctx, message, reply, meta);
 
   if (telegram) {
     telegram.onMessage((msg) => {
@@ -2664,44 +1046,6 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
     });
   }
 
-  async function handleSednaWebhookEvent(event: SednaWebhookEvent): Promise<void> {
-    let resumeNote = "";
-    let status: string | undefined;
-
-    if (event.eventType === "handoff_resumed" && event.taskId) {
-      try {
-        supervisor.resumeTask(event.taskId, event.payload);
-        resumeNote = `\nResumed task: ${event.taskId}`;
-        status = "running";
-      } catch (err) {
-        resumeNote = `\nResume skipped: ${err instanceof Error ? err.message : String(err)}`;
-      }
-    }
-
-    const details = [
-      `EventId: ${event.eventId}`,
-      `EventType: ${event.eventType}`,
-      ...(event.taskId ? [`TaskId: ${event.taskId}`] : []),
-      ...(event.sessionId ? [`SessionId: ${event.sessionId}`] : []),
-      ...(event.spaceId ? [`SpaceId: ${event.spaceId}`] : []),
-      ...(event.tabId ? [`TabId: ${event.tabId}`] : []),
-    ].join("\n");
-
-    const card = event.taskId
-      ? LayeredCardSchema.parse({
-          id: randomUUID(),
-          kind: "task",
-          title: `Sedna Webhook (${event.eventType})`,
-          body: `${details}${resumeNote}`,
-          taskId: event.taskId,
-          ...(status ? { status } : {}),
-          provenance: [],
-          createdAt: event.timestamp,
-        })
-      : makeSystemCard(`Sedna Webhook (${event.eventType})`, `${details}${resumeNote}`);
-
-    await broadcastCard(card);
-  }
 
   const webhookSecret = options.webhookSecret ?? process.env.PA_WEBHOOK_SECRET?.trim();
   let webhookServer: SednaWebhookServer | null = null;
@@ -2713,362 +1057,11 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
     const webhookPort =
       options.webhookPort ?? parsePort(process.env.PA_WEBHOOK_PORT, DEFAULT_WEBHOOK_PORT);
 
-    webhookServer = new SednaWebhookServer({
+    webhookServer = new SednaWebhookServer(buildDaemonWebhookOptions(ctx, {
       host: webhookHost,
       port: webhookPort,
       secret: webhookSecret,
-      onSednaEvent: handleSednaWebhookEvent,
-      onIngestEvent: async (event: IngestEvent) => {
-        const privacyTier = event.privacyTier ?? "personal_cloud_ok";
-        if (privacyTier === "never_ingest") {
-          log(`ingest skipped (never_ingest) source=${event.source} title=${event.title}`);
-          return;
-        }
-
-        // Persist full body in L3 Personal Vault first (persistent dedup across restarts, no 900-char loss)
-        const vaultRes = await memory.vault
-          .ingestItem({
-            sourceId: `ingest:${event.source}`,
-            connectorKind: "webhook_ingest",
-            externalId:
-              event.externalId ??
-              event.id ??
-              `${event.source}:${event.title}:${event.timestamp ?? ""}`,
-            domain: event.domain ?? "other",
-            title: event.title,
-            rawText: event.body || event.title,
-            sourceUri: event.sourceUri,
-            author: event.author,
-            participants: event.participants ?? [],
-            tags: Array.from(new Set(["ingest", event.source, ...event.tags])).slice(0, 16),
-            meta: event.metadata ?? {},
-            privacyTier,
-            occurredAt: event.occurredAt ?? event.timestamp,
-          })
-          .catch((err) => {
-            log(`ingest vault write error: ${err instanceof Error ? err.message : String(err)}`);
-            return null;
-          });
-
-        if (vaultRes?.status === "unchanged" || vaultRes?.status === "skipped_blocked") {
-          log(`ingest vault ${vaultRes.status} source=${event.source}`);
-          return;
-        }
-
-        // Only mirror non-sensitive items into L1 Narrative Stream (cloud-visible memory).
-        if (privacyTier !== "local_only_sensitive") {
-          const summary = `[${event.source}] ${event.title}\n${event.body}`.slice(0, 900);
-          const importance = event.priority === "high" ? 2.0 : event.priority === "low" ? 0.5 : 1.0;
-          const tags = Array.from(new Set(["ingest", event.source, ...event.tags])).slice(0, 8);
-          await memory.l1.appendNarrativeSmart(summary, tags, importance).catch((err) => {
-            log(`ingest memory write error: ${err instanceof Error ? err.message : String(err)}`);
-          });
-        }
-
-        const urgentBypass =
-          event.metadata?.urgent === true || event.metadata?.urgentBypass === true;
-        const decision = attentionRouter.route({
-          source: event.source,
-          title: event.title,
-          body: event.body,
-          urgency: event.priority,
-          urgentBypass,
-        });
-
-        const autonomyLevel = memory.activity.getAutonomyLevel(event.source, "assist");
-        const activityEntry = memory.activity.record({
-          trigger: `ingest:${event.source}`,
-          decision: decision.decision,
-          rationale: decision.reason,
-          autonomyLevel,
-          artifactsJson: JSON.stringify({
-            eventId: event.id ?? null,
-            title: event.title,
-            priority: event.priority,
-            score: decision.score,
-          }),
-        });
-
-        const draftPreviewRaw =
-          typeof event.metadata?.draftPreview === "string"
-            ? event.metadata.draftPreview.trim()
-            : undefined;
-        const suggestedCommandRaw =
-          typeof event.metadata?.suggestedCommand === "string"
-            ? event.metadata.suggestedCommand.trim()
-            : undefined;
-        const draftFirstTags = new Set(["draft", "ci_failed", "meeting_imminent"]);
-        const isDraftFirst = Boolean(
-          draftPreviewRaw || suggestedCommandRaw || event.tags.some((t) => draftFirstTags.has(t)),
-        );
-
-        let createdDraft: ReturnType<typeof memory.drafts.createDraft> | null = null;
-        if (isDraftFirst) {
-          const actionKind = suggestedCommandRaw ? "suggested_command" : "review_draft";
-          const preview = (
-            draftPreviewRaw ||
-            suggestedCommandRaw ||
-            event.body.trim() ||
-            event.title
-          ).slice(0, 2_000);
-          try {
-            createdDraft = memory.drafts.createDraft({
-              source: event.source,
-              triggerSummary: `[${event.source}] ${event.title}`.slice(0, 300),
-              title: event.title,
-              preview,
-              actionKind,
-              actionPayloadJson: JSON.stringify({
-                ...(suggestedCommandRaw ? { suggestedCommand: suggestedCommandRaw } : {}),
-                ...(draftPreviewRaw ? { draftPreview: draftPreviewRaw } : {}),
-                ...(event.metadata ? { metadata: event.metadata } : {}),
-                tags: event.tags,
-              }),
-              autonomyLevel,
-            });
-          } catch (err) {
-            log(`ingest draft create error: ${err instanceof Error ? err.message : String(err)}`);
-          }
-        }
-
-        emitMissionEvent("mission", {
-          type: "ingest",
-          source: event.source,
-          decision: decision.decision,
-          activity: activityEntry,
-          ...(createdDraft ? { draft: createdDraft } : {}),
-        });
-        scheduleCommandCenterRefresh();
-
-        if (decision.decision === "immediate") {
-          const card = createdDraft
-            ? LayeredCardSchema.parse({
-                id: randomUUID(),
-                kind: "system",
-                title: `待确认草稿 · ${event.source}: ${event.title}`,
-                body: [
-                  createdDraft.preview,
-                  ...(suggestedCommandRaw ? ["", `建议命令：\`${suggestedCommandRaw}\``] : []),
-                  "",
-                  `Draft ID: \`${createdDraft.id}\``,
-                ].join("\n"),
-                provenance: [],
-                actions: [
-                  {
-                    id: `draft-approve-${createdDraft.id}`,
-                    label: "✅ 批准执行",
-                    command: `/draft approve ${createdDraft.id}`,
-                  },
-                  {
-                    id: `draft-dismiss-${createdDraft.id}`,
-                    label: "🗑 忽略",
-                    command: `/draft dismiss ${createdDraft.id}`,
-                  },
-                ],
-                createdAt: new Date().toISOString(),
-              })
-            : makeSystemCard(
-                `外部事件 · ${event.source}: ${event.title}`,
-                event.body.slice(0, 2_000),
-              );
-          options.onCard?.(card);
-          await broadcastToIm(card);
-        } else if (decision.decision === "digest") {
-          try {
-            memory.digestQueue.enqueue({
-              source: event.source,
-              title: event.title,
-              body: (event.body.trim() || event.title).slice(0, 2_000),
-              urgency: event.priority,
-              score: decision.score,
-              ...(event.metadata ? { metaJson: JSON.stringify(event.metadata) } : {}),
-            });
-          } catch (err) {
-            log(`ingest digest enqueue error: ${err instanceof Error ? err.message : String(err)}`);
-          }
-          log(
-            `ingest routed to digest source=${event.source} score=${decision.score.toFixed(2)} reason=${decision.reason}`,
-          );
-        } else {
-          log(
-            `ingest routed to silent source=${event.source} score=${decision.score.toFixed(2)} reason=${decision.reason}`,
-          );
-        }
-      },
-      getMissionSnapshot: () => buildMissionSnapshot({ memory, supervisor, attentionRouter }),
-      onSetExecutionMode: (mode) => {
-        const saved = memory.items.setExecutionMode(mode);
-        const activityEntry = memory.activity.record({
-          trigger: "mission:mode",
-          decision: `set:${saved}`,
-          rationale: `Updated execution mode to "${saved}" via Mission Control`,
-          autonomyLevel: "assist",
-        });
-        emitMissionEvent("mission", {
-          type: "execution_mode",
-          mode: saved,
-          activity: activityEntry,
-        });
-      },
-      onSetAutonomy: (capability, level) => {
-        const saved = memory.activity.setAutonomyLevel(capability, level);
-        const activityEntry = memory.activity.record({
-          trigger: `mission:autonomy:${capability}`,
-          decision: `set:${saved}`,
-          rationale: `Updated autonomy level for capability "${capability}" to "${saved}" via Mission Control`,
-          autonomyLevel: saved,
-        });
-        emitMissionEvent("mission", {
-          type: "autonomy",
-          capability,
-          level: saved,
-          activity: activityEntry,
-        });
-      },
-      onSetMute: (minutes) => {
-        let muteUntil: string | null = null;
-        if (minutes <= 0) {
-          attentionRouter.unmute();
-        } else {
-          muteUntil = attentionRouter.muteFor(minutes * 60_000);
-        }
-        const activityEntry = memory.activity.record({
-          trigger: minutes <= 0 ? "mission:unmute" : "mission:mute",
-          decision: minutes <= 0 ? "unmuted" : "muted",
-          rationale:
-            minutes <= 0
-              ? "Unmuted proactive notifications via Mission Control"
-              : `Muted proactive notifications for ${minutes}m until ${muteUntil} via Mission Control`,
-          autonomyLevel: "assist",
-        });
-        emitMissionEvent("mission", { type: "mute", muteUntil, activity: activityEntry });
-        scheduleCommandCenterRefresh();
-        return { muteUntil };
-      },
-      onQqEvent: async (payload) => {
-        const allowGroups = parseQqAllowlist(process.env.PA_QQ_ALLOW_GROUPS);
-        const allowUsers = parseQqAllowlist(process.env.PA_QQ_ALLOW_USERS);
-        const item = normalizeQqWebhookToVaultItem(payload, {
-          allowGroups,
-          allowUsers,
-          privacyTier: "local_only_sensitive",
-        });
-        if (!item) {
-          return { status: "ignored" as const };
-        }
-        const res = await memory.vault.ingestItem(item);
-        emitMissionEvent("mission", {
-          type: "qq_ingest",
-          sourceId: item.sourceId,
-          status: res.status,
-          privacyTier: item.privacyTier,
-        });
-        return {
-          status: res.status,
-          ...(res.itemId ? { itemId: res.itemId } : {}),
-          ...(res.reason ? { reason: res.reason } : {}),
-          privacyTier: item.privacyTier,
-        };
-      },
-      onQuickCapture: async (payload: QuickCapturePayload) => {
-        if (payload.mode === "store") {
-          const privacyTier = payload.privacyTier ?? "local_only_sensitive";
-          const contextLines: string[] = [];
-          if (payload.activeApp) contextLines.push(`App: ${payload.activeApp}`);
-          if (payload.activeUrl) contextLines.push(`URL: ${payload.activeUrl}`);
-          if (payload.filePath) contextLines.push(`File: ${payload.filePath}`);
-          const rawText =
-            contextLines.length > 0
-              ? `${payload.text}\n\n${contextLines.join("\n")}`
-              : payload.text;
-          const res = await memory.vault.ingestItem({
-            sourceId: "capture:quick",
-            connectorKind: "quick_capture",
-            externalId: `cap_${randomUUID()}`,
-            domain: payload.domain ?? "notes",
-            title: payload.text.trim().slice(0, 120),
-            rawText,
-            sourceUri: payload.activeUrl ?? payload.filePath,
-            tags: Array.from(new Set(["capture", ...(payload.tags ?? [])])).slice(0, 16),
-            meta: {
-              ...(payload.activeApp ? { activeApp: payload.activeApp } : {}),
-              ...(payload.activeUrl ? { activeUrl: payload.activeUrl } : {}),
-              ...(payload.filePath ? { filePath: payload.filePath } : {}),
-            },
-            privacyTier,
-          });
-          emitMissionEvent("mission", {
-            type: "capture_store",
-            status: res.status,
-            itemId: res.itemId,
-            privacyTier,
-          });
-          return {
-            ok: true,
-            mode: "store" as const,
-            status: res.status,
-            ...(res.itemId ? { itemId: res.itemId } : {}),
-          };
-        }
-
-        const sessionKey = payload.sessionKey ?? DEFAULT_SESSION_KEY;
-        const contextLines: string[] = [];
-        if (payload.activeApp) {
-          contextLines.push(`Active App: ${payload.activeApp}`);
-        }
-        if (payload.activeUrl) {
-          contextLines.push(`Active URL: ${payload.activeUrl}`);
-        }
-        if (payload.filePath) {
-          contextLines.push(`File: ${payload.filePath}`);
-        }
-        const prompt =
-          contextLines.length > 0
-            ? `[Quick Capture]\n${contextLines.join("\n")}\n\n${payload.text}`
-            : payload.text;
-
-        const result = await routerPool.runOnSessionQueue(sessionKey, (sessionRouter) =>
-          sessionRouter.handleMessage(prompt),
-        );
-
-        let mirroredToFeishu = false;
-        if (payload.mirrorToFeishu) {
-          const card = makeSystemCard("Quick Capture Reply", result.reply);
-          options.onCard?.(card);
-          await broadcastToIm(card);
-          mirroredToFeishu = Boolean(feishu);
-        }
-
-        emitMissionEvent("mission", { type: "capture", sessionKey, mirroredToFeishu });
-        return {
-          ok: true,
-          reply: result.reply,
-          sessionKey,
-          mirroredToFeishu,
-        };
-      },
-      missionSubscribe: (send) => {
-        missionListeners.add(send);
-        return () => {
-          missionListeners.delete(send);
-        };
-      },
-      ...(feishu && feishu.getConnectionMode() === "webhook"
-        ? {
-            feishuWebhookPath: feishu.getWebhookPath(),
-            onFeishuWebhook: (body) => feishu.handleWebhookEvent(body),
-          }
-        : {}),
-      getHealth: () => ({
-        status: "ok",
-        tasks: supervisor.listTasks().length,
-        cronJobs: cronScheduler.listJobs().length,
-        channels: {
-          telegram: Boolean(telegram),
-          feishu: Boolean(feishu),
-        },
-      }),
-    });
+    }));
     webhookAddress = await webhookServer.start();
   }
 
@@ -3078,442 +1071,7 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
   ];
 
   const socketClient = new SocketBusClient(supervisor.socketPath);
-  socketClient.onEvent((event) => {
-    if (event.type === "wave_settled") {
-      if (settledWaveIds.has(event.waveId)) {
-        return;
-      }
-      markWaveSettled(event.waveId);
-      progressTracker?.onWaveSettled(event);
-
-      const replyTarget = waveReplyTargets.get(event.waveId) ?? broadcastToIm;
-      const waveEpoch = waveEpochs.get(event.waveId);
-      const waveSessionKey = waveSessionKeys.get(event.waveId) ?? DEFAULT_SESSION_KEY;
-      const updatesMap = waveUpdates.get(event.waveId);
-      const historyIds = waveTaskIdHistory.get(event.waveId);
-
-      waveReplyTargets.delete(event.waveId);
-      waveFeishuTargets.delete(event.waveId);
-      waveEpochs.delete(event.waveId);
-      waveSessionKeys.delete(event.waveId);
-      waveUpdates.delete(event.waveId);
-      waveTaskIdHistory.delete(event.waveId);
-
-      if (event.wakeMode !== "all") {
-        return;
-      }
-
-      const taskOrderIndex = new Map<string, number>();
-      event.taskIds.forEach((taskId, idx) => {
-        taskOrderIndex.set(taskId, idx);
-      });
-
-      const batch: WorkerCompletionUpdateWithWave[] = event.taskIds.map((taskId, idx) => {
-        const recorded = updatesMap?.get(taskId);
-        if (recorded) {
-          return recorded.waveIndex !== undefined ? recorded : { ...recorded, waveIndex: idx };
-        }
-        const task = supervisor.getTask(taskId);
-        const outcome =
-          task?.status === "completed"
-            ? "completed"
-            : task?.status === "blocked"
-              ? "blocked"
-              : task?.status === "cancelled"
-                ? "cancelled"
-                : task?.status === "interrupted"
-                  ? "interrupted"
-                  : "failed";
-        const fallbackHerdrAgent = task?.receipt?.herdrAgent ?? task?.herdrAgent;
-        const fallbackHerdrOverflowFrom =
-          task?.receipt?.herdrOverflowFrom ?? task?.herdrOverflowFrom;
-        const fallbackHerdrOverflowReason =
-          task?.receipt?.herdrOverflowReason ?? task?.herdrOverflowReason;
-        const fallbackMedia = extractMediaFromReceipt(task?.receipt);
-        const fallbackUpdate: WorkerCompletionUpdateWithWave = {
-          taskId,
-          workerKind: task?.workerKind ?? "headless",
-          ...(task?.goal ? { goal: task.goal } : {}),
-          outcome,
-          durationMs: 0,
-          summary:
-            task?.receipt?.summary ??
-            task?.error ??
-            (task ? `Task status: ${task.status}` : `Task ${taskId} settled`),
-          waveIndex: task?.waveIndex ?? idx,
-          ...(task?.receipt?.verification.evidence
-            ? { evidence: task.receipt.verification.evidence }
-            : {}),
-          ...(task?.receipt?.fileTrails ? { fileTrails: task.receipt.fileTrails } : {}),
-          ...(task?.receipt?.worktree ? { worktree: task.receipt.worktree } : {}),
-          ...(fallbackMedia.telemetry ? { telemetry: fallbackMedia.telemetry } : {}),
-          ...(fallbackMedia.images && fallbackMedia.images.length > 0
-            ? { images: fallbackMedia.images }
-            : {}),
-          ...(fallbackHerdrAgent ? { herdrAgent: fallbackHerdrAgent } : {}),
-          ...(fallbackHerdrOverflowFrom ? { herdrOverflowFrom: fallbackHerdrOverflowFrom } : {}),
-          ...(fallbackHerdrOverflowReason
-            ? { herdrOverflowReason: fallbackHerdrOverflowReason }
-            : {}),
-        };
-        return fallbackUpdate;
-      });
-
-      batch.sort((a, b) => {
-        const idxA = a.waveIndex ?? taskOrderIndex.get(a.taskId) ?? Number.MAX_SAFE_INTEGER;
-        const idxB = b.waveIndex ?? taskOrderIndex.get(b.taskId) ?? Number.MAX_SAFE_INTEGER;
-        return idxA - idxB;
-      });
-
-      const consumedSet = new Set<string>(event.taskIds);
-      if (historyIds) {
-        for (const id of historyIds) {
-          consumedSet.add(id);
-        }
-      }
-      const consumedTaskIds = Array.from(consumedSet);
-      const waveMeta: WaveCompletionMeta = {
-        waveId: event.waveId,
-        ...(event.goal ? { goal: event.goal } : {}),
-        status: event.status,
-      };
-
-      if (canRunWorkerCompletionCallback()) {
-        for (const id of consumedTaskIds) {
-          taskSessionKeys.delete(id);
-        }
-        void deliverWorkerCompletionBatch(waveSessionKey, replyTarget, batch, {
-          consumedTaskIds,
-          waveMeta,
-          ...(waveEpoch !== undefined ? { expectedEpoch: waveEpoch } : {}),
-        });
-      } else {
-        const lines = [
-          event.goal ? `目标：${event.goal}` : undefined,
-          `状态：${event.status}（完成 ${event.completedCount} · 失败 ${event.failedCount} · 取消 ${event.cancelledCount} · 中断 ${event.interruptedCount}）`,
-          ...batch.map((u) => `- ${u.taskId} [${u.outcome}]: ${u.summary}`),
-        ].filter((line): line is string => Boolean(line));
-        const summaryCard = LayeredCardSchema.parse({
-          id: randomUUID(),
-          kind: "task",
-          title: `批次任务${event.status === "completed" ? "完成" : "结束"} (${event.completedCount}/${event.taskIds.length})`,
-          body: lines.join("\n"),
-          taskId: event.waveId,
-          status: event.status,
-          provenance: [],
-          createdAt: new Date().toISOString(),
-        });
-        options.onCard?.(summaryCard);
-        void replyTarget(summaryCard).catch((err) => {
-          log(`wave summary send error: ${err instanceof Error ? err.message : String(err)}`);
-        });
-      }
-      return;
-    }
-    if (event.type === "progress") {
-      if (event.workerKind !== "dreaming") {
-        const taskRecord =
-          event.workerKind === "herdr" ? supervisor.getTask(event.taskId) : undefined;
-        progressTracker?.onProgress(enrichHerdrEvent(event, taskRecord));
-      }
-      return;
-    }
-    if (event.type === "state" && event.workerKind !== "dreaming") {
-      const taskRecord = supervisor.getTask(event.taskId);
-      progressTracker?.onState(enrichHerdrEvent(event, taskRecord), taskRecord?.goal);
-    }
-    if (event.type === "block") {
-      if (event.workerKind !== "dreaming") {
-        progressTracker?.onBlock(event);
-      }
-    }
-    if (event.type === "block" && event.blockKind === "need_input") {
-      const prev = activeNeedInputTaskIds.get(event.taskId) ?? 0;
-      activeNeedInputTaskIds.set(event.taskId, prev + 1);
-      const taskRouter = getRouterForTask(event.taskId);
-      void taskRouter
-        .tryAutoAnswerNeedInput(event)
-        .catch((err) => {
-          log(`tryAutoAnswerNeedInput error: ${err instanceof Error ? err.message : String(err)}`);
-        })
-        .finally(() => {
-          const current = activeNeedInputTaskIds.get(event.taskId) ?? 1;
-          if (current <= 1) {
-            activeNeedInputTaskIds.delete(event.taskId);
-          } else {
-            activeNeedInputTaskIds.set(event.taskId, current - 1);
-          }
-        });
-      return;
-    }
-    if (event.type === "exit") {
-      const taskRecord = supervisor.getTask(event.taskId);
-      const taskStatus = taskRecord?.status;
-      const taskGoal = taskRecord?.goal;
-      const outcome = mapExitEventToRouteOutcome(event, taskStatus);
-      const originalSpec =
-        dispatchedSpecs.get(event.taskId) ?? supervisor.getTaskSpec(event.taskId);
-      dispatchedSpecs.delete(event.taskId);
-      const waveId = event.waveId ?? taskRecord?.waveId ?? originalSpec?.waveId;
-      const waveRecord = waveId ? supervisor.getWave(waveId) : undefined;
-      const wakeMode = taskRecord?.wakeMode ?? originalSpec?.wakeMode ?? waveRecord?.wakeMode;
-      const isWaveAll = Boolean(waveId && wakeMode === "all");
-      const waveIndex = taskRecord?.waveIndex ?? originalSpec?.waveIndex;
-      const exitReason = computeExitReason(event);
-      const isCancelledOrInterrupted = outcome === "cancelled" || outcome === "interrupted";
-      const callbackEnabled = canRunWorkerCompletionCallback() && !isCancelledOrInterrupted;
-      const hadLiveCard =
-        event.workerKind !== "dreaming" && Boolean(progressTracker?.hasMessage(event.taskId));
-      const isFastHeadlessSuccess =
-        Boolean(progressTracker) &&
-        event.workerKind === "headless" &&
-        outcome === "completed" &&
-        event.durationMs < 1500 &&
-        !hadLiveCard;
-      const enrichedExitEvent = enrichHerdrEvent(event, taskRecord);
-      const taskHerdrMeta: HerdrRoleMeta | undefined =
-        event.workerKind === "herdr" && taskRecord
-          ? {
-              ...(taskRecord.herdrAgent ? { herdrAgent: taskRecord.herdrAgent } : {}),
-              ...(taskRecord.herdrOverflowFrom
-                ? { herdrOverflowFrom: taskRecord.herdrOverflowFrom }
-                : {}),
-              ...(taskRecord.herdrOverflowReason
-                ? { herdrOverflowReason: taskRecord.herdrOverflowReason }
-                : {}),
-            }
-          : undefined;
-      const buildExitCompletionUpdate = (): WorkerCompletionUpdate =>
-        buildWorkerCompletionUpdate(
-          enrichedExitEvent,
-          outcome,
-          exitReason,
-          taskGoal,
-          taskHerdrMeta,
-        );
-      const buildWaveUpdate = (): WorkerCompletionUpdateWithWave => {
-        const base = buildExitCompletionUpdate() as WorkerCompletionUpdateWithWave;
-        if (waveIndex !== undefined) {
-          base.waveIndex = waveIndex;
-        }
-        return base;
-      };
-      const exitMedia = extractMediaFromReceipt(event.receipt);
-      if (event.workerKind !== "dreaming") {
-        progressTracker?.onExit(enrichedExitEvent, exitReason, event.receipt?.worktree, exitMedia);
-      }
-      const exitRouter = getRouterForTask(event.taskId);
-      exitRouter.recordSupervisorExit(event.taskId, outcome, {
-        workerKind: event.workerKind,
-        latencyMs: event.durationMs,
-        reason: exitReason,
-      });
-      if (event.workerKind === "dreaming") {
-        taskReplyTargets.delete(event.taskId);
-        taskFeishuTargets.delete(event.taskId);
-        taskEpochs.delete(event.taskId);
-        taskSessionKeys.delete(event.taskId);
-        const dreamRecord = findDreamRunFromExit(memory, event);
-        if (dreamRecord) {
-          const res = notifyAllRoutersDreamCompleted(dreamRecord);
-          if (res.shouldSurface && res.card) {
-            void broadcastToIm(res.card);
-          }
-          return;
-        }
-        const decision = router.calm.shouldSurfaceBackgroundEvent({
-          kind: "dreaming",
-          status: outcome,
-          error: outcome === "failed" ? exitReason : undefined,
-        });
-        if (decision.surface || outcome === "failed") {
-          void broadcastCard(
-            LayeredCardSchema.parse({
-              id: randomUUID(),
-              kind: "memory",
-              title: "Dreaming Failed",
-              body: `Task ${event.taskId} exited without a dream run artifact (${outcome}): ${exitReason}`,
-              taskId: event.taskId,
-              status: outcome === "failed" ? "failed" : outcome,
-              provenance: [],
-              createdAt: new Date().toISOString(),
-            }),
-          );
-        }
-        return;
-      }
-      if (isCancelledOrInterrupted) {
-        if (isWaveAll && waveId) {
-          storeWaveUpdate(waveId, buildWaveUpdate());
-        }
-        taskReplyTargets.delete(event.taskId);
-        taskFeishuTargets.delete(event.taskId);
-        taskEpochs.delete(event.taskId);
-        taskSessionKeys.delete(event.taskId);
-      }
-      if (isWaveAll && waveId && !isCancelledOrInterrupted) {
-        // Record update immediately so a concurrent wave_settled never misses this task's receipt.
-        storeWaveUpdate(waveId, buildWaveUpdate());
-      }
-      if (
-        event.receipt &&
-        !isCancelledOrInterrupted &&
-        (event.receipt.verification.passed ||
-          (originalSpec !== undefined && event.receipt.status === "completed"))
-      ) {
-        const receipt = event.receipt;
-        void exitRouter
-          .verifyReceiptWithRework(receipt, originalSpec ? { originalSpec } : undefined)
-          .then((res) => {
-            if (res.reworkTaskId && originalSpec) {
-              dispatchedSpecs.set(res.reworkTaskId, {
-                ...originalSpec,
-                taskId: res.reworkTaskId,
-                ...(waveId ? { waveId } : {}),
-                ...(wakeMode ? { wakeMode } : {}),
-                ...(waveIndex !== undefined ? { waveIndex } : {}),
-              });
-            }
-            const isReworking =
-              res.needsRework && Boolean(res.reworkTaskId || res.reworkMessageSent);
-            if (isReworking) {
-              const originTarget = taskReplyTargets.get(event.taskId);
-              const originFeishuTarget = taskFeishuTargets.get(event.taskId);
-              const originEpoch = taskEpochs.get(event.taskId);
-              const originSessionKey = taskSessionKeys.get(event.taskId);
-              if (res.reworkTaskId) {
-                if (originTarget) {
-                  taskReplyTargets.set(res.reworkTaskId, originTarget);
-                  taskReplyTargets.delete(event.taskId);
-                }
-                if (originFeishuTarget) {
-                  taskFeishuTargets.set(res.reworkTaskId, originFeishuTarget);
-                  taskFeishuTargets.delete(event.taskId);
-                }
-                if (originEpoch !== undefined) {
-                  taskEpochs.set(res.reworkTaskId, originEpoch);
-                  taskEpochs.delete(event.taskId);
-                }
-                if (originSessionKey !== undefined) {
-                  taskSessionKeys.set(res.reworkTaskId, originSessionKey);
-                  taskSessionKeys.delete(event.taskId);
-                }
-              }
-              if (isWaveAll && waveId) {
-                recordWaveTaskHistory(waveId, event.taskId);
-                if (res.reworkTaskId) {
-                  waveUpdates.get(waveId)?.delete(event.taskId);
-                  recordWaveTaskHistory(waveId, res.reworkTaskId);
-                  progressTracker?.replaceWaveTask(waveId, event.taskId, res.reworkTaskId);
-                  supervisor.ackTaskSettled(event.taskId, {
-                    replacedByTaskId: res.reworkTaskId,
-                  });
-                } else {
-                  supervisor.ackTaskSettled(event.taskId);
-                }
-                return;
-              }
-              if (!callbackEnabled) {
-                for (const card of res.cards) {
-                  if (
-                    shouldSuppressExitCardOnIm(card, {
-                      hadLiveCard,
-                      isFastHeadlessSuccess,
-                      callbackEnabled,
-                    })
-                  ) {
-                    continue;
-                  }
-                  void broadcastToIm(card);
-                }
-              }
-              return;
-            }
-            taskFeishuTargets.delete(event.taskId);
-            if (isWaveAll && waveId) {
-              taskReplyTargets.delete(event.taskId);
-              supervisor.ackTaskSettled(event.taskId);
-              return;
-            }
-            if (callbackEnabled) {
-              enqueueExitCompletion(buildExitCompletionUpdate());
-              return;
-            }
-            for (const card of res.cards) {
-              if (
-                shouldSuppressExitCardOnIm(card, {
-                  hadLiveCard,
-                  isFastHeadlessSuccess,
-                  callbackEnabled,
-                })
-              ) {
-                continue;
-              }
-              void broadcastToIm(card);
-            }
-          })
-          .catch((err) => {
-            taskFeishuTargets.delete(event.taskId);
-            log(
-              `verifyReceiptWithRework error: ${err instanceof Error ? err.message : String(err)}`,
-            );
-            if (isWaveAll && waveId) {
-              taskReplyTargets.delete(event.taskId);
-              supervisor.ackTaskSettled(event.taskId);
-              return;
-            }
-            if (callbackEnabled) {
-              enqueueExitCompletion(buildExitCompletionUpdate());
-            }
-          });
-        return;
-      }
-      taskFeishuTargets.delete(event.taskId);
-      if (isWaveAll && waveId) {
-        taskReplyTargets.delete(event.taskId);
-        supervisor.ackTaskSettled(event.taskId);
-        return;
-      }
-      if (callbackEnabled) {
-        enqueueExitCompletion(buildExitCompletionUpdate());
-        return;
-      }
-      const exitCards = router.socketEventToCards(event);
-      for (const card of exitCards) {
-        if (
-          shouldSuppressExitCardOnIm(card, {
-            hadLiveCard,
-            isFastHeadlessSuccess,
-            callbackEnabled,
-          })
-        ) {
-          continue;
-        }
-        void broadcastToIm(card);
-      }
-      return;
-    }
-    // Note: router.socketEventToCards already applies router.calm.shouldNotifyState on "state" events.
-    const cards = router.socketEventToCards(event);
-    if (progressTracker && event.type === "state" && event.workerKind !== "dreaming") {
-      return;
-    }
-    const blockWaveId =
-      event.type === "block"
-        ? (event.waveId ?? supervisor.getTask(event.taskId)?.waveId)
-        : undefined;
-    const blockReplyTarget =
-      event.type === "block"
-        ? (taskReplyTargets.get(event.taskId) ??
-          (blockWaveId ? waveReplyTargets.get(blockWaveId) : undefined) ??
-          broadcastToIm)
-        : broadcastToIm;
-    for (const card of cards) {
-      void blockReplyTarget(blockWaveId ? withBatchHint(card, blockWaveId) : card).catch((err) => {
-        log(`socket card send error: ${err instanceof Error ? err.message : String(err)}`);
-      });
-    }
-  });
+  socketClient.onEvent((event) => handleDaemonSupervisorEvent(ctx, event));
   await socketClient.connect();
 
   if (recovered.recoveredBlocked.length > 0) {

@@ -35,10 +35,20 @@
   - `PredictivePrefetcher` (`prefetch.ts`): `<40ms` zero-LLM local SQLite FTS5 + slot + `L1ContextGraph` lookup packing `<= 1200B` deduplicated `[Prefetched Context]`.
   - `EvalFlywheel` (`eval-flywheel.ts`) & `DigestQueue` (`digest-queue.ts`): Implicit user-correction detection + explicit negative-feedback capture into `eval_cases` + offline recall eval (`eval_runs`); `pa_digest_queue` briefing buffer & clamped `[0.2, 2.0]` per-source attention weights.
   - `TelemetryLedger` (`telemetry-ledger.ts`): Persistent `telemetry_spans` SQLite table tracking spend, token breakdown, `cacheHitRate`, estimated cache savings, and `promptPrefixSha256`.
-  - Hybrid Memory: `Dreaming + Topic Index + L1VectorStore (sqlite-vec + RRF) + ObeliskAdapter` (RRF-merged with local `L3Ledger` and `^obelisk:` prefix stripping on `drilldown()`).
+  - Hybrid Memory: `Dreaming + Topic Index + L1VectorStore (`node:sqlite` + pure-TS cosine + RRF) + ObeliskAdapter` (RRF-merged with local `L3Ledger` and `^obelisk:` prefix stripping on `drilldown()`).
 - **Track B Ledger (`@pa/memory` + `pa-ledger` CLI + `@obelisk-apps/cli@0.5.0`)**:
   - `L3`: SQLite + FTS5 storing pre-compaction `l3_sessions`, `l3_file_trails`, and `l3_failure_ledger`.
   - `ObeliskAdapter`: Integrates with `@obelisk-apps/cli@0.5.0` via `execFile` array arguments and transparently falls back to `L3Ledger` on unavailability, error, or timeout.
+
+## Module Layout of the Large Components
+
+`router.ts`, `supervisor.ts`, `feishu-adapter.ts`, `daemon.ts` and `cli.ts` hold the class or runtime wiring and re-export their public API; behaviour lives in sibling modules. Extracted class methods take the instance as `self`, and members they need are marked `@internal`.
+
+- **Router**: `router-tools.ts` (tool definitions), `router-ptc.ts` (PTC bindings), `router-turn.ts` (turn loop), `router-verification.ts`, `pi-router-backend.ts`, `router-models.ts`, `worker-callback-prompt.ts`, `completion-report.ts`.
+- **Supervisor**: `supervisor-run-task.ts`, `supervisor-worktrees.ts`, `supervisor-waves.ts`, `supervisor-recovery.ts`, `supervisor-inspect.ts`, `command-risk.ts` (approval heuristics; a guardrail, not a sandbox).
+- **Daemon**: handlers in `daemon-{inbound,task-commands,workspace-commands,dream-commands,admin-commands,cron,webhook,events,router-factory}.ts` share the typed `DaemonContext` (`daemon-context.ts`). `vault-sync-jobs.ts` owns browser/QQ sync timers and QQ alerts; alert cards omit message text unless `PA_QQ_NOTIFY_INCLUDE_TEXT=1`.
+- **CLI**: `cli-*-commands.ts` share `CliContext`; argument parsing is in `command-args.ts`, rendering in `*-format.ts` and `doctor-card.ts`.
+- **Feishu**: `feishu-{inbound,media,content,card-format,payload,schemas,types}.ts`.
 
 ## Phase 2: Zero-Embedding Memory & Dreaming
 

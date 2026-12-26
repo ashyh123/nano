@@ -1212,8 +1212,13 @@ describe("Wave CLI helpers, daemon wake=all/each/block/rework, and Bug 1/2", () 
       expect(line).not.toContain("[pa-daemon]");
     }
 
-    // Bug 6: verify daemon.ts guards waveReplyTargets/waveFeishuTargets writes with !settledWaveIds.has
-    const daemonSource = fs.readFileSync(path.resolve(__dirname, "../daemon.ts"), "utf8");
+    // Bug 6: verify the daemon modules guard waveReplyTargets/waveFeishuTargets writes with !settledWaveIds.has
+    const srcDir = path.resolve(__dirname, "..");
+    const daemonSource = fs
+      .readdirSync(srcDir)
+      .filter((name) => /^daemon.*(?<!\.test)\.ts$/.test(name))
+      .map((name) => fs.readFileSync(path.join(srcDir, name), "utf8"))
+      .join("\n");
     const backfillGuards = daemonSource.match(/!settledWaveIds\.has\(/g) ?? [];
     expect(backfillGuards).toHaveLength(3); // onWaveDispatched + onTaskDispatched + handleInboundMessage backfill
 
