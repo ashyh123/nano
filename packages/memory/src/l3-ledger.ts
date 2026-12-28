@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
+import { renameSync, rmSync } from "node:fs";
 import type { Database } from "./db.js";
-import { buildFtsQueryCandidates } from "./db.js";
+import { buildFtsQueryCandidates, openMemoryDb } from "./db.js";
 
 export interface L3Session {
   id: string;
@@ -130,6 +131,7 @@ function mapFailureRow(row: L3FailureRow): L3FailureEntry {
 }
 
 export class L3Ledger {
+  private workerCopy: { path: string; signature: string } | undefined;
   constructor(private readonly db: Database.Database) {}
 
   appendSession(input: AppendSessionInput): L3Session {
@@ -317,5 +319,55 @@ export class L3Ledger {
       )
       .all(safeLimit) as L3FailureRow[];
     return rows.map(mapFailureRow);
+  }
+
+  /**
+   * Writes a database holding only the L3 ledger tables, so sandboxed workers can use
+   * `pa-ledger` without access to the vault. Skips the copy while the ledger is unchanged.
+   */
+  exportWorkerCopy(destPath: string): string {
+    const signature = JSON.stringify(
+      this.db
+        .prepare(
+          `SELECT (SELECT COUNT(*) || ':' || COALESCE(MAX(rowid), 0) FROM l3_sessions) AS sessions,
+                  (SELECT COUNT(*) || ':' || COALESCE(MAX(id), 0) FROM l3_file_trails) AS trails,
+                  (SELECT COUNT(*) || ':' || COALESCE(MAX(id), 0) || ':' || COUNT(resolution)
+                     FROM l3_failure_ledger) AS failures`,
+        )
+        .get(),
+    );
+    if (this.workerCopy?.path === destPath && this.workerCopy.signature === signature) {
+      return destPath;
+    }
+
+    const tmpPath = `${destPath}.${randomUUID()}.tmp`;
+    try {
+      const copy = openMemoryDb(tmpPath);
+      try {
+        copy.transaction(() => {
+          for (const table of ["l3_sessions", "l3_file_trails", "l3_failure_ledger"]) {
+            const rows = this.db.prepare(`SELECT * FROM ${table}`).all() as Array<
+              Record<string, unknown>
+            >;
+            const columns = Object.keys(rows[0] ?? {});
+            if (columns.length === 0) continue;
+            const placeholders = columns.map(() => "?").join(", ");
+            const insert = copy.prepare(
+              `INSERT INTO ${table} (${columns.join(", ")}) VALUES (${placeholders})`,
+            );
+            for (const row of rows) insert.run(...columns.map((column) => row[column]));
+          }
+        })();
+        // Read-only clients cannot create the shared-memory file that WAL mode needs.
+        copy.pragma("journal_mode = DELETE");
+      } finally {
+        copy.close();
+      }
+      renameSync(tmpPath, destPath);
+    } finally {
+      for (const suffix of ["", "-wal", "-shm"]) rmSync(`${tmpPath}${suffix}`, { force: true });
+    }
+    this.workerCopy = { path: destPath, signature };
+    return destPath;
   }
 }

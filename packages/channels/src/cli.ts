@@ -32,6 +32,7 @@ import {
 } from "@pa/router";
 import { defaultSocketPath, SocketBusClient, TaskSupervisor, TernAdapter } from "@pa/supervisor";
 import {
+  createWorkerDataBoundary,
   CuaWorker,
   DreamingWorker,
   EgoBrowserWorker,
@@ -40,6 +41,7 @@ import {
   SednaRunner,
   TernAgentWorker,
 } from "@pa/workers";
+import { handleAskCommand } from "./ask-command.js";
 import { handleCliAdminCommand } from "./cli-admin-commands.js";
 import {
   CliChannel,
@@ -214,18 +216,30 @@ export async function createCliRuntime(options: CliChannelOptions = {}): Promise
     storePath: path.join(dataDir, "supervisor.db"),
     artifactDir,
   });
+  const dataBoundary = createWorkerDataBoundary({
+    dataDir,
+    dbPath,
+    resolveLedgerDb: () =>
+      memory.l3.exportWorkerCopy(path.join(dataDir, "worker-ledger", "ledger.db")),
+  });
   supervisor.registerRunner(
     "pi",
-    new PiWorker(workerSessionDir ? { sessionDir: workerSessionDir } : {}),
+    new PiWorker({
+      dataBoundary,
+      ...(workerSessionDir ? { sessionDir: workerSessionDir } : {}),
+    }),
   );
-  supervisor.registerRunner("headless", new HeadlessWorker({ artifactDir }));
+  supervisor.registerRunner("headless", new HeadlessWorker({ artifactDir, dataBoundary }));
   supervisor.registerRunner("ego", new EgoBrowserWorker({ workerKind: "ego" }));
   supervisor.registerRunner("sedna", new EgoBrowserWorker({ workerKind: "sedna" }));
   supervisor.registerRunner(
     "cua",
-    new CuaWorker(workerSessionDir ? { sessionDir: workerSessionDir } : {}),
+    new CuaWorker({
+      dataBoundary,
+      ...(workerSessionDir ? { sessionDir: workerSessionDir } : {}),
+    }),
   );
-  supervisor.registerRunner("herdr", new TernAgentWorker({ tern }));
+  supervisor.registerRunner("herdr", new TernAgentWorker({ tern, dataBoundary }));
   supervisor.registerRunner("dreaming", new DreamingWorker({ memory, generator: dreamGenerator }));
   const recovery = supervisor.recover();
   await supervisor.start();
@@ -895,6 +909,16 @@ export async function createCliRuntime(options: CliChannelOptions = {}): Promise
     if (line === "/quit" || line === "/exit") {
       await channel.sendCard(makeSystemCard("Goodbye", "Shutting down CLI session."));
       return false;
+    }
+
+    if (
+      await handleAskCommand(line, {
+        memory,
+        sendCard: (card) => channel.sendCard(card),
+        access: { allowed: true },
+      })
+    ) {
+      return true;
     }
 
     if (

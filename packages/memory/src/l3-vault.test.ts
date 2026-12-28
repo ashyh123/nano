@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { int8DotProduct, MemoryStore, quantizeToInt8 } from "./index.js";
-import type { EmbeddingProvider } from "./l1-vector.js";
+import { type EmbeddingProvider, OpenAiCompatEmbeddingProvider } from "./l1-vector.js";
 
 function makeFakeEmbeddingProvider(model: string, calls: string[]): EmbeddingProvider {
   const encode = (text: string): Float32Array => {
@@ -245,5 +245,37 @@ describe("L3PersonalVault, Dual-Track Privacy & Cascading forget()", () => {
     });
     expect(reingest.status).toBe("skipped_blocked");
     expect(reingest.reason).toBe("forget_blocklist");
+  });
+
+  it("treats a remote OpenAI-compatible endpoint as cloud", async () => {
+    const isLoopback = (baseUrl: string): boolean =>
+      new OpenAiCompatEmbeddingProvider({ baseUrl }).isLoopback;
+    expect(isLoopback("http://127.0.0.1:11434")).toBe(true);
+    expect(isLoopback("http://localhost:1234/v1")).toBe(true);
+    expect(isLoopback("http://[::1]:8080")).toBe(true);
+    expect(isLoopback("https://api.openai.com/v1")).toBe(false);
+    expect(isLoopback("http://192.168.1.5:11434")).toBe(false);
+    expect(isLoopback("http://127.0.0.1.example.com")).toBe(false);
+
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("no network"));
+    const remoteStore = new MemoryStore({
+      dbPath: join(tmpDir, "remote.db"),
+      l0Dir: join(tmpDir, "l0-remote"),
+      embeddingProvider: new OpenAiCompatEmbeddingProvider({ baseUrl: "https://example.com" }),
+    });
+    try {
+      await remoteStore.vault.ingestItem({
+        sourceId: "qq:private:1",
+        externalId: "1",
+        domain: "qq",
+        title: "",
+        rawText: "私密内容",
+        privacyTier: "local_only_sensitive",
+      });
+      expect(fetchSpy).not.toHaveBeenCalled();
+    } finally {
+      remoteStore.close();
+      fetchSpy.mockRestore();
+    }
   });
 });

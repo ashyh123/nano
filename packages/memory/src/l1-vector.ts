@@ -243,6 +243,8 @@ function resolveOpenAiEmbeddingsUrl(baseUrl: string): string {
   return `${trimmed}/v1/embeddings`;
 }
 
+const LOOPBACK_HOST = /^(?:localhost|.+\.localhost|127(?:\.\d{1,3}){3}|\[::1\])$/;
+
 function fitAndNormalizeVector(rawValues: unknown, targetDims: number): Float32Array {
   if (!Array.isArray(rawValues) || rawValues.length === 0) {
     throw new Error("OpenAI-compatible embedding returned empty or invalid vector");
@@ -266,12 +268,15 @@ function fitAndNormalizeVector(rawValues: unknown, targetDims: number): Float32A
 export class OpenAiCompatEmbeddingProvider implements EmbeddingProvider {
   readonly model: string;
   readonly dims: number;
+  /** Only a loopback endpoint keeps text on this machine; anything else counts as cloud. */
+  readonly isLoopback: boolean;
   private readonly endpointUrl: string;
   private readonly apiKey?: string;
   private readonly timeoutMs: number;
 
   constructor(options: OpenAiCompatEmbeddingProviderOptions) {
     this.endpointUrl = resolveOpenAiEmbeddingsUrl(options.baseUrl);
+    this.isLoopback = LOOPBACK_HOST.test(new URL(this.endpointUrl).hostname);
     this.model = options.model?.trim() || DEFAULT_OPENAI_COMPAT_EMBEDDING_MODEL;
     const dims = options.dimensions ?? DEFAULT_EMBEDDING_DIMS;
     if (!Number.isInteger(dims) || dims <= 0) {
@@ -314,6 +319,8 @@ export class OpenAiCompatEmbeddingProvider implements EmbeddingProvider {
           model: this.model,
           input: chunk,
         }),
+        // A redirect could carry private text off this machine.
+        redirect: "error",
         signal: AbortSignal.timeout(this.timeoutMs),
       });
 

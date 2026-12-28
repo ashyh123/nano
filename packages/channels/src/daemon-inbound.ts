@@ -1,6 +1,7 @@
 import type { LayeredCard } from "@pa/protocol";
 import { hasConfiguredLlmKey } from "@pa/router";
 import type { ChannelInboundMessage } from "./adapter.js";
+import { handleAskCommand, resolveAskAccess } from "./ask-command.js";
 import { handleAdminCommand } from "./daemon-admin-commands.js";
 import type { FeishuTargetContext } from "./daemon-config.js";
 import type { DaemonContext, InboundCommand, InboundContext } from "./daemon-context.js";
@@ -134,6 +135,12 @@ export async function handleDaemonInboundMessage(
     options.onCard?.(card);
     await reply(card);
   };
+
+  if (
+    await handleAskCommand(line, { memory, sendCard: sendReply, access: resolveAskAccess(message) })
+  ) {
+    return;
+  }
 
   const command: InboundCommand = { line, sessionKey, reply, sendReply, feishuTarget };
   if (await handleTaskCommand(ctx, command)) {

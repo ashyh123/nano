@@ -537,3 +537,37 @@ export const DreamEvalResultSchema = z.object({
   details: z.array(z.string()).default([]),
 });
 export type DreamEvalResult = z.infer<typeof DreamEvalResultSchema>;
+
+/** One claim in a `/ask` answer, tied to a numbered piece of evidence. */
+export const VaultAskPointSchema = z.object({
+  ref: z.number().int().positive(),
+  point: z.string().trim().min(1).max(400),
+});
+export type VaultAskPoint = z.infer<typeof VaultAskPointSchema>;
+
+/** What the model may reply during `/ask`: search again, or give the final judgement. */
+export const VaultAskReplySchema = z.discriminatedUnion("action", [
+  z.object({
+    action: z.literal("search"),
+    queries: z.array(z.string().trim().min(1).max(80)).min(1).max(5),
+    since: z
+      .string()
+      .regex(/^\d{4}-\d{2}-\d{2}$/)
+      .nullish(),
+    until: z
+      .string()
+      .regex(/^\d{4}-\d{2}-\d{2}$/)
+      .nullish(),
+  }),
+  z.object({
+    action: z.literal("answer"),
+    verdict: z.string().trim().min(1).max(2_000),
+    confidence: z.enum(["high", "medium", "low", "unknown"]),
+    support: z.array(VaultAskPointSchema).max(10).default([]),
+    against: z.array(VaultAskPointSchema).max(10).default([]),
+    freshness: z.string().trim().max(400).default(""),
+    missing: z.array(z.string().trim().min(1).max(200)).max(6).default([]),
+  }),
+]);
+export type VaultAskReply = z.infer<typeof VaultAskReplySchema>;
+export type VaultAskAnswer = Extract<VaultAskReply, { action: "answer" }>;

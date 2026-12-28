@@ -39,6 +39,7 @@ export function buildHelpCard(): LayeredCard {
       "- `/recap` — 查看最新 L2 Rolling Recap",
       "- `/graph <entity>` — 查询 L1 双时态上下文图谱实体及活跃/历史边",
       "- `/obelisk <关键词>` — 检索 Obelisk / L3 历史工程账本",
+      "- `/ask [--qq] <问题>` — 查证浏览记录和书签（`--qq` 加上 QQ）并给出判断；相关片段会发送给云端模型",
       "- `/dream [status|diff|rollback|now [--force]|proposals|approve <id>|reject <id>]`",
       "",
       "**任务与 Worktrees**",

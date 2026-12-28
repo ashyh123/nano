@@ -717,6 +717,8 @@ CREATE TABLE IF NOT EXISTS l3_vault_items (
 
 CREATE INDEX IF NOT EXISTS idx_l3_vault_items_domain_tier_time
   ON l3_vault_items(domain, privacy_tier, occurred_at DESC);
+CREATE INDEX IF NOT EXISTS idx_l3_vault_items_source_time
+  ON l3_vault_items(source_id, occurred_at);
 CREATE INDEX IF NOT EXISTS idx_l3_vault_items_hash
   ON l3_vault_items(content_hash);
 CREATE INDEX IF NOT EXISTS idx_l3_vault_items_expires

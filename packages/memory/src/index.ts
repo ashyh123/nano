@@ -24,7 +24,7 @@ import {
 } from "./l1-vector.js";
 import { L2Compaction } from "./l2-compaction.js";
 import { L3Ledger } from "./l3-ledger.js";
-import { L3PersonalVault } from "./l3-vault.js";
+import { L3PersonalVault, migrateChatChunks } from "./l3-vault.js";
 import { ObeliskAdapter, type ObeliskAdapterOptions } from "./obelisk-adapter.js";
 import { PredictivePrefetcher, type PredictivePrefetcherOptions } from "./prefetch.js";
 import { ProceduralRecipeStore } from "./procedural-recipes.js";
@@ -119,6 +119,7 @@ export class MemoryStore {
       bootstrapFromDir: options.bootstrapL0FromDir,
     });
     this.db = openMemoryDb(options.dbPath);
+    migrateChatChunks(this.db);
     const vectorStore = new L1VectorStore(this.db, options.embeddingProvider ?? null);
     this.l1VectorStore = vectorStore;
     this.l1 = new L1RightBrain(this.db, options.writeBudget, vectorStore);
@@ -127,11 +128,13 @@ export class MemoryStore {
     const inferredLocalProvider =
       options.localEmbeddingProvider !== undefined
         ? options.localEmbeddingProvider
-        : options.embeddingProvider instanceof OpenAiCompatEmbeddingProvider
+        : options.embeddingProvider instanceof OpenAiCompatEmbeddingProvider &&
+            options.embeddingProvider.isLoopback
           ? options.embeddingProvider
           : null;
     const cloudProvider =
-      options.embeddingProvider instanceof OpenAiCompatEmbeddingProvider
+      options.embeddingProvider instanceof OpenAiCompatEmbeddingProvider &&
+      options.embeddingProvider.isLoopback
         ? null
         : (options.embeddingProvider ?? null);
     this.vault = new L3PersonalVault(this.db, {

@@ -13,14 +13,27 @@ import {
   type VaultStats,
 } from "@pa/protocol";
 import type { SqliteDatabase } from "./db.js";
+import { containsHan, containsTerm, extractHanQueryTerms, type HanQueryTerm } from "./han-query.js";
 import type { EmbeddingProvider } from "./l1-vector.js";
 import { truncateUtf8 } from "./system-prompt-budget.js";
 import { parseStringArray, sha256Hex } from "./utils.js";
+import {
+  CHAT_DOMAIN,
+  type ChatPosition,
+  findChatAnchorId,
+  readChatWindow,
+  rebuildAllChatWindows,
+  rebuildChatWindows,
+} from "./vault-chat-chunks.js";
 
 const DEFAULT_CHUNK_CHARS = 800;
 const DEFAULT_CHUNK_OVERLAP = 80;
 const STAGE1_CANDIDATE_LIMIT = 200;
 const RRF_K = 60;
+/** Phrase trigrams overlap the words they span, so they count for less than a full word. */
+const HAN_PHRASE_WEIGHT = 0.5;
+/** Share of the question's word weight a chunk must contain; drops hits on one incidental word. */
+const HAN_MIN_COVERAGE = 0.3;
 
 export interface L3PersonalVaultOptions {
   cloudEmbeddingProvider?: EmbeddingProvider | null;
@@ -131,9 +144,6 @@ interface CandidateChunkRow {
 
 interface EmbeddingRow {
   chunk_id: string;
-  model: string;
-  dims: number;
-  quantization: string;
   vector: Uint8Array;
 }
 
@@ -219,6 +229,51 @@ function chunkText(text: string, maxChars: number, overlapChars: number): string
     start += step;
   }
   return chunks;
+}
+
+/** One-time upgrade (tracked by `user_version`) from one chunk per chat message to windows. */
+export function migrateChatChunks(db: SqliteDatabase): void {
+  const isDone = (): boolean =>
+    (db.prepare("PRAGMA user_version").get() as { user_version: number }).user_version >= 1;
+  if (isDone()) {
+    return;
+  }
+  const run = db.transaction(() => {
+    rebuildAllChatWindows(db, {
+      maxChars: DEFAULT_CHUNK_CHARS,
+      splitText: (text) => chunkText(text, DEFAULT_CHUNK_CHARS, DEFAULT_CHUNK_OVERLAP),
+    });
+    db.exec("PRAGMA user_version = 1");
+  });
+  run();
+}
+
+/** Cuts `content` to `maxBytes` around the passage that covers the most query terms. */
+export function buildSnippet(content: string, query: string, maxBytes: number): string {
+  const text = content.replace(/\s+/g, " ").trim();
+  if (Buffer.byteLength(text, "utf8") <= maxBytes) {
+    return text;
+  }
+  const lower = text.toLowerCase();
+  const terms = containsHan(query)
+    ? extractHanQueryTerms(query).map((t) => t.text)
+    : extractTrigramTokens(query).map((t) => t.toLowerCase());
+  const span = Math.floor(maxBytes / 3);
+  const lead = Math.floor(span / 4);
+  let bestStart = 0;
+  let bestCount = terms.filter((t) => lower.slice(0, span).includes(t)).length;
+  for (const term of terms) {
+    for (let at = lower.indexOf(term); at >= 0; at = lower.indexOf(term, at + term.length)) {
+      const start = Math.max(0, at - lead);
+      const passage = lower.slice(start, start + span);
+      const count = terms.filter((t) => passage.includes(t)).length;
+      if (count > bestCount) {
+        bestCount = count;
+        bestStart = start;
+      }
+    }
+  }
+  return truncateUtf8(bestStart > 0 ? `…${text.slice(bestStart)}` : text, maxBytes);
 }
 
 function escapeTrigramPhrase(token: string): string {
@@ -453,12 +508,19 @@ export class L3PersonalVault {
 
     const existing = this.db
       .prepare(
-        `SELECT id, content_hash, deleted_at
+        `SELECT id, content_hash, deleted_at, domain, occurred_at, rowid AS row_id
          FROM l3_vault_items
          WHERE source_id = ? AND external_id = ?`,
       )
       .get(input.sourceId, input.externalId) as
-      | { id: string; content_hash: string; deleted_at: string | null }
+      | {
+          id: string;
+          content_hash: string;
+          deleted_at: string | null;
+          domain: string;
+          occurred_at: string;
+          row_id: number;
+        }
       | undefined;
 
     if (existing && existing.content_hash === contentHash && existing.deleted_at === null) {
@@ -473,15 +535,19 @@ export class L3PersonalVault {
     const textForChunking = normalizedTitle
       ? `${normalizedTitle}\n${input.rawText}`
       : input.rawText;
-    const chunkTexts = chunkText(textForChunking, this.chunkChars, this.chunkOverlap);
+    const isChat = input.domain === CHAT_DOMAIN;
+    const chunkTexts = isChat
+      ? []
+      : chunkText(textForChunking, this.chunkChars, this.chunkOverlap);
     const itemId = existing?.id ?? `vitem_${randomUUID()}`;
     const isUpdate = Boolean(existing);
 
-    const chunksToWrite = chunkTexts.map((content, idx) => ({
+    let chunksToWrite = chunkTexts.map((content, idx) => ({
       id: `vchk_${randomUUID()}`,
       chunkIndex: idx,
       content,
       contentHash: sha256Hex(content),
+      privacyTier: input.privacyTier,
       tokenEst: Math.ceil(Buffer.byteLength(content, "utf8") / 3),
     }));
 
@@ -570,36 +636,39 @@ export class L3PersonalVault {
           now,
         );
       }
+
+      const touched: ChatPosition[] = [];
+      if (existing?.domain === CHAT_DOMAIN) {
+        touched.push({ occurredAt: existing.occurred_at, rowId: existing.row_id });
+      }
+      if (isChat) {
+        const { row_id: rowId } = this.db
+          .prepare("SELECT rowid AS row_id FROM l3_vault_items WHERE id = ?")
+          .get(itemId) as { row_id: number };
+        touched.push({ occurredAt, rowId });
+      }
+      if (touched.length > 0) {
+        const rebuilt = this.rebuildChat(input.sourceId, touched);
+        chunksToWrite = [
+          ...chunksToWrite,
+          ...rebuilt.map((chunk) => ({ ...chunk, chunkIndex: 0, tokenEst: 0 })),
+        ];
+      }
     });
     writeTx();
 
     let embeddedCount = 0;
-    const provider = this.resolveEmbeddingProviderForTier(input.privacyTier);
-    if (provider && chunksToWrite.length > 0) {
+    // Rebuilt chat windows can include a stricter tier than this message: pick a provider per tier.
+    for (const tier of new Set(chunksToWrite.map((c) => c.privacyTier))) {
+      const provider = this.resolveEmbeddingProviderForTier(tier);
+      if (!provider) {
+        continue;
+      }
       try {
-        const texts = chunksToWrite.map((c) => c.content);
-        const vectors = provider.embedBatch
-          ? await provider.embedBatch(texts)
-          : await Promise.all(texts.map((t) => provider.embed(t)));
-        const insertVec = this.db.prepare(
-          `INSERT OR REPLACE INTO l3_vault_embeddings
-             (chunk_id, model, dims, quantization, content_hash, vector, updated_at)
-           VALUES (?, ?, ?, 'int8', ?, ?, ?)`,
+        embeddedCount += await this.embedChunks(
+          chunksToWrite.filter((c) => c.privacyTier === tier),
+          provider,
         );
-        const vecTx = this.db.transaction(() => {
-          for (let i = 0; i < chunksToWrite.length; i += 1) {
-            const vec = vectors[i];
-            const chunk = chunksToWrite[i];
-            if (!vec || !chunk || vec.length === 0) {
-              continue;
-            }
-            const q = quantizeToInt8(vec);
-            const buf = Buffer.from(q.buffer, q.byteOffset, q.byteLength);
-            insertVec.run(chunk.id, provider.model, q.length, chunk.contentHash, buf, now);
-            embeddedCount += 1;
-          }
-        });
-        vecTx();
       } catch {
         // Non-fatal: FTS5 trigram index remains intact even if embedding fails.
       }
@@ -613,15 +682,51 @@ export class L3PersonalVault {
     };
   }
 
-  private runStage1Query(
-    query: string,
+  private async embedChunks(
+    chunks: Array<{ id: string; content: string }>,
+    provider: EmbeddingProvider,
+  ): Promise<number> {
+    if (chunks.length === 0) {
+      return 0;
+    }
+    const texts = chunks.map((c) => c.content);
+    const vectors = provider.embedBatch
+      ? await provider.embedBatch(texts, "RETRIEVAL_DOCUMENT")
+      : await Promise.all(texts.map((t) => provider.embed(t, "RETRIEVAL_DOCUMENT")));
+    const now = new Date().toISOString();
+    // A chunk can be rebuilt or forgotten while its embedding is in flight: skip vanished ones.
+    const insertVec = this.db.prepare(
+      `INSERT OR REPLACE INTO l3_vault_embeddings
+         (chunk_id, model, dims, quantization, content_hash, vector, updated_at)
+       SELECT id, ?, ?, 'int8', content_hash, ?, ? FROM l3_vault_chunks WHERE id = ?`,
+    );
+    let embeddedCount = 0;
+    const vecTx = this.db.transaction(() => {
+      chunks.forEach((chunk, i) => {
+        const vec = vectors[i];
+        if (!vec || vec.length === 0) {
+          return;
+        }
+        const q = quantizeToInt8(vec);
+        const buf = Buffer.from(q.buffer, q.byteOffset, q.byteLength);
+        embeddedCount += insertVec.run(provider.model, q.length, buf, now, chunk.id).changes;
+      });
+    });
+    vecTx();
+    return embeddedCount;
+  }
+
+  private rebuildChat(sourceId: string, positions: ChatPosition[]) {
+    return rebuildChatWindows(this.db, sourceId, positions, {
+      maxChars: this.chunkChars,
+      splitText: (text) => chunkText(text, this.chunkChars, this.chunkOverlap),
+    });
+  }
+
+  private buildFilter(
     tiers: PrivacyTier[],
     filter: Partial<VaultSearchFilter>,
-    limit: number,
-  ): { rows: CandidateChunkRow[]; usedFallbackLike: boolean } {
-    if (tiers.length === 0) {
-      return { rows: [], usedFallbackLike: false };
-    }
+  ): { where: string[]; params: unknown[] } {
     const where: string[] = ["i.deleted_at IS NULL"];
     const params: unknown[] = [];
 
@@ -644,6 +749,26 @@ export class L3PersonalVault {
     if (filter.until) {
       where.push("c.occurred_at <= ?");
       params.push(filter.until);
+    }
+    return { where, params };
+  }
+
+  private runStage1Query(
+    query: string,
+    tiers: PrivacyTier[],
+    filter: Partial<VaultSearchFilter>,
+    limit: number,
+  ): { rows: CandidateChunkRow[]; usedFallbackLike: boolean } {
+    if (tiers.length === 0) {
+      return { rows: [], usedFallbackLike: false };
+    }
+    const { where, params } = this.buildFilter(tiers, filter);
+
+    if (containsHan(query)) {
+      const terms = extractHanQueryTerms(query);
+      if (terms.length > 0) {
+        return this.runHanStage1Query(terms, where, params, limit);
+      }
     }
 
     const trigramTokens = extractTrigramTokens(query);
@@ -690,7 +815,133 @@ export class L3PersonalVault {
   }
 
   /**
-   * Synchronous FTS5-only search (used by PredictivePrefetcher under 40ms budget).
+   * Stage 1 for Chinese queries. Terms of 3+ chars use the trigram index; two-char words, which the
+   * index cannot match, use one filtered scan. Both sets are then ranked together by IDF.
+   */
+  private runHanStage1Query(
+    terms: HanQueryTerm[],
+    where: string[],
+    params: unknown[],
+    limit: number,
+  ): { rows: CandidateChunkRow[]; usedFallbackLike: boolean } {
+    const whereSql = where.join(" AND ");
+    const columns = `c.id AS chunk_id, c.item_id, i.source_id, c.domain, i.title, c.content,
+             i.source_uri, i.author, c.privacy_tier, c.occurred_at`;
+    const longTerms = terms.filter((t) => t.text.length >= 3);
+    const shortTerms = terms.filter((t) => t.text.length < 3);
+    const documentFrequency = new Map<string, number>();
+    const candidates = new Map<string, CandidateChunkRow>();
+
+    if (longTerms.length > 0) {
+      const countStmt = this.db.prepare(
+        "SELECT COUNT(*) AS n FROM l3_vault_chunks_fts WHERE l3_vault_chunks_fts MATCH ?",
+      );
+      for (const term of longTerms) {
+        const { n } = countStmt.get(escapeTrigramPhrase(term.text)) as { n: number };
+        documentFrequency.set(term.text, n);
+      }
+      const rows = this.db
+        .prepare(
+          `SELECT ${columns}, bm25(l3_vault_chunks_fts) AS bm25_rank
+           FROM l3_vault_chunks_fts
+           JOIN l3_vault_chunks c ON c.rowid = l3_vault_chunks_fts.rowid
+           JOIN l3_vault_items i ON i.id = c.item_id
+           WHERE l3_vault_chunks_fts MATCH ? AND ${whereSql}
+           ORDER BY bm25_rank ASC, c.occurred_at DESC
+           LIMIT ?`,
+        )
+        .all(
+          longTerms.map((t) => escapeTrigramPhrase(t.text)).join(" OR "),
+          ...params,
+          STAGE1_CANDIDATE_LIMIT,
+        ) as CandidateChunkRow[];
+      for (const row of rows) {
+        candidates.set(row.chunk_id, row);
+      }
+    }
+    const usedFallbackLike = candidates.size === 0;
+
+    const { n: totalChunks } = this.db
+      .prepare("SELECT COUNT(*) AS n FROM l3_vault_chunks")
+      .get() as { n: number };
+    const idf = (term: string): number => {
+      const df = Math.min(totalChunks, documentFrequency.get(term) ?? 0);
+      return Math.log(1 + (totalChunks - df + 0.5) / (df + 0.5));
+    };
+
+    if (shortTerms.length > 0) {
+      const likeTerms = shortTerms.map((t) => `%${escapeLike(t.text)}%`);
+      const matched = this.db
+        .prepare(
+          `SELECT c.rowid AS row_id, c.occurred_at,
+                  ${shortTerms.map((_, idx) => `c.content LIKE ? ESCAPE '\\' AS t${idx}`).join(", ")}
+           FROM l3_vault_chunks c
+           JOIN l3_vault_items i ON i.id = c.item_id
+           WHERE ${whereSql}
+             AND (${shortTerms.map(() => "c.content LIKE ? ESCAPE '\\'").join(" OR ")})`,
+        )
+        .all(...likeTerms, ...params, ...likeTerms) as Array<
+        { row_id: number; occurred_at: string } & Record<string, number | string>
+      >;
+      shortTerms.forEach((term, idx) => {
+        documentFrequency.set(term.text, matched.filter((row) => row[`t${idx}`] === 1).length);
+      });
+      const shortIdf = shortTerms.map((term) => idf(term.text));
+      const best = matched
+        .map((row) => ({
+          rowId: row.row_id,
+          occurredAt: row.occurred_at,
+          score: shortIdf.reduce((sum, w, idx) => sum + (row[`t${idx}`] === 1 ? w : 0), 0),
+        }))
+        .sort((a, b) => b.score - a.score || b.occurredAt.localeCompare(a.occurredAt))
+        .slice(0, STAGE1_CANDIDATE_LIMIT);
+      if (best.length > 0) {
+        const rows = this.db
+          .prepare(
+            `SELECT ${columns}, 0 AS bm25_rank
+             FROM l3_vault_chunks c
+             JOIN l3_vault_items i ON i.id = c.item_id
+             WHERE c.rowid IN (${best.map(() => "?").join(", ")})`,
+          )
+          .all(...best.map((b) => b.rowId)) as CandidateChunkRow[];
+        for (const row of rows) {
+          candidates.set(row.chunk_id, row);
+        }
+      }
+    }
+
+    const weighted = terms.map((term) => ({ ...term, weight: idf(term.text) }));
+    const totalWordWeight = weighted.reduce(
+      (sum, t) => sum + (t.kind === "word" ? t.weight : 0),
+      0,
+    );
+    const rows = [...candidates.values()]
+      .map((row) => {
+        const text = row.content.toLowerCase();
+        let wordWeight = 0;
+        let phraseWeight = 0;
+        for (const term of weighted) {
+          if (!containsTerm(text, term.text)) {
+            continue;
+          }
+          if (term.kind === "word") {
+            wordWeight += term.weight;
+          } else {
+            phraseWeight += term.weight;
+          }
+        }
+        return { row, wordWeight, score: wordWeight + HAN_PHRASE_WEIGHT * phraseWeight };
+      })
+      .filter((c) => c.wordWeight > 0 && c.wordWeight >= HAN_MIN_COVERAGE * totalWordWeight)
+      .sort((a, b) => b.score - a.score || b.row.occurred_at.localeCompare(a.row.occurred_at))
+      .slice(0, limit)
+      // Same sign convention as bm25(): more negative is better.
+      .map((c) => ({ ...c.row, bm25_rank: -c.score }));
+    return { rows, usedFallbackLike };
+  }
+
+  /**
+   * Synchronous lexical-only search (used by PredictivePrefetcher under 40ms budget).
    */
   searchFtsSync(query: string, filter?: Partial<VaultSearchFilter>): VaultSearchHit[] {
     const maxTier: PrivacyTier = filter?.maxPrivacyTier ?? "personal_cloud_ok";
@@ -703,13 +954,50 @@ export class L3PersonalVault {
       sourceId: row.source_id,
       domain: row.domain as VaultDomain,
       title: row.title,
-      snippet: truncateUtf8(row.content.replace(/\s+/g, " ").trim(), 240),
+      snippet: buildSnippet(row.content, query, 240),
       sourceUri: row.source_uri ?? undefined,
-      author: row.author ?? undefined,
+      author: row.domain === CHAT_DOMAIN ? undefined : (row.author ?? undefined),
       privacyTier: row.privacy_tier as PrivacyTier,
       occurredAt: row.occurred_at,
       score: Math.max(0.01, 1 + Math.max(0, -row.bm25_rank)),
     }));
+  }
+
+  /** Similarity ranks (1 = closest) of the text candidates that have a vector. */
+  private async rankByVector(
+    query: string,
+    maxTier: PrivacyTier,
+    candidates: CandidateChunkRow[],
+  ): Promise<Map<string, number>> {
+    const provider = this.resolveQueryEmbeddingProvider(maxTier);
+    if (!provider || candidates.length === 0) {
+      return new Map();
+    }
+    const rows = this.db
+      .prepare(
+        `SELECT chunk_id, vector
+         FROM l3_vault_embeddings
+         WHERE model = ? AND dims = ? AND quantization = 'int8'
+           AND chunk_id IN (${candidates.map(() => "?").join(", ")})`,
+      )
+      .all(provider.model, provider.dims, ...candidates.map((c) => c.chunk_id)) as EmbeddingRow[];
+    if (rows.length === 0) {
+      return new Map();
+    }
+    try {
+      const queryVec = quantizeToInt8(await provider.embed(query, "RETRIEVAL_QUERY"));
+      return new Map(
+        rows
+          .map((row) => ({
+            chunkId: row.chunk_id,
+            similarity: int8DotProduct(queryVec, blobToInt8View(row.vector)),
+          }))
+          .sort((a, b) => b.similarity - a.similarity)
+          .map(({ chunkId }, idx) => [chunkId, idx + 1]),
+      );
+    } catch {
+      return new Map(); // Non-fatal: fall back to text rank order.
+    }
   }
 
   async search(query: string, filter?: Partial<VaultSearchFilter>): Promise<VaultSearchResult> {
@@ -730,69 +1018,13 @@ export class L3PersonalVault {
       redactedLocalOnlyCount = hidden.rows.length;
     }
 
-    if (candidates.length === 0) {
-      return {
-        hits: [],
-        redactedLocalOnlyCount,
-        usedVectorRerank: false,
-        usedFallbackLike,
-      };
-    }
-
-    let usedVectorRerank = false;
-    const vectorScores = new Map<string, number>();
-
-    const queryProvider = this.resolveQueryEmbeddingProvider(maxTier);
-    if (queryProvider) {
-      try {
-        const chunkIds = candidates.map((c) => c.chunk_id);
-        const placeholders = chunkIds.map(() => "?").join(", ");
-        const embRows = this.db
-          .prepare(
-            `SELECT chunk_id, model, dims, quantization, vector
-             FROM l3_vault_embeddings
-             WHERE chunk_id IN (${placeholders}) AND model = ?`,
-          )
-          .all(...chunkIds, queryProvider.model) as EmbeddingRow[];
-
-        if (embRows.length > 0) {
-          const queryVec = await queryProvider.embed(query);
-          const qInt8 = quantizeToInt8(queryVec);
-          for (const emb of embRows) {
-            if (emb.quantization === "int8" && emb.vector.byteLength === qInt8.byteLength) {
-              vectorScores.set(emb.chunk_id, int8DotProduct(qInt8, blobToInt8View(emb.vector)));
-            }
-          }
-          usedVectorRerank = vectorScores.size > 0;
-        }
-      } catch {
-        // Non-fatal: fall back to FTS5 rank order.
-      }
-    }
-
-    const ftsRankMap = new Map<string, number>();
-    candidates.forEach((c, idx) => {
-      ftsRankMap.set(c.chunk_id, idx + 1);
-    });
-
-    const vecRankMap = new Map<string, number>();
-    if (usedVectorRerank) {
-      const rankedVec = [...vectorScores.entries()].sort((a, b) => b[1] - a[1]);
-      rankedVec.forEach(([chunkId], idx) => {
-        vecRankMap.set(chunkId, idx + 1);
-      });
-    }
-
+    const vectorRanks = await this.rankByVector(query, maxTier, candidates);
     const merged = candidates
-      .map((row) => {
-        const ftsRank = ftsRankMap.get(row.chunk_id) ?? STAGE1_CANDIDATE_LIMIT;
-        const vecRank = vecRankMap.get(row.chunk_id);
-        const rrfScore =
-          1 / (RRF_K + ftsRank) + (vecRank !== undefined ? 1 / (RRF_K + vecRank) : 0);
-        return {
-          row,
-          score: Math.round(rrfScore * 10000) / 10000,
-        };
+      .map((row, idx) => {
+        const vecRank = vectorRanks.get(row.chunk_id);
+        const score =
+          1 / (RRF_K + idx + 1) + (vecRank === undefined ? 0 : 1 / (RRF_K + vecRank));
+        return { row, score };
       })
       .sort((a, b) => b.score - a.score)
       .slice(0, limit);
@@ -804,15 +1036,15 @@ export class L3PersonalVault {
         sourceId: row.source_id,
         domain: row.domain as VaultDomain,
         title: row.title,
-        snippet: truncateUtf8(row.content.replace(/\s+/g, " ").trim(), 320),
+        snippet: buildSnippet(row.content, query, 320),
         sourceUri: row.source_uri ?? undefined,
-        author: row.author ?? undefined,
+        author: row.domain === CHAT_DOMAIN ? undefined : (row.author ?? undefined),
         privacyTier: row.privacy_tier as PrivacyTier,
         occurredAt: row.occurred_at,
-        score,
+        score: Math.round(score * 10000) / 10000,
       })),
       redactedLocalOnlyCount,
-      usedVectorRerank,
+      usedVectorRerank: vectorRanks.size > 0,
       usedFallbackLike,
     };
   }
@@ -825,11 +1057,11 @@ export class L3PersonalVault {
       .prepare(
         `SELECT id, source_id, external_id, domain, title, raw_text, content_hash, source_uri,
                 author, participants_json, tags_json, meta_json, privacy_tier,
-                occurred_at, ingested_at, updated_at, expires_at, deleted_at
+                occurred_at, ingested_at, updated_at, expires_at, deleted_at, rowid AS row_id
          FROM l3_vault_items
          WHERE id = ? AND deleted_at IS NULL`,
       )
-      .get(itemId) as ItemRow | undefined;
+      .get(itemId) as (ItemRow & { row_id: number }) | undefined;
 
     if (!row) {
       return { found: false, blocked: false };
@@ -847,7 +1079,16 @@ export class L3PersonalVault {
       };
     }
 
-    const fullBuf = Buffer.from(row.raw_text, "utf8");
+    const chatText =
+      row.domain === CHAT_DOMAIN
+        ? readChatWindow(
+            this.db,
+            row.source_id,
+            { occurredAt: row.occurred_at, rowId: row.row_id },
+            tier,
+          )
+        : undefined;
+    const fullBuf = Buffer.from(chatText ?? row.raw_text, "utf8");
     const offset = Math.max(0, options?.offset ?? 0);
     const maxBytes = Math.min(32_768, Math.max(64, options?.maxBytes ?? 4_096));
     const slice = fullBuf.subarray(offset, offset + maxBytes);
@@ -985,7 +1226,7 @@ export class L3PersonalVault {
     const likeTerm = `%${escapeLike(trimmed)}%`;
     const matched = this.db
       .prepare(
-        `SELECT id, source_id, external_id, source_uri
+        `SELECT id, source_id, external_id, source_uri, domain, occurred_at, rowid AS row_id
          FROM l3_vault_items
          WHERE id = ?
             OR source_id = ?
@@ -999,13 +1240,32 @@ export class L3PersonalVault {
       source_id: string;
       external_id: string;
       source_uri: string | null;
+      domain: string;
+      occurred_at: string;
+      row_id: number;
     }>;
 
     if (matched.length === 0) {
       return { items: 0, chunks: 0, embeddings: 0, blockedAdded: 0 };
     }
 
-    const ids = matched.map((m) => m.id);
+    // Forgotten chat text sits in the window's first message's chunks: count and rebuild those too.
+    const chatPositions = new Map<string, ChatPosition[]>();
+    const chunkOwners = new Set(matched.map((m) => m.id));
+    for (const row of matched) {
+      if (row.domain !== CHAT_DOMAIN) {
+        continue;
+      }
+      const position = { occurredAt: row.occurred_at, rowId: row.row_id };
+      const positions = chatPositions.get(row.source_id) ?? [];
+      positions.push(position);
+      chatPositions.set(row.source_id, positions);
+      const anchorId = findChatAnchorId(this.db, row.source_id, position);
+      if (anchorId) {
+        chunkOwners.add(anchorId);
+      }
+    }
+    const ids = [...chunkOwners];
     const placeholders = ids.map(() => "?").join(", ");
     const chunkRow = this.db
       .prepare(`SELECT COUNT(*) AS cnt FROM l3_vault_chunks WHERE item_id IN (${placeholders})`)
@@ -1046,6 +1306,9 @@ export class L3PersonalVault {
       );
       blockedAdded += res.changes;
       deleteItem.run(row.id);
+    }
+    for (const [sourceId, positions] of chatPositions) {
+      this.rebuildChat(sourceId, positions);
     }
 
     return {
