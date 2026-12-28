@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import {
   type BlockEvent,
   type CardAction,
+  type DurableTaskRecord,
   type LayeredCard,
   LayeredCardSchema,
   type MemoryProvenance,
@@ -9,6 +10,7 @@ import {
   type WorkerDoneReceipt,
   WorkerDoneReceiptSchema,
   type WorkerTaskSpec,
+  WorkerTaskSpecSchema,
 } from "@pa/protocol";
 import { formatCompletionReport, presentTaskProgress } from "./completion-report.js";
 import { formatNeedInputBody, matchSlotForNeedInput, tokenizeMeaningful } from "./need-input.js";
@@ -183,6 +185,104 @@ export async function tryAutoAnswerNeedInput(
   return { answered: false, provenance: [] };
 }
 
+function stripReworkSuffix(taskId: string): string {
+  let current = taskId;
+  while (true) {
+    const match = /^(.+)-rework-\d+$/.exec(current);
+    if (!match?.[1]) {
+      return current;
+    }
+    current = match[1];
+  }
+}
+
+function resolveReworkRootTaskId(
+  self: ThinRouter,
+  taskId: string,
+  originalSpec?: WorkerTaskSpec,
+): string {
+  const mapped = self.reworkRootByTaskId.get(taskId);
+  if (mapped) {
+    return mapped;
+  }
+  const metaRoot = originalSpec?.metadata?.reworkOfTaskId;
+  if (typeof metaRoot === "string" && metaRoot.trim().length > 0) {
+    const trimmed = metaRoot.trim();
+    return self.reworkRootByTaskId.get(trimmed) ?? stripReworkSuffix(trimmed);
+  }
+  return stripReworkSuffix(taskId);
+}
+
+export interface RecoverReviewingTaskResult {
+  recovered: boolean;
+  status: "completed" | "failed" | "reworked" | "skipped";
+  reason: string;
+}
+
+export async function recoverReviewingTask(
+  self: ThinRouter,
+  record: DurableTaskRecord,
+): Promise<RecoverReviewingTaskResult> {
+  if (record.status !== "reviewing") {
+    return { recovered: false, status: "skipped", reason: "not_reviewing" };
+  }
+
+  if (!record.receiptJson) {
+    self.supervisor?.finishTaskReview?.(
+      record.taskId,
+      "failed",
+      "Missing receiptJson during reviewing recovery",
+    );
+    return { recovered: true, status: "failed", reason: "missing_receipt" };
+  }
+
+  let parsedReceiptJson: unknown;
+  try {
+    parsedReceiptJson = JSON.parse(record.receiptJson);
+  } catch {
+    self.supervisor?.finishTaskReview?.(
+      record.taskId,
+      "failed",
+      "Corrupted receiptJson during recovery",
+    );
+    return { recovered: true, status: "failed", reason: "corrupted_receipt" };
+  }
+
+  const parsedReceipt = WorkerDoneReceiptSchema.safeParse(parsedReceiptJson);
+  if (!parsedReceipt.success) {
+    self.supervisor?.finishTaskReview?.(
+      record.taskId,
+      "failed",
+      "Corrupted receiptJson during recovery",
+    );
+    return { recovered: true, status: "failed", reason: "corrupted_receipt" };
+  }
+
+  let originalSpec: WorkerTaskSpec | undefined;
+  if (record.specJson) {
+    try {
+      const parsedSpecJson: unknown = JSON.parse(record.specJson);
+      const parsedSpec = WorkerTaskSpecSchema.safeParse(parsedSpecJson);
+      if (parsedSpec.success) {
+        originalSpec = parsedSpec.data;
+      }
+    } catch {
+      // Best-effort: malformed specJson must not block receipt recovery.
+    }
+  }
+
+  const res = await verifyReceiptWithRework(
+    self,
+    parsedReceipt.data,
+    originalSpec ? { originalSpec } : undefined,
+  );
+  return {
+    recovered: true,
+    status: res.needsRework ? "reworked" : (res.review?.status ?? "completed"),
+    reason: res.review?.reason ?? "recovered",
+  };
+}
+
 export async function verifyReceiptWithRework(
   self: ThinRouter,
   receipt: WorkerDoneReceipt,
@@ -190,8 +290,16 @@ export async function verifyReceiptWithRework(
 ): Promise<VerifyReceiptWithReworkResult> {
   const maxAutoReworks = opts?.maxAutoReworks ?? 2;
   const cards = self.verifyReceipt(receipt);
-  const rootTaskId = self.reworkRootByTaskId.get(receipt.taskId) ?? receipt.taskId;
-  const previous = self.reworkAttempts.get(rootTaskId) ?? 0;
+  const rootTaskId = resolveReworkRootTaskId(self, receipt.taskId, opts?.originalSpec);
+  if (rootTaskId !== receipt.taskId) {
+    self.reworkRootByTaskId.set(receipt.taskId, rootTaskId);
+  }
+  const memoryPrevious = self.reworkAttempts.get(rootTaskId) ?? 0;
+  const persistedPrevious =
+    typeof self.supervisor?.durableStore?.getReworkAttempts === "function"
+      ? self.supervisor.durableStore.getReworkAttempts(rootTaskId)
+      : 0;
+  const previous = Math.max(memoryPrevious, persistedPrevious);
   const nextAttempt = previous + 1;
   const itemSlug =
     opts?.originalSpec?.itemSlug ??
@@ -201,7 +309,9 @@ export async function verifyReceiptWithRework(
   const reviewGoal = opts?.originalSpec?.goal ?? receipt.summary;
   const taskBeforeReview = self.supervisor?.getTask?.(receipt.taskId);
   const isTerminal =
-    taskBeforeReview !== undefined && TERMINAL_TASK_STATUSES.has(taskBeforeReview.status);
+    taskBeforeReview !== undefined &&
+    (TERMINAL_TASK_STATUSES.has(taskBeforeReview.status) ||
+      taskBeforeReview.status === "reviewing");
   const isLiveTask = taskBeforeReview !== undefined && !isTerminal;
   const preview = evaluateWorkerReceipt(receipt);
   const willSteerLiveTask =
@@ -239,17 +349,25 @@ export async function verifyReceiptWithRework(
   }
 
   if (nextAttempt <= maxAutoReworks && self.supervisor) {
-    self.reworkAttempts.set(rootTaskId, nextAttempt);
+    let persistedNext: number | undefined;
+    if (typeof self.supervisor.durableStore?.incrementReworkAttempts === "function") {
+      const updated = self.supervisor.durableStore.incrementReworkAttempts(rootTaskId);
+      if (updated > 0) {
+        persistedNext = updated;
+      }
+    }
+    const effectiveAttempt = persistedNext ?? nextAttempt;
+    self.reworkAttempts.set(rootTaskId, effectiveAttempt);
     self.memory.routing.updateByTaskId(receipt.taskId, {
       outcome: "reworked",
       workerKind: receipt.workerKind,
-      reason: `Rework attempt ${nextAttempt}/${maxAutoReworks}: ${(receipt.verification.evidence || review.reason).slice(0, 80)}`,
+      reason: `Rework attempt ${effectiveAttempt}/${maxAutoReworks}: ${(receipt.verification.evidence || review.reason).slice(0, 80)}`,
     });
     const goalLine = opts?.originalSpec?.goal ? `\nGoal: ${opts.originalSpec.goal}` : "";
     const nextLine =
       receipt.nextActions.length > 0 ? `\nNext actions: ${receipt.nextActions.join("; ")}` : "";
     const reworkMessage = [
-      `Rework required for task ${receipt.taskId} (attempt ${nextAttempt}/${maxAutoReworks}).`,
+      `Rework required for task ${receipt.taskId} (attempt ${effectiveAttempt}/${maxAutoReworks}).`,
       `Summary: ${receipt.summary}`,
       `Failed verification: ${receipt.verification.evidence || review.reason}${goalLine}${nextLine}`,
     ].join("\n");
@@ -260,7 +378,7 @@ export async function verifyReceiptWithRework(
     if (isTerminal) {
       if (opts?.originalSpec) {
         const originalSpec = opts.originalSpec;
-        const nextTaskId = `${rootTaskId}-rework-${nextAttempt}`;
+        const nextTaskId = `${rootTaskId}-rework-${effectiveAttempt}`;
         const hasWaveFields =
           originalSpec.waveId !== undefined ||
           originalSpec.wakeMode !== undefined ||
@@ -275,7 +393,7 @@ export async function verifyReceiptWithRework(
             ? {
                 ...(originalSpec.metadata ?? {}),
                 ...(rawMetaKey !== undefined
-                  ? { idempotencyKey: `${rawMetaKey}:rework:${nextAttempt}` }
+                  ? { idempotencyKey: `${rawMetaKey}:rework:${effectiveAttempt}` }
                   : {}),
                 ...(hasWaveFields ? { reworkOfTaskId: originalSpec.taskId } : {}),
               }
@@ -286,7 +404,7 @@ export async function verifyReceiptWithRework(
           instructions: `${originalSpec.instructions}\n\n${reworkMessage}`,
           ...(itemSlug !== undefined ? { itemSlug } : {}),
           ...(rawTopLevelKey !== undefined
-            ? { idempotencyKey: `${rawTopLevelKey}:rework:${nextAttempt}` }
+            ? { idempotencyKey: `${rawTopLevelKey}:rework:${effectiveAttempt}` }
             : {}),
           ...(originalSpec.waveId !== undefined ? { waveId: originalSpec.waveId } : {}),
           ...(originalSpec.wakeMode !== undefined ? { wakeMode: originalSpec.wakeMode } : {}),
@@ -301,7 +419,7 @@ export async function verifyReceiptWithRework(
           routeType: "worker_dispatch",
           workerKind: reworkSpec.workerKind,
           taskId: nextTaskId,
-          reason: `auto_rework:${rootTaskId}:${nextAttempt}/${maxAutoReworks}`,
+          reason: `auto_rework:${rootTaskId}:${effectiveAttempt}/${maxAutoReworks}`,
           outcome: "pending",
         });
         self.dispatchRecordIdByTaskId.set(nextTaskId, reworkRouting.id);
@@ -341,7 +459,7 @@ export async function verifyReceiptWithRework(
       cards,
       review,
       needsRework: true,
-      reworkAttempt: nextAttempt,
+      reworkAttempt: effectiveAttempt,
       reworkMessageSent,
       ...(reworkTaskId ? { reworkTaskId } : {}),
     };

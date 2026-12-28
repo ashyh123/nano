@@ -1,4 +1,5 @@
 export * from "./cua-worker.js";
+export * from "./data-boundary.js";
 export * from "./dreaming-worker.js";
 export * from "./ego-browser-runner.js";
 export * from "./ego-browser-worker.js";

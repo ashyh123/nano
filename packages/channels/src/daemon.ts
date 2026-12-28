@@ -13,8 +13,8 @@ import {
 import type {
   CronJob,
   DreamRunRecord,
+  DurableTaskRecord,
   LayeredCard,
-  WorkerDoneReceipt,
   WorkerTaskSpec,
 } from "@pa/protocol";
 import {
@@ -31,6 +31,7 @@ import {
 } from "@pa/router";
 import { defaultSocketPath, SocketBusClient, TaskSupervisor, TernAdapter } from "@pa/supervisor";
 import {
+  createWorkerDataBoundary,
   CuaWorker,
   DreamingWorker,
   EgoBrowserWorker,
@@ -69,6 +70,11 @@ import { handleDaemonSupervisorEvent } from "./daemon-events.js";
 import { handleDaemonInboundMessage } from "./daemon-inbound.js";
 import { createDaemonRouter } from "./daemon-router-factory.js";
 import { buildDaemonWebhookOptions } from "./daemon-webhook.js";
+import {
+  buildRestartLimitCard,
+  handleRecoveredResume,
+  hydrateReplyBindings,
+} from "./durable-recovery.js";
 import { FeishuAdapter } from "./feishu-adapter.js";
 import {
   FEISHU_LAST_TARGET_FILENAME,
@@ -128,15 +134,6 @@ export {
 
 const MAX_MESSAGE_SESSION_ALIASES = 500;
 
-function isDeniedResumePayload(payload: unknown): boolean {
-  return (
-    typeof payload === "object" &&
-    payload !== null &&
-    "approved" in payload &&
-    (payload as { approved?: unknown }).approved === false
-  );
-}
-
 export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<DaemonRuntime> {
   loadDotEnv(process.cwd());
 
@@ -165,48 +162,62 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
   });
   const dreamGenerator = options.dreamGenerator ?? createDeepSeekDreamPatchGenerator();
   const tern = new TernAdapter();
-  const supervisor = new TaskSupervisor({
+  const taskReplyTargets = new Map<string, ReplyTarget>();
+  const taskFeishuTargets = new Map<string, FeishuTargetContext>();
+  const taskEpochs = new Map<string, number>();
+  const taskSessionKeys = new Map<string, string>();
+
+  const supervisor: TaskSupervisor = new TaskSupervisor({
     socketPath,
     ledger: memory.l3,
     tern,
     storePath: supervisorStorePath,
     artifactDir: path.join(dataDir, "artifacts"),
-    onRecoveredResume: (record, payload) => {
-      const denied = isDeniedResumePayload(payload);
-      const summary = denied
-        ? `Approval denied for recovered task ${record.taskId} (${record.workerKind}): pre-restart worker handle has expired; please re-dispatch if still needed.`
-        : `Recovered blocked task ${record.taskId} (${record.workerKind}) cannot continue because its pre-restart worker handle expired after daemon restart. Please re-dispatch this task.`;
-      const receipt: WorkerDoneReceipt = {
-        taskId: record.taskId,
-        workerKind: record.workerKind,
-        status: "failed",
-        summary,
-        artifacts: [],
-        verification: { passed: false, evidence: summary },
-        fileTrails: [],
-        nextActions: [`Re-dispatch ${record.taskId} if still needed.`],
-      };
-      log(`recovered blocked task resume rejected: ${record.taskId} (denied=${denied})`);
-      // TaskSupervisor.onRecoveredResume ignores return values and only avoids marking
-      // the task "completed" when the callback throws.
-      throw new Error(receipt.summary);
+    onRecoveredResume: async (record, payload): Promise<void> => {
+      await handleRecoveredResume(
+        {
+          durableStore: supervisor.durableStore,
+          dispatch: (spec, opts) => supervisor.dispatch(spec, opts),
+          taskFeishuTargets,
+          taskSessionKeys,
+          taskReplyTargets,
+          log,
+        },
+        record,
+        payload,
+      );
     },
+  });
+  const dataBoundary = createWorkerDataBoundary({
+    dataDir,
+    dbPath,
+    resolveLedgerDb: () =>
+      memory.l3.exportWorkerCopy(path.join(dataDir, "worker-ledger", "ledger.db")),
   });
   supervisor.registerRunner(
     "pi",
-    new PiWorker(workerSessionDir ? { sessionDir: workerSessionDir } : {}),
+    new PiWorker({
+      dataBoundary,
+      ...(workerSessionDir ? { sessionDir: workerSessionDir } : {}),
+      onSessionFileReady: (taskId, sessionFile) => {
+        supervisor.durableStore?.updateTaskSessionFile(taskId, sessionFile);
+      },
+    }),
   );
   supervisor.registerRunner(
     "headless",
-    new HeadlessWorker({ artifactDir: path.join(dataDir, "artifacts") }),
+    new HeadlessWorker({ artifactDir: path.join(dataDir, "artifacts"), dataBoundary }),
   );
   supervisor.registerRunner("ego", new EgoBrowserWorker({ workerKind: "ego" }));
   supervisor.registerRunner("sedna", new EgoBrowserWorker({ workerKind: "sedna" }));
   supervisor.registerRunner(
     "cua",
-    new CuaWorker(workerSessionDir ? { sessionDir: workerSessionDir } : {}),
+    new CuaWorker({
+      dataBoundary,
+      ...(workerSessionDir ? { sessionDir: workerSessionDir } : {}),
+    }),
   );
-  supervisor.registerRunner("herdr", new TernAgentWorker({ tern }));
+  supervisor.registerRunner("herdr", new TernAgentWorker({ tern, dataBoundary }));
   supervisor.registerRunner("dreaming", new DreamingWorker({ memory, generator: dreamGenerator }));
 
   const recovered = supervisor.recover();
@@ -339,10 +350,6 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
   };
 
   const MAX_SETTLED_WAVES = 200;
-  const taskReplyTargets = new Map<string, ReplyTarget>();
-  const taskFeishuTargets = new Map<string, FeishuTargetContext>();
-  const taskEpochs = new Map<string, number>();
-  const taskSessionKeys = new Map<string, string>();
   const waveReplyTargets = new Map<string, ReplyTarget>();
   const waveFeishuTargets = new Map<string, FeishuTargetContext>();
   const waveEpochs = new Map<string, number>();
@@ -1074,17 +1081,85 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
   socketClient.onEvent((event) => handleDaemonSupervisorEvent(ctx, event));
   await socketClient.connect();
 
-  if (recovered.recoveredBlocked.length > 0) {
-    const lines = recovered.recoveredBlocked.map(
+  const hydratedBindingCount = hydrateReplyBindings({
+    tasks: [
+      ...recovered.recoveredBlocked,
+      ...(recovered.parkedRestartLimit ?? []),
+      ...(recovered.recoveredReviewing ?? []),
+    ],
+    durableStore: supervisor.durableStore,
+    taskFeishuTargets,
+    taskSessionKeys,
+    taskReplyTargets,
+    ...(feishu
+      ? {
+          makeFeishuReplyTarget: (target: FeishuTargetContext) => async (card: LayeredCard) => {
+            await feishu.sendCardWithId(card, target.receiveId, target);
+          },
+        }
+      : {}),
+  });
+  if (hydratedBindingCount > 0) {
+    log(`hydrated ${hydratedBindingCount} durable reply binding(s)`);
+  }
+
+  const parkedRestartLimitTasks = recovered.parkedRestartLimit ?? [];
+  const parkedRestartLimitIds = new Set(parkedRestartLimitTasks.map((t) => t.taskId));
+  const nonParkedBlocked = recovered.recoveredBlocked.filter(
+    (t) => !parkedRestartLimitIds.has(t.taskId),
+  );
+  if (nonParkedBlocked.length > 0) {
+    const lines = nonParkedBlocked.map(
       (t) =>
         `- ${t.taskId} [${t.workerKind}] ${t.blockReason ?? "blocked"} — /approve ${t.taskId} | /deny ${t.taskId} | /resume ${t.taskId}`,
     );
     await broadcastCard(
-      makeSystemCard(
-        `Recovered ${recovered.recoveredBlocked.length} Blocked Task(s)`,
-        lines.join("\n"),
-      ),
+      makeSystemCard(`Recovered ${nonParkedBlocked.length} Blocked Task(s)`, lines.join("\n")),
     );
+  }
+  for (const parkedTask of parkedRestartLimitTasks) {
+    const interruptedSteps = supervisor.durableStore?.listInterruptedSteps(parkedTask.taskId);
+    const circuitCard = buildRestartLimitCard(parkedTask, interruptedSteps);
+    options.onCard?.(circuitCard);
+    const targetReply = taskReplyTargets.get(parkedTask.taskId);
+    const targetFeishu = taskFeishuTargets.get(parkedTask.taskId);
+    if (targetReply) {
+      await targetReply(circuitCard).catch((err) => {
+        log(`restart_limit card send error: ${err instanceof Error ? err.message : String(err)}`);
+      });
+    } else if (feishu && targetFeishu) {
+      await feishu
+        .sendCardWithId(circuitCard, targetFeishu.receiveId, targetFeishu)
+        .catch((err) => {
+          log(
+            `restart_limit card feishu send error: ${err instanceof Error ? err.message : String(err)}`,
+          );
+        });
+    } else {
+      await broadcastToIm(circuitCard);
+    }
+  }
+  for (const reviewingTask of recovered.recoveredReviewing ?? []) {
+    const durableRecord = supervisor.durableStore?.getTask(reviewingTask.taskId);
+    if (!durableRecord) {
+      continue;
+    }
+    const taskRouter = getRouterForTask(reviewingTask.taskId) as ThinRouter & {
+      recoverReviewingTask?: (record: DurableTaskRecord) => Promise<unknown>;
+    };
+    if (typeof taskRouter.recoverReviewingTask === "function") {
+      try {
+        void Promise.resolve(taskRouter.recoverReviewingTask(durableRecord)).catch((err) => {
+          log(
+            `recoverReviewingTask error (${reviewingTask.taskId}): ${err instanceof Error ? err.message : String(err)}`,
+          );
+        });
+      } catch (err) {
+        log(
+          `recoverReviewingTask sync error (${reviewingTask.taskId}): ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    }
   }
   if (recovered.settledInterruptedWaves.length > 0) {
     await broadcastCard(

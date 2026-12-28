@@ -7,6 +7,11 @@ import {
   type WorkerContext,
   type WorkerRunner,
 } from "@pa/supervisor";
+import {
+  applyLedgerEnv,
+  createWorkerDataBoundary,
+  type WorkerDataBoundary,
+} from "./data-boundary.js";
 import { DEFAULT_SPILL_THRESHOLD_BYTES, OutputCapture } from "./output-capture.js";
 import { collectGitFileTrails } from "./pi-worker.js";
 import { createProgressBuffer, OUTPUT_FLUSH_CHARS } from "./progress.js";
@@ -29,6 +34,7 @@ export interface HeadlessWorkerOptions {
   maxOutputChars?: number;
   spillThresholdBytes?: number;
   artifactDir?: string;
+  dataBoundary?: WorkerDataBoundary;
 }
 
 interface ParsedCommandSpec {
@@ -70,6 +76,7 @@ function runWithExecFile(
     cwd: string;
     timeoutMs: number;
     signal: AbortSignal;
+    boundary: WorkerDataBoundary;
     onChunk: (chunk: string) => void;
     hasOutput: () => boolean;
   },
@@ -83,13 +90,17 @@ function runWithExecFile(
     const wrapped = wrapCommandWithSeatbelt(command, args, {
       workdir: options.cwd,
       mode: resolveWorkerSandboxMode(),
+      boundary: options.boundary,
     });
     const child = execFile(
       wrapped.command,
       wrapped.args,
       {
         cwd: options.cwd,
-        env: buildSanitizedWorkerEnv(process.env, { stripLlmKeys: true }),
+        env: applyLedgerEnv(
+          buildSanitizedWorkerEnv(process.env, { stripLlmKeys: true }),
+          options.boundary,
+        ),
         timeout: options.timeoutMs,
         signal: options.signal,
         maxBuffer: EXEC_FILE_MAX_BUFFER_BYTES,
@@ -144,6 +155,7 @@ function runWithShellSpawn(
     cwd: string;
     timeoutMs: number;
     signal: AbortSignal;
+    boundary: WorkerDataBoundary;
     onChunk: (chunk: string) => void;
   },
 ): Promise<CommandRunResult> {
@@ -159,12 +171,16 @@ function runWithShellSpawn(
     let killTimer: ReturnType<typeof setTimeout> | undefined;
 
     const mode = resolveWorkerSandboxMode();
-    const env = buildSanitizedWorkerEnv(process.env, { stripLlmKeys: true });
+    const env = applyLedgerEnv(
+      buildSanitizedWorkerEnv(process.env, { stripLlmKeys: true }),
+      options.boundary,
+    );
     const wrapped =
-      mode === "seatbelt"
+      mode !== "off"
         ? wrapCommandWithSeatbelt("/bin/sh", ["-c", command], {
             workdir: options.cwd,
             mode,
+            boundary: options.boundary,
           })
         : undefined;
     const child = wrapped?.sandboxed
@@ -258,6 +274,7 @@ export class HeadlessWorker implements WorkerRunner {
   private readonly defaultTimeoutMs: number;
   private readonly spillThresholdBytes: number;
   private readonly artifactDir?: string;
+  private readonly dataBoundary: WorkerDataBoundary;
 
   constructor(options: HeadlessWorkerOptions = {}) {
     this.exec = options.exec ?? defaultExec;
@@ -266,6 +283,7 @@ export class HeadlessWorker implements WorkerRunner {
     this.spillThresholdBytes =
       options.spillThresholdBytes ?? options.maxOutputChars ?? DEFAULT_SPILL_THRESHOLD_BYTES;
     this.artifactDir = options.artifactDir;
+    this.dataBoundary = options.dataBoundary ?? createWorkerDataBoundary();
   }
 
   async execute(spec: WorkerTaskSpec, ctx: WorkerContext): Promise<WorkerDoneReceipt> {
@@ -367,6 +385,7 @@ export class HeadlessWorker implements WorkerRunner {
             cwd: workdir,
             timeoutMs,
             signal: ctx.signal,
+            boundary: this.dataBoundary,
             onChunk: appendOutput,
             hasOutput: () => capture.hasOutput(),
           })
@@ -374,6 +393,7 @@ export class HeadlessWorker implements WorkerRunner {
             cwd: workdir,
             timeoutMs,
             signal: ctx.signal,
+            boundary: this.dataBoundary,
             onChunk: appendOutput,
           });
     } finally {

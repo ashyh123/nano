@@ -102,6 +102,11 @@ export interface TaskRecord {
   waveIndex?: number;
   waveTotal?: number;
   attempt?: number;
+  sessionFile?: string;
+  consecutiveCrashes?: number;
+  reworkAttempts?: number;
+  replyBindingJson?: string;
+  lastCheckpointAt?: string;
   createdAt: string;
   updatedAt: string;
   receipt?: WorkerDoneReceipt;
@@ -155,6 +160,8 @@ export interface RecoverResult {
   recoveredBlocked: TaskRecord[];
   markedInterrupted: TaskRecord[];
   settledInterruptedWaves: DurableWaveRecord[];
+  recoveredReviewing?: TaskRecord[];
+  parkedRestartLimit?: TaskRecord[];
 }
 
 export interface TaskSupervisorOptions {

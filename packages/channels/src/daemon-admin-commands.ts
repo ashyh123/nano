@@ -3,6 +3,7 @@ import { LayeredCardSchema } from "@pa/protocol";
 import { hasConfiguredLlmKey } from "@pa/router";
 import { parseCronAddArgs, parseDispatchArgs } from "./command-args.js";
 import type { DaemonContext, InboundCommand, InboundContext } from "./daemon-context.js";
+import { persistTaskReplyBinding } from "./durable-recovery.js";
 import { makeSystemCard } from "./formatter.js";
 import { runRemindCommand } from "./reminder-service.js";
 import { formatCronJobsBody } from "./report-format.js";
@@ -21,6 +22,7 @@ export async function handleAdminCommand(
     repoRoot,
     router,
     runOnSessionQueue,
+    supervisor,
     taskEpochs,
     taskFeishuTargets,
     taskReplyTargets,
@@ -149,6 +151,7 @@ export async function handleAdminCommand(
     taskReplyTargets.set(record.taskId, reply);
     if (feishuTarget) {
       taskFeishuTargets.set(record.taskId, feishuTarget);
+      persistTaskReplyBinding(supervisor, record.taskId, feishuTarget, sessionKey);
     }
     const dispatchWaveId = parsed.spec.waveId ?? record.waveId;
     if (dispatchWaveId && !waveSessionKeys.has(dispatchWaveId)) {

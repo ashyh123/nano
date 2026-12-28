@@ -10,6 +10,11 @@ import {
 } from "@pa/protocol";
 import { TernAdapter, type WorkerContext, type WorkerRunner } from "@pa/supervisor";
 import {
+  applyLedgerEnv,
+  createWorkerDataBoundary,
+  type WorkerDataBoundary,
+} from "./data-boundary.js";
+import {
   type BlockedConfirmationAction,
   DEFAULT_BLOCKED_CONFIRM_ACTIONS,
 } from "./herdr-agent-worker.js";
@@ -117,6 +122,7 @@ export interface TernAgentWorkerOptions {
   sandboxMode?: WorkerSandboxMode;
   l0Dir?: string;
   sandboxExecBin?: string;
+  dataBoundary?: WorkerDataBoundary;
 }
 
 function diffTernOutput(previous: string, current: string): string {
@@ -261,6 +267,7 @@ export class TernAgentWorker implements WorkerRunner {
   private readonly sandboxMode?: WorkerSandboxMode;
   private readonly l0Dir?: string;
   private readonly sandboxExecBin?: string;
+  private readonly dataBoundary: WorkerDataBoundary;
 
   constructor(options: TernAgentWorkerOptions = {}) {
     this.tern = options.tern ?? new TernAdapter();
@@ -282,6 +289,7 @@ export class TernAgentWorker implements WorkerRunner {
     this.sandboxMode = options.sandboxMode;
     this.l0Dir = options.l0Dir;
     this.sandboxExecBin = options.sandboxExecBin;
+    this.dataBoundary = options.dataBoundary ?? createWorkerDataBoundary();
   }
 
   private wrapCommandForExecution(
@@ -289,14 +297,18 @@ export class TernAgentWorker implements WorkerRunner {
     spec: WorkerTaskSpec,
     workdir: string,
   ): string[] {
-    const [executable, ...args] = command;
-    if (!executable) {
-      return [...command];
+    if (command.length === 0) {
+      return [];
     }
     const mode = this.sandboxMode ?? resolveTernSandboxMode(process.env, this.sandboxExecBin);
-    if (mode !== "seatbelt") {
+    if (mode === "off") {
       return [...command];
     }
+    // Tern sessions do not inherit this process's environment, so set the variable inline.
+    const ledgerDb = applyLedgerEnv({}, this.dataBoundary).PA_MEMORY_DB;
+    const [executable = "", ...args] = ledgerDb
+      ? ["/usr/bin/env", `PA_MEMORY_DB=${ledgerDb}`, ...command]
+      : command;
     const metadataL0Dir =
       typeof spec.metadata?.l0Dir === "string" && spec.metadata.l0Dir.trim().length > 0
         ? spec.metadata.l0Dir.trim()
@@ -307,6 +319,7 @@ export class TernAgentWorker implements WorkerRunner {
       tmpDir: os.tmpdir(),
       ...(spec.repoRoot ? { repoRoot: spec.repoRoot } : {}),
       ...(effectiveL0Dir ? { l0Dir: effectiveL0Dir } : {}),
+      boundary: this.dataBoundary,
     });
     const wrapped = wrapCommandWithSeatbelt(executable, args, {
       workdir,
@@ -500,7 +513,10 @@ export class TernAgentWorker implements WorkerRunner {
       try {
         const spawned = this.spawnFn(executable, args, {
           cwd: workdir,
-          env: buildSanitizedWorkerEnv(process.env, { stripLlmKeys: false }),
+          env: applyLedgerEnv(
+            buildSanitizedWorkerEnv(process.env, { stripLlmKeys: false }),
+            this.dataBoundary,
+          ),
           stdio: ["pipe", "pipe", "pipe"],
         });
         child = spawned;

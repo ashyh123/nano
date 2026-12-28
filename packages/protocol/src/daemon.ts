@@ -95,6 +95,11 @@ export const DurableTaskRecordSchema = z.object({
   waveTotal: z.number().int().positive().optional(),
   specJson: z.string().optional(),
   receiptJson: z.string().optional(),
+  sessionFile: z.string().optional(),
+  consecutiveCrashes: z.number().int().nonnegative().optional(),
+  reworkAttempts: z.number().int().nonnegative().optional(),
+  replyBindingJson: z.string().optional(),
+  lastCheckpointAt: z.string().optional(),
   error: z.string().optional(),
   createdAt: z.string().min(1),
   updatedAt: z.string().min(1),
@@ -256,3 +261,67 @@ export const QqWebhookPayloadSchema = z.union([
   GenericQqWebhookEventSchema,
 ]);
 export type QqWebhookPayload = z.infer<typeof QqWebhookPayloadSchema>;
+
+// ─── NanoDurable v1 Schemas ───────────────────────────────────────────────────
+
+export const DEFAULT_RESTART_LIMIT = 5;
+
+export const ToolReplayPolicySchema = z.enum(["safe", "handoff_to_llm", "never"]);
+export type ToolReplayPolicy = z.infer<typeof ToolReplayPolicySchema>;
+
+export const DurableStepStatusSchema = z.enum(["running", "completed", "interrupted", "failed"]);
+export type DurableStepStatus = z.infer<typeof DurableStepStatusSchema>;
+
+export const DurableStepRecordSchema = z.object({
+  taskId: z.string().min(1),
+  stepKey: z.string().min(1),
+  status: DurableStepStatusSchema,
+  replayPolicy: ToolReplayPolicySchema,
+  outputJson: z.string().optional(),
+  errorJson: z.string().optional(),
+  updatedAt: z.string().min(1),
+});
+export type DurableStepRecord = z.infer<typeof DurableStepRecordSchema>;
+
+export const DurableSignalRecordSchema = z.object({
+  id: z.string().min(1),
+  taskId: z.string().min(1),
+  signalName: z.string().min(1),
+  payloadJson: z.string().optional(),
+  consumedAt: z.string().optional(),
+  createdAt: z.string().min(1),
+});
+export type DurableSignalRecord = z.infer<typeof DurableSignalRecordSchema>;
+
+export const DurableTimerRecordSchema = z.object({
+  id: z.string().min(1),
+  taskId: z.string().min(1),
+  wakeAt: z.string().min(1),
+  reason: z.string().min(1),
+  firedAt: z.string().optional(),
+  createdAt: z.string().min(1),
+});
+export type DurableTimerRecord = z.infer<typeof DurableTimerRecordSchema>;
+
+export const EffectLedgerStatusSchema = z.enum(["committed", "compensated"]);
+export type EffectLedgerStatus = z.infer<typeof EffectLedgerStatusSchema>;
+
+export const EffectLedgerRecordSchema = z.object({
+  id: z.string().min(1),
+  taskId: z.string().min(1),
+  effectFingerprint: z.string().min(1),
+  kind: z.string().min(1),
+  status: EffectLedgerStatusSchema,
+  approvalNonce: z.string().optional(),
+  createdAt: z.string().min(1),
+});
+export type EffectLedgerRecord = z.infer<typeof EffectLedgerRecordSchema>;
+
+export const TaskReplyBindingSchema = z.object({
+  channel: z.string().min(1),
+  chatId: z.string().optional(),
+  threadId: z.string().optional(),
+  replyToMessageId: z.string().optional(),
+  sessionKey: z.string().optional(),
+});
+export type TaskReplyBinding = z.infer<typeof TaskReplyBindingSchema>;

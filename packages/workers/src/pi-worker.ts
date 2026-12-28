@@ -3,11 +3,13 @@ import path from "node:path";
 import { type Static, Type } from "@mariozechner/pi-ai";
 import {
   createAgentSession,
+  createBashToolDefinition,
   DefaultResourceLoader,
   type ExtensionFactory,
   getAgentDir,
   isToolCallEventType,
   SessionManager,
+  SettingsManager,
   type ToolDefinition,
 } from "@mariozechner/pi-coding-agent";
 import {
@@ -29,15 +31,28 @@ import {
   type WorkerContext,
   type WorkerRunner,
 } from "@pa/supervisor";
+import {
+  applyLedgerEnv,
+  createWorkerDataBoundary,
+  expandToolPath,
+  isPrivateDataPath,
+  type WorkerDataBoundary,
+} from "./data-boundary.js";
 import { subscribeSessionProgress } from "./progress.js";
 import { defaultExec, type ExecFn } from "./sedna-runner.js";
 import { createSessionTelemetryCollector } from "./telemetry.js";
 import { getAbortReasonMessage } from "./utils.js";
-import { checkSensitiveWritePath } from "./worker-sandbox.js";
+import {
+  buildSanitizedWorkerEnv,
+  checkSensitiveWritePath,
+  resolveWorkerSandboxMode,
+  wrapCommandWithSeatbelt,
+} from "./worker-sandbox.js";
 
 const MAX_OUTPUT_BUFFER_CHARS = 32_768;
 const DEFAULT_MAX_SUBMIT_RESULT_REMINDERS = 1;
 const DEFAULT_SOFT_REQUEST_BUDGET = 40;
+const FILE_TOOL_NAMES = new Set<string>(["read", "write", "edit", "grep", "find", "ls"]);
 
 export interface SubmittedPiResult {
   status: "completed" | "failed" | "blocked";
@@ -189,7 +204,11 @@ export interface PiSessionRunInput {
   onProgress?: (kind: ProgressKind, text: string) => void;
   maxSubmitResultReminders?: number;
   softRequestBudget?: number;
+  dataBoundary?: WorkerDataBoundary;
   getSubmittedResult?: () => SubmittedPiResult | undefined;
+  resumeSessionFile?: string;
+  interruptedToolNotice?: string;
+  onSessionFileReady?: (sessionFile: string) => void;
 }
 
 export async function evaluatePiBashToolCall(
@@ -238,6 +257,8 @@ export interface PiWorkerOptions {
   sessionDir?: string;
   maxSubmitResultReminders?: number;
   softRequestBudget?: number;
+  dataBoundary?: WorkerDataBoundary;
+  onSessionFileReady?: (taskId: string, sessionFile: string) => void;
 }
 
 function extractLedgerSessionId(session: {
@@ -274,6 +295,7 @@ export function createPiToolCallExtension(input: {
   bashToolEvaluator?: PiBashToolEvaluator;
   onApprovalRequired?: PiSessionRunInput["onApprovalRequired"];
   l0Dir?: string;
+  dataBoundary?: WorkerDataBoundary;
 }): ExtensionFactory {
   const evaluateBash = input.bashToolEvaluator ?? evaluatePiBashToolCall;
   return (pi) => {
@@ -281,10 +303,20 @@ export function createPiToolCallExtension(input: {
       if (isToolCallEventType("bash", event)) {
         return await evaluateBash(event.input.command, input.onApprovalRequired);
       }
+      // These tools run inside the daemon process, where the Seatbelt sandbox does not apply.
+      const targetPath = FILE_TOOL_NAMES.has(event.toolName)
+        ? extractToolTargetPath(event.input)
+        : undefined;
+      if (
+        targetPath &&
+        input.dataBoundary &&
+        isPrivateDataPath(targetPath, input.dataBoundary, { workdir: input.cwd })
+      ) {
+        return { block: true, reason: `Blocked access to Nano's private data: ${targetPath}` };
+      }
       if (isToolCallEventType("write", event) || isToolCallEventType("edit", event)) {
-        const targetPath = extractToolTargetPath(event.input);
         if (targetPath) {
-          const check = checkSensitiveWritePath(targetPath, {
+          const check = checkSensitiveWritePath(expandToolPath(targetPath), {
             workdir: input.cwd,
             ...(input.l0Dir ? { l0Dir: input.l0Dir } : {}),
           });
@@ -302,6 +334,36 @@ export function createPiToolCallExtension(input: {
   };
 }
 
+/** Pi's `bash` tool, run inside the worker sandbox and without Nano's secrets in its env. */
+export function createSandboxedBashTool(cwd: string, boundary: WorkerDataBoundary): ToolDefinition {
+  const settings = SettingsManager.create(cwd, getAgentDir());
+  const shellPath = settings.getShellPath();
+  const commandPrefix = settings.getShellCommandPrefix();
+  const tool = createBashToolDefinition(cwd, {
+    ...(shellPath ? { shellPath } : {}),
+    ...(commandPrefix ? { commandPrefix } : {}),
+    spawnHook: (context) => {
+      const wrapped = wrapCommandWithSeatbelt(shellPath ?? "/bin/bash", ["-c", context.command], {
+        workdir: context.cwd,
+        mode: resolveWorkerSandboxMode(),
+        boundary,
+      });
+      return {
+        cwd: context.cwd,
+        command: wrapped.sandboxed
+          ? `exec ${[wrapped.command, ...wrapped.args].map(quoteShellArg).join(" ")}`
+          : context.command,
+        env: applyLedgerEnv(buildSanitizedWorkerEnv(context.env, { stripLlmKeys: true }), boundary),
+      };
+    },
+  });
+  return tool as unknown as ToolDefinition;
+}
+
+function quoteShellArg(value: string): string {
+  return `'${value.replace(/'/g, "'\\''")}'`;
+}
+
 export async function defaultPiSessionRunner(
   input: PiSessionRunInput,
 ): Promise<PiSessionRunOutput> {
@@ -316,8 +378,10 @@ export async function defaultPiSessionRunner(
     };
   }
 
+  const dataBoundary = input.dataBoundary ?? createWorkerDataBoundary();
   const approvalExtension = createPiToolCallExtension({
     cwd: input.cwd,
+    dataBoundary,
     bashToolEvaluator: input.bashToolEvaluator,
     onApprovalRequired: input.onApprovalRequired,
   });
@@ -329,12 +393,24 @@ export async function defaultPiSessionRunner(
   });
   await resourceLoader.reload();
 
+  const resumeSessionFile = input.resumeSessionFile?.trim();
   let sessionManager: SessionManager;
-  if (input.sessionDir) {
+  if (resumeSessionFile && fs.existsSync(resumeSessionFile)) {
+    if (input.sessionDir) {
+      fs.mkdirSync(input.sessionDir, { recursive: true });
+    }
+    sessionManager = SessionManager.open(resumeSessionFile, input.sessionDir);
+  } else if (input.sessionDir) {
     fs.mkdirSync(input.sessionDir, { recursive: true });
     sessionManager = SessionManager.create(input.cwd, input.sessionDir);
   } else {
     sessionManager = SessionManager.inMemory();
+  }
+  if (typeof sessionManager.getSessionFile === "function") {
+    const sessionFile = sessionManager.getSessionFile();
+    if (typeof sessionFile === "string" && sessionFile.trim().length > 0) {
+      input.onSessionFileReady?.(sessionFile);
+    }
   }
 
   const startedAt = Date.now();
@@ -342,7 +418,7 @@ export async function defaultPiSessionRunner(
     cwd: input.cwd,
     resourceLoader,
     sessionManager,
-    ...(input.customTools ? { customTools: input.customTools } : {}),
+    customTools: [createSandboxedBashTool(input.cwd, dataBoundary), ...(input.customTools ?? [])],
   });
   const ledgerSessionId = extractLedgerSessionId(session);
   const telemetryCollector = createSessionTelemetryCollector(session);
@@ -442,7 +518,11 @@ export async function defaultPiSessionRunner(
 
     promptActive = true;
     input.onSteeringSubscribe?.(forwardSteering);
-    const fullPrompt = `${input.systemPromptGuidance}\n\n${input.prompt}`;
+    const recoveryNotice = input.interruptedToolNotice?.trim();
+    const effectivePrompt = recoveryNotice
+      ? `[NanoDurable Recovery Notice]\nA non-safe tool call was interrupted before the previous crash:\n${recoveryNotice}\nYou MUST inspect the current state before acting and decide the safest recovery step rather than blindly repeating mutating actions.\n\n${input.prompt}`
+      : input.prompt;
+    const fullPrompt = `${input.systemPromptGuidance}\n\n${effectivePrompt}`;
     await session.prompt(fullPrompt);
     promptActive = false;
     while (pendingFallbackPrompts.length > 0 && !disposed) {
@@ -796,6 +876,8 @@ export class PiWorker implements WorkerRunner {
   private readonly sessionDir?: string;
   private readonly maxSubmitResultReminders?: number;
   private readonly softRequestBudget?: number;
+  private readonly dataBoundary?: WorkerDataBoundary;
+  private readonly onSessionFileReady?: (taskId: string, sessionFile: string) => void;
 
   constructor(options: PiWorkerOptions = {}) {
     this.sessionRunner = options.sessionRunner ?? defaultPiSessionRunner;
@@ -805,6 +887,8 @@ export class PiWorker implements WorkerRunner {
     this.sessionDir = options.sessionDir;
     this.maxSubmitResultReminders = options.maxSubmitResultReminders;
     this.softRequestBudget = options.softRequestBudget;
+    this.dataBoundary = options.dataBoundary;
+    this.onSessionFileReady = options.onSessionFileReady;
   }
 
   async execute(spec: WorkerTaskSpec, ctx: WorkerContext): Promise<WorkerDoneReceipt> {
@@ -862,6 +946,17 @@ export class PiWorker implements WorkerRunner {
       `Instructions:\n${spec.instructions}`,
     ].join("\n\n");
 
+    const resumeSessionFile =
+      typeof spec.metadata?.resumeSessionFile === "string" &&
+      spec.metadata.resumeSessionFile.trim().length > 0
+        ? spec.metadata.resumeSessionFile.trim()
+        : undefined;
+    const interruptedToolNotice =
+      typeof spec.metadata?.interruptedToolNotice === "string" &&
+      spec.metadata.interruptedToolNotice.trim().length > 0
+        ? spec.metadata.interruptedToolNotice.trim()
+        : undefined;
+
     ctx.emitState("running", `Executing Pi agent session for ${spec.taskId}`);
     const runOutput = await this.sessionRunner({
       taskId: spec.taskId,
@@ -870,6 +965,16 @@ export class PiWorker implements WorkerRunner {
       systemPromptGuidance: PA_LEDGER_GUIDANCE,
       ...(this.sessionDir ? { sessionDir: this.sessionDir } : {}),
       customTools,
+      ...(this.dataBoundary ? { dataBoundary: this.dataBoundary } : {}),
+      ...(resumeSessionFile ? { resumeSessionFile } : {}),
+      ...(interruptedToolNotice ? { interruptedToolNotice } : {}),
+      ...(this.onSessionFileReady
+        ? {
+            onSessionFileReady: (sessionFile: string) => {
+              this.onSessionFileReady?.(spec.taskId, sessionFile);
+            },
+          }
+        : {}),
       signal: ctx.signal,
       onApprovalRequired: async (action) => {
         const res = await requestApprovalIfNeeded(ctx, action, this.approvalConfig);

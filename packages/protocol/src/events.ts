@@ -33,6 +33,7 @@ export const BlockEventSchema = z.object({
     "approval_required",
     "missing_input",
     "need_input",
+    "restart_limit",
   ]),
   reason: z.string().min(1),
   choices: z.array(z.string().min(1)).max(6).optional(),

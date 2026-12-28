@@ -1,5 +1,6 @@
 import { ThinRouter } from "@pa/router";
 import type { RouterFactoryContext, ThinRouterOptionsWithWave } from "./daemon-context.js";
+import { persistTaskReplyBinding } from "./durable-recovery.js";
 import { isNeedInputDecisionCard } from "./im-card-policy.js";
 import { isEphemeralSessionKey, type RouterCreateMeta } from "./router-pool.js";
 
@@ -91,6 +92,7 @@ export function createDaemonRouter(
           taskReplyTargets.set(taskId, activeCtx.reply);
           if (activeCtx.feishuTarget) {
             taskFeishuTargets.set(taskId, activeCtx.feishuTarget);
+            persistTaskReplyBinding(supervisor, taskId, activeCtx.feishuTarget, sessionKey);
           }
         }
       }
@@ -126,6 +128,7 @@ export function createDaemonRouter(
         taskReplyTargets.set(record.taskId, activeCtx.reply);
         if (activeCtx.feishuTarget) {
           taskFeishuTargets.set(record.taskId, activeCtx.feishuTarget);
+          persistTaskReplyBinding(supervisor, record.taskId, activeCtx.feishuTarget, sessionKey);
         }
         if (waveId && !settledWaveIds.has(waveId)) {
           waveReplyTargets.set(waveId, activeCtx.reply);

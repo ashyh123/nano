@@ -1,6 +1,11 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import {
+  buildDataBoundaryRules,
+  canonicalizePath,
+  type WorkerDataBoundary,
+} from "./data-boundary.js";
 
 export const DEFAULT_STRIPPED_CHANNEL_SECRET_KEYS = [
   "FEISHU_APP_SECRET",
@@ -23,7 +28,11 @@ export const DEFAULT_STRIPPED_LLM_SECRET_KEYS = [
   "PA_LOCAL_EMBEDDING_API_KEY",
 ] as const;
 
-export type WorkerSandboxMode = "off" | "seatbelt";
+/**
+ * - `private`: only Nano's private data and secrets are off limits.
+ * - `seatbelt`: additionally confines writes to the work directory.
+ */
+export type WorkerSandboxMode = "off" | "private" | "seatbelt";
 
 export interface SanitizeWorkerEnvOptions {
   stripLlmKeys?: boolean;
@@ -59,32 +68,6 @@ function expandHomePrefix(targetPath: string, homeDir: string): string {
     return path.join(homeDir, targetPath.slice(2));
   }
   return targetPath;
-}
-
-function canonicalizePath(inputPath: string): string {
-  const resolved = path.resolve(inputPath);
-  try {
-    return fs.realpathSync(resolved);
-  } catch {
-    // Target may not exist yet; canonicalize the deepest existing ancestor.
-  }
-
-  let current = resolved;
-  const tailSegments: string[] = [];
-  while (true) {
-    const parent = path.dirname(current);
-    if (parent === current) {
-      return resolved;
-    }
-    tailSegments.unshift(path.basename(current));
-    current = parent;
-    try {
-      const realAncestor = fs.realpathSync(current);
-      return path.join(realAncestor, ...tailSegments);
-    } catch {
-      // Keep walking up.
-    }
-  }
 }
 
 function uniquePaths(paths: readonly string[]): string[] {
@@ -225,8 +208,11 @@ export const DEFAULT_TERN_CLI_STATE_DIRS = [
   "Library/Caches/com.google.antigravity",
 ] as const;
 
+/** Defaults to `private`; unknown values do too, so a typo never removes the protection. */
 export function resolveWorkerSandboxMode(env: NodeJS.ProcessEnv = process.env): WorkerSandboxMode {
-  return env.PA_WORKER_SANDBOX?.trim().toLowerCase() === "seatbelt" ? "seatbelt" : "off";
+  const raw = env.PA_WORKER_SANDBOX?.trim().toLowerCase();
+  if (raw === "off" || raw === "0" || raw === "false" || raw === "none") return "off";
+  return raw === "seatbelt" ? "seatbelt" : "private";
 }
 
 function isSandboxExecAvailable(sandboxExecBin = "/usr/bin/sandbox-exec"): boolean {
@@ -258,6 +244,7 @@ export function resolveTernSandboxMode(
 export interface BuildSeatbeltProfileOptions {
   homeDir?: string;
   l0Dir?: string;
+  boundary?: WorkerDataBoundary;
 }
 
 export interface BuildTernSeatbeltProfileOptions {
@@ -268,6 +255,7 @@ export interface BuildTernSeatbeltProfileOptions {
   l0Dir?: string;
   repoRoot?: string;
   homeDir?: string;
+  boundary?: WorkerDataBoundary;
 }
 
 function expandWithCanonicalVariants(rawPaths: readonly string[], homeDir: string): string[] {
@@ -287,6 +275,7 @@ function expandWithCanonicalVariants(rawPaths: readonly string[], homeDir: strin
  * - Allows writing to `[worktreePath, tmpDir, safe CLI state/cache dirs]` plus stdio/tty devices.
  * - Hard-denies writes to `data/l0/` (via regex and explicit subpaths when known).
  * - Hard-denies reads and writes to `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.config/gh`.
+ * - Hard-denies Nano's private data and secrets when `boundary` is given.
  */
 export function buildTernSeatbeltProfile(options: BuildTernSeatbeltProfileOptions): string {
   const homeDir = options.homeDir ?? os.homedir();
@@ -349,6 +338,7 @@ export function buildTernSeatbeltProfile(options: BuildTernSeatbeltProfileOption
     "(deny file-read* file-write*",
     ...credentialDenyClauses,
     ")",
+    ...(options.boundary ? buildDataBoundaryRules(options.boundary) : []),
   ].join("\n");
 }
 
@@ -395,6 +385,15 @@ export function buildMacOsSeatbeltProfile(
     "(deny file-write*",
     ...denyClauses,
     ")",
+    ...(options?.boundary ? buildDataBoundaryRules(options.boundary) : []),
+  ].join("\n");
+}
+
+function buildPrivateDataProfile(boundary: WorkerDataBoundary | undefined): string {
+  return [
+    "(version 1)",
+    "(allow default)",
+    ...(boundary ? buildDataBoundaryRules(boundary) : []),
   ].join("\n");
 }
 
@@ -403,6 +402,7 @@ export interface WrapCommandWithSeatbeltOptions {
   mode?: WorkerSandboxMode;
   extraWriteRoots?: readonly string[];
   l0Dir?: string;
+  boundary?: WorkerDataBoundary;
   profile?: string;
   sandboxExecBin?: string;
 }
@@ -419,7 +419,7 @@ export function wrapCommandWithSeatbelt(
   options: WrapCommandWithSeatbeltOptions,
 ): WrappedCommand {
   const mode = options.mode ?? "off";
-  if (mode !== "seatbelt" || process.platform !== "darwin") {
+  if (mode === "off" || process.platform !== "darwin") {
     return { command, args: [...args], sandboxed: false };
   }
 
@@ -432,9 +432,12 @@ export function wrapCommandWithSeatbelt(
 
   const profile =
     options.profile ??
-    buildMacOsSeatbeltProfile([options.workdir, ...(options.extraWriteRoots ?? [])], {
-      ...(options.l0Dir ? { l0Dir: options.l0Dir } : {}),
-    });
+    (mode === "private"
+      ? buildPrivateDataProfile(options.boundary)
+      : buildMacOsSeatbeltProfile([options.workdir, ...(options.extraWriteRoots ?? [])], {
+          ...(options.l0Dir ? { l0Dir: options.l0Dir } : {}),
+          ...(options.boundary ? { boundary: options.boundary } : {}),
+        }));
 
   return {
     command: sandboxExecBin,

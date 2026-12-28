@@ -237,10 +237,11 @@ describe("PiWorker tool_call extension hook", () => {
 });
 
 describe("resolveWorkerSandboxMode & Seatbelt profile", () => {
-  it("defaults to off and enables seatbelt only when PA_WORKER_SANDBOX=seatbelt", () => {
-    expect(resolveWorkerSandboxMode({})).toBe("off");
+  it("protects private data by default and turns off only when told to", () => {
+    expect(resolveWorkerSandboxMode({})).toBe("private");
+    expect(resolveWorkerSandboxMode({ PA_WORKER_SANDBOX: "docker" })).toBe("private");
     expect(resolveWorkerSandboxMode({ PA_WORKER_SANDBOX: "off" })).toBe("off");
-    expect(resolveWorkerSandboxMode({ PA_WORKER_SANDBOX: "docker" })).toBe("off");
+    expect(resolveWorkerSandboxMode({ PA_WORKER_SANDBOX: "0" })).toBe("off");
     expect(resolveWorkerSandboxMode({ PA_WORKER_SANDBOX: "seatbelt" })).toBe("seatbelt");
     expect(resolveWorkerSandboxMode({ PA_WORKER_SANDBOX: "  SEATBELT " })).toBe("seatbelt");
   });

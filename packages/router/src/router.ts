@@ -12,6 +12,7 @@ import {
 import {
   type BlockEvent,
   type DreamRunRecord,
+  type DurableTaskRecord,
   type ExecutionModePreset,
   type HerdrAgentKind,
   type HerdrAgentSelection,
@@ -105,6 +106,8 @@ import type {
   WorkerReceiptReviewSummary,
 } from "./router-types.js";
 import {
+  type RecoverReviewingTaskResult,
+  recoverReviewingTask,
   tryAutoAnswerNeedInput,
   verifyReceipt,
   verifyReceiptWithRework,
@@ -1379,6 +1382,15 @@ export class ThinRouter {
     opts?: VerifyReceiptWithReworkOptions,
   ): Promise<VerifyReceiptWithReworkResult> {
     return verifyReceiptWithRework(this, receipt, opts);
+  }
+
+  /**
+   * Recovers a crashed task left in `reviewing` status by re-running receipt
+   * verification (archiving deliveries/context on approval, triggering rework
+   * or marking failed on rejection/corruption/missing receipt).
+   */
+  recoverReviewingTask(record: DurableTaskRecord): Promise<RecoverReviewingTaskResult> {
+    return recoverReviewingTask(this, record);
   }
 
   /**

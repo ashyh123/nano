@@ -1,12 +1,26 @@
+import crypto from "node:crypto";
 import { type Database, openSqliteDb } from "@pa/memory";
 import {
+  DEFAULT_RESTART_LIMIT,
+  type DurableSignalRecord,
+  DurableSignalRecordSchema,
+  type DurableStepRecord,
+  DurableStepRecordSchema,
   type DurableTaskRecord,
   DurableTaskRecordSchema,
   type DurableTaskStatus,
+  type DurableTimerRecord,
+  DurableTimerRecordSchema,
   type DurableWaveRecord,
   DurableWaveRecordSchema,
+  type EffectLedgerRecord,
+  EffectLedgerRecordSchema,
   type HerdrAgentKind,
   type TaskJoinPolicy,
+  type TaskReplyBinding,
+  TaskReplyBindingSchema,
+  type ToolReplayPolicy,
+  ToolReplayPolicySchema,
   type UndoTransactionRecord,
   UndoTransactionRecordSchema,
   type WaveStatus,
@@ -44,6 +58,11 @@ CREATE TABLE IF NOT EXISTS supervisor_tasks (
   attempt INTEGER NOT NULL DEFAULT 1,
   spec_json TEXT,
   receipt_json TEXT,
+  session_file TEXT,
+  consecutive_crashes INTEGER NOT NULL DEFAULT 0,
+  rework_attempts INTEGER NOT NULL DEFAULT 0,
+  reply_binding_json TEXT,
+  last_checkpoint_at TEXT,
   error TEXT,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
@@ -107,6 +126,57 @@ CREATE TABLE IF NOT EXISTS supervisor_undo_ledger (
 
 CREATE INDEX IF NOT EXISTS idx_supervisor_undo_ledger_task_created
   ON supervisor_undo_ledger(task_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS durable_steps (
+  task_id TEXT NOT NULL,
+  step_key TEXT NOT NULL,
+  status TEXT NOT NULL,
+  replay_policy TEXT NOT NULL,
+  output_json TEXT,
+  error_json TEXT,
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY (task_id, step_key)
+);
+
+CREATE INDEX IF NOT EXISTS idx_durable_steps_task_status
+  ON durable_steps(task_id, status);
+
+CREATE TABLE IF NOT EXISTS durable_signals (
+  id TEXT PRIMARY KEY,
+  task_id TEXT NOT NULL,
+  signal_name TEXT NOT NULL,
+  payload_json TEXT,
+  consumed_at TEXT,
+  created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_durable_signals_task_pending
+  ON durable_signals(task_id, signal_name, consumed_at);
+
+CREATE TABLE IF NOT EXISTS durable_timers (
+  id TEXT PRIMARY KEY,
+  task_id TEXT NOT NULL,
+  wake_at TEXT NOT NULL,
+  reason TEXT NOT NULL,
+  fired_at TEXT,
+  created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_durable_timers_due
+  ON durable_timers(fired_at, wake_at);
+
+CREATE TABLE IF NOT EXISTS effect_ledger (
+  id TEXT PRIMARY KEY,
+  task_id TEXT NOT NULL,
+  effect_fingerprint TEXT NOT NULL UNIQUE,
+  kind TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'committed',
+  approval_nonce TEXT UNIQUE,
+  created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_effect_ledger_task
+  ON effect_ledger(task_id);
 `;
 
 export interface DurableTaskInput {
@@ -134,6 +204,11 @@ export interface DurableTaskInput {
   specJson?: string;
   receiptJson?: string;
   receipt?: WorkerDoneReceipt;
+  sessionFile?: string;
+  consecutiveCrashes?: number;
+  reworkAttempts?: number;
+  replyBindingJson?: string;
+  lastCheckpointAt?: string;
   error?: string;
   createdAt: string;
   updatedAt: string;
@@ -155,6 +230,29 @@ export interface UpsertTaskExtra {
   waveTotal?: number;
   specJson?: string;
   receiptJson?: string;
+  sessionFile?: string;
+  consecutiveCrashes?: number;
+  reworkAttempts?: number;
+  replyBindingJson?: string;
+  lastCheckpointAt?: string;
+}
+
+export type MemoStepResult<T> =
+  | { status: "executed"; value: T }
+  | { status: "replayed"; value: T }
+  | { status: "handoff_to_llm"; stepKey: string; priorError?: string };
+
+export interface RecordEffectResult {
+  committed: boolean;
+  duplicate: boolean;
+  reason?: "duplicate_effect" | "reused_nonce";
+  record?: EffectLedgerRecord;
+}
+
+export interface RecordTaskCrashResult {
+  consecutiveCrashes: number;
+  parked: boolean;
+  record?: DurableTaskRecord;
 }
 
 export interface WorktreeStatePatch {
@@ -203,9 +301,52 @@ interface TaskRow {
   wave_total: number | null;
   spec_json: string | null;
   receipt_json: string | null;
+  session_file: string | null;
+  consecutive_crashes: number | null;
+  rework_attempts: number | null;
+  reply_binding_json: string | null;
+  last_checkpoint_at: string | null;
   error: string | null;
   created_at: string;
   updated_at: string;
+}
+
+interface StepRow {
+  task_id: string;
+  step_key: string;
+  status: string;
+  replay_policy: string;
+  output_json: string | null;
+  error_json: string | null;
+  updated_at: string;
+}
+
+interface SignalRow {
+  id: string;
+  task_id: string;
+  signal_name: string;
+  payload_json: string | null;
+  consumed_at: string | null;
+  created_at: string;
+}
+
+interface TimerRow {
+  id: string;
+  task_id: string;
+  wake_at: string;
+  reason: string;
+  fired_at: string | null;
+  created_at: string;
+}
+
+interface EffectRow {
+  id: string;
+  task_id: string;
+  effect_fingerprint: string;
+  kind: string;
+  status: string;
+  approval_nonce: string | null;
+  created_at: string;
 }
 
 interface WaveRow {
@@ -260,6 +401,11 @@ const TASK_MIGRATION_COLUMNS: ReadonlyArray<{ name: string; definition: string }
   { name: "wave_index", definition: "INTEGER" },
   { name: "wave_total", definition: "INTEGER" },
   { name: "attempt", definition: "INTEGER NOT NULL DEFAULT 1" },
+  { name: "session_file", definition: "TEXT" },
+  { name: "consecutive_crashes", definition: "INTEGER NOT NULL DEFAULT 0" },
+  { name: "rework_attempts", definition: "INTEGER NOT NULL DEFAULT 0" },
+  { name: "reply_binding_json", definition: "TEXT" },
+  { name: "last_checkpoint_at", definition: "TEXT" },
 ];
 
 function normalizeWorktreeBackendForDb(
@@ -300,10 +446,68 @@ function rowToTask(row: TaskRow): DurableTaskRecord {
     waveTotal: row.wave_total ?? undefined,
     specJson: row.spec_json ?? undefined,
     receiptJson: row.receipt_json ?? undefined,
+    sessionFile: row.session_file ?? undefined,
+    consecutiveCrashes: row.consecutive_crashes ?? 0,
+    reworkAttempts: row.rework_attempts ?? 0,
+    replyBindingJson: row.reply_binding_json ?? undefined,
+    lastCheckpointAt: row.last_checkpoint_at ?? undefined,
     error: row.error ?? undefined,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   });
+}
+
+function rowToStep(row: StepRow): DurableStepRecord {
+  return DurableStepRecordSchema.parse({
+    taskId: row.task_id,
+    stepKey: row.step_key,
+    status: row.status,
+    replayPolicy: row.replay_policy,
+    outputJson: row.output_json ?? undefined,
+    errorJson: row.error_json ?? undefined,
+    updatedAt: row.updated_at,
+  });
+}
+
+function rowToSignal(row: SignalRow): DurableSignalRecord {
+  return DurableSignalRecordSchema.parse({
+    id: row.id,
+    taskId: row.task_id,
+    signalName: row.signal_name,
+    payloadJson: row.payload_json ?? undefined,
+    consumedAt: row.consumed_at ?? undefined,
+    createdAt: row.created_at,
+  });
+}
+
+function rowToTimer(row: TimerRow): DurableTimerRecord {
+  return DurableTimerRecordSchema.parse({
+    id: row.id,
+    taskId: row.task_id,
+    wakeAt: row.wake_at,
+    reason: row.reason,
+    firedAt: row.fired_at ?? undefined,
+    createdAt: row.created_at,
+  });
+}
+
+function rowToEffect(row: EffectRow): EffectLedgerRecord {
+  return EffectLedgerRecordSchema.parse({
+    id: row.id,
+    taskId: row.task_id,
+    effectFingerprint: row.effect_fingerprint,
+    kind: row.kind,
+    status: row.status,
+    approvalNonce: row.approval_nonce ?? undefined,
+    createdAt: row.created_at,
+  });
+}
+
+function formatStepErrorJson(err: unknown): string {
+  if (err instanceof Error) {
+    return JSON.stringify({ name: err.name, message: err.message });
+  }
+  return JSON.stringify({ message: String(err) });
 }
 
 function rowToWave(row: WaveRow): DurableWaveRecord {
@@ -383,7 +587,14 @@ export class DurableTaskStore {
     const existing = new Set(columns.map((c) => c.name));
     for (const col of TASK_MIGRATION_COLUMNS) {
       if (!existing.has(col.name)) {
-        this.db.exec(`ALTER TABLE supervisor_tasks ADD COLUMN ${col.name} ${col.definition}`);
+        try {
+          this.db.exec(`ALTER TABLE supervisor_tasks ADD COLUMN ${col.name} ${col.definition}`);
+        } catch (err) {
+          const message = err instanceof Error ? err.message : String(err);
+          if (!/duplicate column name/i.test(message)) {
+            throw err;
+          }
+        }
       }
     }
     this.db.exec(
@@ -396,6 +607,8 @@ export class DurableTaskStore {
       extra?.receiptJson ??
       record.receiptJson ??
       (record.receipt !== undefined ? JSON.stringify(record.receipt) : undefined);
+    const consecutiveCrashes = extra?.consecutiveCrashes ?? record.consecutiveCrashes;
+    const reworkAttempts = extra?.reworkAttempts ?? record.reworkAttempts;
 
     this.db
       .prepare(
@@ -423,6 +636,11 @@ export class DurableTaskStore {
           wave_total,
           spec_json,
           receipt_json,
+          session_file,
+          consecutive_crashes,
+          rework_attempts,
+          reply_binding_json,
+          last_checkpoint_at,
           error,
           created_at,
           updated_at
@@ -450,6 +668,11 @@ export class DurableTaskStore {
           @waveTotal,
           @specJson,
           @receiptJson,
+          @sessionFile,
+          @consecutiveCrashes,
+          @reworkAttempts,
+          @replyBindingJson,
+          @lastCheckpointAt,
           @error,
           @createdAt,
           @updatedAt
@@ -477,6 +700,11 @@ export class DurableTaskStore {
           wave_total = COALESCE(excluded.wave_total, supervisor_tasks.wave_total),
           spec_json = COALESCE(excluded.spec_json, supervisor_tasks.spec_json),
           receipt_json = COALESCE(excluded.receipt_json, supervisor_tasks.receipt_json),
+          session_file = COALESCE(excluded.session_file, supervisor_tasks.session_file),
+          consecutive_crashes = CASE WHEN @hasConsecutiveCrashes THEN excluded.consecutive_crashes ELSE supervisor_tasks.consecutive_crashes END,
+          rework_attempts = CASE WHEN @hasReworkAttempts THEN excluded.rework_attempts ELSE supervisor_tasks.rework_attempts END,
+          reply_binding_json = COALESCE(excluded.reply_binding_json, supervisor_tasks.reply_binding_json),
+          last_checkpoint_at = COALESCE(excluded.last_checkpoint_at, supervisor_tasks.last_checkpoint_at),
           error = excluded.error,
           updated_at = excluded.updated_at`,
       )
@@ -506,6 +734,14 @@ export class DurableTaskStore {
         waveTotal: extra?.waveTotal ?? record.waveTotal ?? null,
         specJson: extra?.specJson ?? record.specJson ?? null,
         receiptJson: receiptJson ?? null,
+        sessionFile: extra?.sessionFile ?? record.sessionFile ?? null,
+        consecutiveCrashes:
+          consecutiveCrashes !== undefined ? Math.max(0, Math.floor(consecutiveCrashes)) : 0,
+        hasConsecutiveCrashes: consecutiveCrashes !== undefined ? 1 : 0,
+        reworkAttempts: reworkAttempts !== undefined ? Math.max(0, Math.floor(reworkAttempts)) : 0,
+        hasReworkAttempts: reworkAttempts !== undefined ? 1 : 0,
+        replyBindingJson: extra?.replyBindingJson ?? record.replyBindingJson ?? null,
+        lastCheckpointAt: extra?.lastCheckpointAt ?? record.lastCheckpointAt ?? null,
         error: record.error ?? null,
         createdAt: record.createdAt,
         updatedAt: record.updatedAt,
@@ -628,7 +864,7 @@ export class DurableTaskStore {
     const rows = this.db
       .prepare(
         `SELECT * FROM supervisor_tasks
-         WHERE status IN ('queued', 'running', 'blocked')
+         WHERE status IN ('queued', 'running', 'reviewing', 'blocked')
          ORDER BY created_at ASC, rowid ASC`,
       )
       .all() as TaskRow[];
@@ -984,6 +1220,468 @@ export class DurableTaskStore {
       return rows.map(rowToUndo);
     });
     return pruneTx();
+  }
+
+  async memoStep<T>(
+    taskId: string,
+    stepKey: string,
+    policy: ToolReplayPolicy,
+    fn: () => Promise<T> | T,
+  ): Promise<MemoStepResult<T>> {
+    const validatedPolicy = ToolReplayPolicySchema.parse(policy);
+    const existing = this.db
+      .prepare(`SELECT * FROM durable_steps WHERE task_id = ? AND step_key = ?`)
+      .get(taskId, stepKey) as StepRow | undefined;
+
+    if (existing) {
+      if (existing.status === "completed") {
+        const value = (
+          existing.output_json !== null ? JSON.parse(existing.output_json) : undefined
+        ) as T;
+        return { status: "replayed", value };
+      }
+      if (
+        (existing.status === "running" || existing.status === "interrupted") &&
+        validatedPolicy !== "safe"
+      ) {
+        if (existing.status !== "interrupted") {
+          this.db
+            .prepare(
+              `UPDATE durable_steps SET status = 'interrupted', updated_at = ?
+               WHERE task_id = ? AND step_key = ?`,
+            )
+            .run(new Date().toISOString(), taskId, stepKey);
+        }
+        return {
+          status: "handoff_to_llm",
+          stepKey,
+          ...(existing.error_json ? { priorError: existing.error_json } : {}),
+        };
+      }
+    }
+
+    const startIso = new Date().toISOString();
+    this.db
+      .prepare(
+        `INSERT INTO durable_steps (
+          task_id,
+          step_key,
+          status,
+          replay_policy,
+          output_json,
+          error_json,
+          updated_at
+        ) VALUES (?, ?, 'running', ?, NULL, NULL, ?)
+        ON CONFLICT(task_id, step_key) DO UPDATE SET
+          status = 'running',
+          replay_policy = excluded.replay_policy,
+          output_json = NULL,
+          error_json = NULL,
+          updated_at = excluded.updated_at`,
+      )
+      .run(taskId, stepKey, validatedPolicy, startIso);
+
+    try {
+      const value = await fn();
+      const doneIso = new Date().toISOString();
+      const outputJson = value === undefined ? "null" : JSON.stringify(value);
+      const commitTx = this.db.transaction(() => {
+        this.db
+          .prepare(
+            `UPDATE durable_steps
+             SET status = 'completed', output_json = ?, error_json = NULL, updated_at = ?
+             WHERE task_id = ? AND step_key = ?`,
+          )
+          .run(outputJson, doneIso, taskId, stepKey);
+        this.db
+          .prepare(
+            `UPDATE supervisor_tasks
+             SET last_checkpoint_at = ?, consecutive_crashes = 0, updated_at = ?
+             WHERE task_id = ?`,
+          )
+          .run(doneIso, doneIso, taskId);
+      });
+      commitTx();
+      return { status: "executed", value };
+    } catch (err) {
+      const failIso = new Date().toISOString();
+      const errorJson = formatStepErrorJson(err);
+      this.db
+        .prepare(
+          `UPDATE durable_steps
+           SET status = 'failed', error_json = ?, updated_at = ?
+           WHERE task_id = ? AND step_key = ?`,
+        )
+        .run(errorJson, failIso, taskId, stepKey);
+      throw err;
+    }
+  }
+
+  listInterruptedSteps(taskId: string): DurableStepRecord[] {
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM durable_steps
+         WHERE task_id = ? AND status = 'interrupted'
+         ORDER BY updated_at ASC, rowid ASC`,
+      )
+      .all(taskId) as StepRow[];
+    return rows.map(rowToStep);
+  }
+
+  markRunningUnsafeStepsInterrupted(taskId: string): DurableStepRecord[] {
+    const tx = this.db.transaction(() => {
+      const rows = this.db
+        .prepare(
+          `SELECT * FROM durable_steps
+           WHERE task_id = ? AND status = 'running' AND replay_policy != 'safe'
+           ORDER BY updated_at ASC, rowid ASC`,
+        )
+        .all(taskId) as StepRow[];
+      if (rows.length === 0) {
+        return [];
+      }
+      const now = new Date().toISOString();
+      this.db
+        .prepare(
+          `UPDATE durable_steps
+           SET status = 'interrupted', updated_at = ?
+           WHERE task_id = ? AND status = 'running' AND replay_policy != 'safe'`,
+        )
+        .run(now, taskId);
+      return rows.map((row) => rowToStep({ ...row, status: "interrupted", updated_at: now }));
+    });
+    return tx();
+  }
+
+  recordEffect(
+    taskId: string,
+    effectFingerprint: string,
+    kind: string,
+    approvalNonce?: string,
+  ): RecordEffectResult {
+    const normalizedNonce =
+      approvalNonce !== undefined && approvalNonce.length > 0 ? approvalNonce : null;
+
+    const tx = this.db.transaction((): RecordEffectResult => {
+      const existingByFp = this.db
+        .prepare(`SELECT * FROM effect_ledger WHERE effect_fingerprint = ?`)
+        .get(effectFingerprint) as EffectRow | undefined;
+      if (existingByFp) {
+        return {
+          committed: false,
+          duplicate: true,
+          reason: "duplicate_effect",
+          record: rowToEffect(existingByFp),
+        };
+      }
+
+      if (normalizedNonce !== null) {
+        const existingByNonce = this.db
+          .prepare(`SELECT * FROM effect_ledger WHERE approval_nonce = ?`)
+          .get(normalizedNonce) as EffectRow | undefined;
+        if (existingByNonce) {
+          return {
+            committed: false,
+            duplicate: true,
+            reason: "reused_nonce",
+            record: rowToEffect(existingByNonce),
+          };
+        }
+      }
+
+      const id = `eff-${crypto.randomUUID()}`;
+      const createdAt = new Date().toISOString();
+      this.db
+        .prepare(
+          `INSERT INTO effect_ledger (
+            id,
+            task_id,
+            effect_fingerprint,
+            kind,
+            status,
+            approval_nonce,
+            created_at
+          ) VALUES (?, ?, ?, ?, 'committed', ?, ?)`,
+        )
+        .run(id, taskId, effectFingerprint, kind, normalizedNonce, createdAt);
+
+      const record = rowToEffect({
+        id,
+        task_id: taskId,
+        effect_fingerprint: effectFingerprint,
+        kind,
+        status: "committed",
+        approval_nonce: normalizedNonce,
+        created_at: createdAt,
+      });
+      return { committed: true, duplicate: false, record };
+    });
+
+    try {
+      return tx();
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      if (/UNIQUE constraint failed/i.test(message)) {
+        const byFp = this.db
+          .prepare(`SELECT * FROM effect_ledger WHERE effect_fingerprint = ?`)
+          .get(effectFingerprint) as EffectRow | undefined;
+        if (byFp) {
+          return {
+            committed: false,
+            duplicate: true,
+            reason: "duplicate_effect",
+            record: rowToEffect(byFp),
+          };
+        }
+        if (normalizedNonce !== null) {
+          const byNonce = this.db
+            .prepare(`SELECT * FROM effect_ledger WHERE approval_nonce = ?`)
+            .get(normalizedNonce) as EffectRow | undefined;
+          if (byNonce) {
+            return {
+              committed: false,
+              duplicate: true,
+              reason: "reused_nonce",
+              record: rowToEffect(byNonce),
+            };
+          }
+        }
+      }
+      throw err;
+    }
+  }
+
+  hasCommittedEffect(effectFingerprint: string): boolean {
+    const row = this.db
+      .prepare(
+        `SELECT 1 FROM effect_ledger WHERE effect_fingerprint = ? AND status = 'committed' LIMIT 1`,
+      )
+      .get(effectFingerprint);
+    return row !== undefined;
+  }
+
+  isApprovalNonceUsed(nonce: string): boolean {
+    if (!nonce) {
+      return false;
+    }
+    const row = this.db
+      .prepare(`SELECT 1 FROM effect_ledger WHERE approval_nonce = ? LIMIT 1`)
+      .get(nonce);
+    return row !== undefined;
+  }
+
+  enqueueSignal(taskId: string, signalName: string, payload?: unknown): DurableSignalRecord {
+    const id = `sig-${crypto.randomUUID()}`;
+    const payloadJson = payload === undefined ? null : JSON.stringify(payload);
+    const createdAt = new Date().toISOString();
+    this.db
+      .prepare(
+        `INSERT INTO durable_signals (id, task_id, signal_name, payload_json, consumed_at, created_at)
+         VALUES (?, ?, ?, ?, NULL, ?)`,
+      )
+      .run(id, taskId, signalName, payloadJson, createdAt);
+    return rowToSignal({
+      id,
+      task_id: taskId,
+      signal_name: signalName,
+      payload_json: payloadJson,
+      consumed_at: null,
+      created_at: createdAt,
+    });
+  }
+
+  consumeSignal(taskId: string, signalName: string): DurableSignalRecord | undefined {
+    const tx = this.db.transaction(() => {
+      const row = this.db
+        .prepare(
+          `SELECT * FROM durable_signals
+           WHERE task_id = ? AND signal_name = ? AND consumed_at IS NULL
+           ORDER BY created_at ASC, rowid ASC
+           LIMIT 1`,
+        )
+        .get(taskId, signalName) as SignalRow | undefined;
+      if (!row) {
+        return undefined;
+      }
+      const consumedAt = new Date().toISOString();
+      this.db
+        .prepare(`UPDATE durable_signals SET consumed_at = ? WHERE id = ?`)
+        .run(consumedAt, row.id);
+      return rowToSignal({ ...row, consumed_at: consumedAt });
+    });
+    return tx();
+  }
+
+  listPendingSignals(taskId: string): DurableSignalRecord[] {
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM durable_signals
+         WHERE task_id = ? AND consumed_at IS NULL
+         ORDER BY created_at ASC, rowid ASC`,
+      )
+      .all(taskId) as SignalRow[];
+    return rows.map(rowToSignal);
+  }
+
+  scheduleTimer(taskId: string, wakeAt: string, reason: string): DurableTimerRecord {
+    const id = `tmr-${crypto.randomUUID()}`;
+    const createdAt = new Date().toISOString();
+    this.db
+      .prepare(
+        `INSERT INTO durable_timers (id, task_id, wake_at, reason, fired_at, created_at)
+         VALUES (?, ?, ?, ?, NULL, ?)`,
+      )
+      .run(id, taskId, wakeAt, reason, createdAt);
+    return rowToTimer({
+      id,
+      task_id: taskId,
+      wake_at: wakeAt,
+      reason,
+      fired_at: null,
+      created_at: createdAt,
+    });
+  }
+
+  listDueTimers(nowIso?: string): DurableTimerRecord[] {
+    const cutoff = nowIso ?? new Date().toISOString();
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM durable_timers
+         WHERE fired_at IS NULL AND wake_at <= ?
+         ORDER BY wake_at ASC, rowid ASC`,
+      )
+      .all(cutoff) as TimerRow[];
+    return rows.map(rowToTimer);
+  }
+
+  markTimerFired(id: string): boolean {
+    const firedAt = new Date().toISOString();
+    const result = this.db
+      .prepare(`UPDATE durable_timers SET fired_at = ? WHERE id = ? AND fired_at IS NULL`)
+      .run(firedAt, id);
+    return result.changes > 0;
+  }
+
+  updateTaskSessionFile(taskId: string, sessionFile: string): void {
+    this.db
+      .prepare(`UPDATE supervisor_tasks SET session_file = ?, updated_at = ? WHERE task_id = ?`)
+      .run(sessionFile, new Date().toISOString(), taskId);
+  }
+
+  updateTaskReplyBinding(taskId: string, binding: TaskReplyBinding): void {
+    const validated = TaskReplyBindingSchema.parse(binding);
+    this.db
+      .prepare(
+        `UPDATE supervisor_tasks SET reply_binding_json = ?, updated_at = ? WHERE task_id = ?`,
+      )
+      .run(JSON.stringify(validated), new Date().toISOString(), taskId);
+  }
+
+  getTaskReplyBinding(taskId: string): TaskReplyBinding | undefined {
+    const row = this.db
+      .prepare(`SELECT reply_binding_json FROM supervisor_tasks WHERE task_id = ?`)
+      .get(taskId) as { reply_binding_json: string | null } | undefined;
+    if (!row?.reply_binding_json) {
+      return undefined;
+    }
+    try {
+      const parsed = TaskReplyBindingSchema.safeParse(JSON.parse(row.reply_binding_json));
+      return parsed.success ? parsed.data : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  incrementReworkAttempts(taskId: string): number {
+    const tx = this.db.transaction(() => {
+      this.db
+        .prepare(
+          `UPDATE supervisor_tasks
+           SET rework_attempts = rework_attempts + 1, updated_at = ?
+           WHERE task_id = ?`,
+        )
+        .run(new Date().toISOString(), taskId);
+      const row = this.db
+        .prepare(`SELECT rework_attempts FROM supervisor_tasks WHERE task_id = ?`)
+        .get(taskId) as { rework_attempts: number } | undefined;
+      return row ? row.rework_attempts : 0;
+    });
+    return tx();
+  }
+
+  getReworkAttempts(taskId: string): number {
+    const row = this.db
+      .prepare(`SELECT rework_attempts FROM supervisor_tasks WHERE task_id = ?`)
+      .get(taskId) as { rework_attempts: number } | undefined;
+    return row ? row.rework_attempts : 0;
+  }
+
+  recordTaskCrash(taskId: string, maxCrashes = DEFAULT_RESTART_LIMIT): RecordTaskCrashResult {
+    const safeMax = Math.max(1, Math.floor(maxCrashes));
+    const tx = this.db.transaction((): RecordTaskCrashResult => {
+      const existing = this.db
+        .prepare(`SELECT task_id FROM supervisor_tasks WHERE task_id = ?`)
+        .get(taskId);
+      if (!existing) {
+        return { consecutiveCrashes: 0, parked: false };
+      }
+
+      const now = new Date().toISOString();
+      this.db
+        .prepare(
+          `UPDATE supervisor_tasks
+           SET consecutive_crashes = consecutive_crashes + 1, updated_at = ?
+           WHERE task_id = ?`,
+        )
+        .run(now, taskId);
+
+      const countRow = this.db
+        .prepare(`SELECT consecutive_crashes FROM supervisor_tasks WHERE task_id = ?`)
+        .get(taskId) as { consecutive_crashes: number };
+      const count = countRow.consecutive_crashes;
+
+      if (count >= safeMax) {
+        const blockReason = `连续崩溃达到上限 (${count}/${safeMax})，已自动熔断等待处理`;
+        this.db
+          .prepare(
+            `UPDATE supervisor_tasks
+             SET status = 'blocked', block_kind = 'restart_limit', block_reason = ?, updated_at = ?
+             WHERE task_id = ?`,
+          )
+          .run(blockReason, now, taskId);
+        return {
+          consecutiveCrashes: count,
+          parked: true,
+          record: this.getTask(taskId),
+        };
+      }
+
+      return {
+        consecutiveCrashes: count,
+        parked: false,
+        record: this.getTask(taskId),
+      };
+    });
+    return tx();
+  }
+
+  resetRestartLimit(taskId: string): DurableTaskRecord | undefined {
+    const existing = this.getTask(taskId);
+    if (!existing) {
+      return undefined;
+    }
+    this.db
+      .prepare(
+        `UPDATE supervisor_tasks
+         SET consecutive_crashes = 0,
+             block_kind = NULL,
+             block_reason = NULL,
+             status = 'interrupted',
+             updated_at = ?
+         WHERE task_id = ?`,
+      )
+      .run(new Date().toISOString(), taskId);
+    return this.getTask(taskId);
   }
 
   close(): void {

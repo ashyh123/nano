@@ -7,6 +7,7 @@ import type {
   WaveCompletionMeta,
   WorkerCompletionUpdateWithWave,
 } from "./daemon-context.js";
+import { buildRestartLimitCard, persistTaskReplyBinding } from "./durable-recovery.js";
 import { extractMediaFromReceipt } from "./progress-tracker.js";
 import { DEFAULT_SESSION_KEY } from "./router-pool.js";
 import {
@@ -203,6 +204,45 @@ export function handleDaemonSupervisorEvent(
       progressTracker?.onBlock(event);
     }
   }
+  if (event.type === "block" && event.blockKind === "restart_limit") {
+    const taskRecord = supervisor.getTask(event.taskId);
+    const interruptedSteps = supervisor.durableStore?.listInterruptedSteps(event.taskId);
+    const card = buildRestartLimitCard(
+      taskRecord ?? {
+        taskId: event.taskId,
+        goal: event.taskId,
+        blockReason: event.reason,
+      },
+      interruptedSteps,
+    );
+    options.onCard?.(card);
+    const blockWaveId = event.waveId ?? taskRecord?.waveId;
+    const feishuTarget = taskFeishuTargets.get(event.taskId);
+    const boundReply =
+      taskReplyTargets.get(event.taskId) ??
+      (blockWaveId ? waveReplyTargets.get(blockWaveId) : undefined);
+    const outboundCard = blockWaveId ? withBatchHint(card, blockWaveId) : card;
+    if (boundReply) {
+      void boundReply(outboundCard).catch((err) => {
+        log(`restart_limit card send error: ${err instanceof Error ? err.message : String(err)}`);
+      });
+    } else if (ctx.feishu && feishuTarget) {
+      void ctx.feishu
+        .sendCardWithId(outboundCard, feishuTarget.receiveId, feishuTarget)
+        .catch((err) => {
+          log(
+            `restart_limit card feishu send error: ${err instanceof Error ? err.message : String(err)}`,
+          );
+        });
+    } else {
+      void broadcastToIm(outboundCard).catch((err) => {
+        log(
+          `restart_limit card broadcast error: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      });
+    }
+    return;
+  }
   if (event.type === "block" && event.blockKind === "need_input") {
     const prev = activeNeedInputTaskIds.get(event.taskId) ?? 0;
     activeNeedInputTaskIds.set(event.taskId, prev + 1);
@@ -365,6 +405,12 @@ export function handleDaemonSupervisorEvent(
               if (originFeishuTarget) {
                 taskFeishuTargets.set(res.reworkTaskId, originFeishuTarget);
                 taskFeishuTargets.delete(event.taskId);
+                persistTaskReplyBinding(
+                  supervisor,
+                  res.reworkTaskId,
+                  originFeishuTarget,
+                  originSessionKey,
+                );
               }
               if (originEpoch !== undefined) {
                 taskEpochs.set(res.reworkTaskId, originEpoch);

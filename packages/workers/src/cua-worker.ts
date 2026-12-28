@@ -10,6 +10,7 @@ import {
   type WorkerContext,
   type WorkerRunner,
 } from "@pa/supervisor";
+import type { WorkerDataBoundary } from "./data-boundary.js";
 import {
   createAskRouterTool,
   createSubmitResultTool,
@@ -200,6 +201,7 @@ export interface CuaWorkerOptions {
   sessionDir?: string;
   maxSubmitResultReminders?: number;
   softRequestBudget?: number;
+  dataBoundary?: WorkerDataBoundary;
 }
 
 export class CuaWorker implements WorkerRunner {
@@ -212,6 +214,7 @@ export class CuaWorker implements WorkerRunner {
   private readonly sessionDir?: string;
   private readonly maxSubmitResultReminders?: number;
   private readonly softRequestBudget?: number;
+  private readonly dataBoundary?: WorkerDataBoundary;
 
   constructor(options: CuaWorkerOptions = {}) {
     this.sessionRunner = options.sessionRunner ?? defaultPiSessionRunner;
@@ -222,6 +225,7 @@ export class CuaWorker implements WorkerRunner {
     this.sessionDir = options.sessionDir;
     this.maxSubmitResultReminders = options.maxSubmitResultReminders;
     this.softRequestBudget = options.softRequestBudget;
+    this.dataBoundary = options.dataBoundary;
   }
 
   async execute(spec: WorkerTaskSpec, ctx: WorkerContext): Promise<WorkerDoneReceipt> {
@@ -288,6 +292,7 @@ export class CuaWorker implements WorkerRunner {
       systemPromptGuidance,
       ...(this.sessionDir ? { sessionDir: this.sessionDir } : {}),
       customTools,
+      ...(this.dataBoundary ? { dataBoundary: this.dataBoundary } : {}),
       signal: ctx.signal,
       bashToolEvaluator: evaluateCuaBashToolCall,
       onApprovalRequired: async (action) => {
