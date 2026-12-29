@@ -317,4 +317,32 @@ describe("L3PersonalVault, Dual-Track Privacy & Cascading forget()", () => {
       withLocal.close();
     }
   });
+  it("collapses repeated browser titles and ranks often-revisited pages first", async () => {
+    const ingest = (externalId: string, title: string, visitCount: number, domain = "browser") =>
+      store.vault.ingestItem({
+        sourceId: domain === "qq" ? "qq:group:1" : "chromium_history:default",
+        externalId,
+        domain: domain as "browser",
+        title,
+        rawText: `${title}\nhttps://example.com/${externalId}`,
+        privacyTier: "local_only_sensitive",
+        meta: { visitCount },
+      });
+    for (const n of [1, 2, 3, 4]) {
+      await ingest(`dup-${n}`, "Pricing | Example Hosting", 1);
+    }
+    await ingest("rare", "Hosting pricing comparison", 1);
+    await ingest("frequent", "Hosting pricing dashboard", 40);
+
+    const hits = store.vault.searchFtsSync("hosting pricing", {
+      limit: 5,
+      maxPrivacyTier: "local_only_sensitive",
+      domain: "browser",
+    });
+    const titles = hits.map((h) => h.title);
+    expect(titles.filter((t) => t === "Pricing | Example Hosting")).toHaveLength(1);
+    expect(titles.indexOf("Hosting pricing dashboard")).toBeLessThan(
+      titles.indexOf("Hosting pricing comparison"),
+    );
+  });
 });

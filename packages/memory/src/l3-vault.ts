@@ -30,6 +30,41 @@ const DEFAULT_CHUNK_CHARS = 800;
 const DEFAULT_CHUNK_OVERLAP = 80;
 const STAGE1_CANDIDATE_LIMIT = 200;
 const RRF_K = 60;
+/** Browser items carry `meta.visitCount`; other connectors leave it NULL (treated as 1). */
+const VISIT_COUNT_COLUMN = "json_extract(i.meta_json, '$.visitCount') AS visit_count";
+/** Relevance multiplier per log-visit: 3 visits ≈ ×1.16, 100 visits ≈ ×1.69. */
+const VISIT_BOOST = 0.15;
+
+/**
+ * Final Stage-1 ordering: boosts often-revisited pages and keeps one hit per (domain, title),
+ * so a site that reuses one title across many URLs cannot fill every slot. Chat windows are
+ * never collapsed: their title is the conversation name, not the content.
+ */
+function rerankStage1(rows: CandidateChunkRow[], limit: number): CandidateChunkRow[] {
+  const scored = rows
+    .map((row, idx) => {
+      const visits = Math.max(1, Number(row.visit_count ?? 1) || 1);
+      const relevance = Math.max(0, -row.bm25_rank) * (1 + VISIT_BOOST * Math.log(visits));
+      return { row, idx, visits, relevance };
+    })
+    .sort((a, b) => b.relevance - a.relevance || b.visits - a.visits || a.idx - b.idx);
+  const seenTitles = new Set<string>();
+  const out: CandidateChunkRow[] = [];
+  for (const { row, relevance } of scored) {
+    if (row.domain !== CHAT_DOMAIN) {
+      const key = `${row.domain}\u0000${row.title.trim().toLowerCase()}`;
+      if (seenTitles.has(key)) {
+        continue;
+      }
+      seenTitles.add(key);
+    }
+    out.push({ ...row, bm25_rank: -relevance });
+    if (out.length >= limit) {
+      break;
+    }
+  }
+  return out;
+}
 /** Phrase trigrams overlap the words they span, so they count for less than a full word. */
 const HAN_PHRASE_WEIGHT = 0.5;
 /** Share of the question's word weight a chunk must contain; drops hits on one incidental word. */
@@ -140,6 +175,7 @@ interface CandidateChunkRow {
   privacy_tier: string;
   occurred_at: string;
   bm25_rank: number;
+  visit_count: number | null;
 }
 
 interface EmbeddingRow {
@@ -833,7 +869,7 @@ export class L3PersonalVault {
       const ftsExpr = trigramTokens.map(escapeTrigramPhrase).join(" OR ");
       const sql = `
         SELECT c.id AS chunk_id, c.item_id, i.source_id, c.domain, i.title, c.content,
-               i.source_uri, i.author, c.privacy_tier, c.occurred_at,
+               i.source_uri, i.author, c.privacy_tier, c.occurred_at, ${VISIT_COUNT_COLUMN},
                bm25(l3_vault_chunks_fts) AS bm25_rank
         FROM l3_vault_chunks_fts
         JOIN l3_vault_chunks c ON c.rowid = l3_vault_chunks_fts.rowid
@@ -856,7 +892,7 @@ export class L3PersonalVault {
     const likeTerm = `%${escapeLike(needle)}%`;
     const sql = `
       SELECT c.id AS chunk_id, c.item_id, i.source_id, c.domain, i.title, c.content,
-             i.source_uri, i.author, c.privacy_tier, c.occurred_at,
+             i.source_uri, i.author, c.privacy_tier, c.occurred_at, ${VISIT_COUNT_COLUMN},
              0 AS bm25_rank
       FROM l3_vault_chunks c
       JOIN l3_vault_items i ON i.id = c.item_id
@@ -883,7 +919,7 @@ export class L3PersonalVault {
   ): { rows: CandidateChunkRow[]; usedFallbackLike: boolean } {
     const whereSql = where.join(" AND ");
     const columns = `c.id AS chunk_id, c.item_id, i.source_id, c.domain, i.title, c.content,
-             i.source_uri, i.author, c.privacy_tier, c.occurred_at`;
+             i.source_uri, i.author, c.privacy_tier, c.occurred_at, ${VISIT_COUNT_COLUMN}`;
     const longTerms = terms.filter((t) => t.text.length >= 3);
     const shortTerms = terms.filter((t) => t.text.length < 3);
     const documentFrequency = new Map<string, number>();
@@ -1004,7 +1040,8 @@ export class L3PersonalVault {
     const maxTier: PrivacyTier = filter?.maxPrivacyTier ?? "personal_cloud_ok";
     const limit = Math.min(50, Math.max(1, filter?.limit ?? 5));
     const tiers = allowedTiersUpTo(maxTier);
-    const { rows } = this.runStage1Query(query, tiers, filter ?? {}, limit);
+    const { rows: pool } = this.runStage1Query(query, tiers, filter ?? {}, Math.max(50, limit * 10));
+    const rows = rerankStage1(pool, limit);
     return rows.map((row) => ({
       chunkId: row.chunk_id,
       itemId: row.item_id,
@@ -1062,12 +1099,9 @@ export class L3PersonalVault {
     const limit = Math.min(50, Math.max(1, filter?.limit ?? 10));
     const allowedTiers = allowedTiersUpTo(maxTier);
 
-    const { rows: candidates, usedFallbackLike } = this.runStage1Query(
-      query,
-      allowedTiers,
-      filter ?? {},
-      STAGE1_CANDIDATE_LIMIT,
-    );
+    const stage1 = this.runStage1Query(query, allowedTiers, filter ?? {}, STAGE1_CANDIDATE_LIMIT);
+    const candidates = rerankStage1(stage1.rows, STAGE1_CANDIDATE_LIMIT);
+    const { usedFallbackLike } = stage1;
 
     let redactedLocalOnlyCount = 0;
     if (PRIVACY_TIER_RANK[maxTier] < PRIVACY_TIER_RANK.local_only_sensitive) {
