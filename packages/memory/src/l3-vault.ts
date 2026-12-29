@@ -682,6 +682,63 @@ export class L3PersonalVault {
     };
   }
 
+  /**
+   * Embeds live chunks that have no current vector (missing, other model/dims, or stale hash),
+   * newest first, honouring the same per-tier provider rules as ingest. Stops on the first
+   * provider error so an offline embedder never spins; FTS stays authoritative meanwhile.
+   */
+  async backfillEmbeddings(
+    limit: number = 256,
+    batchSize: number = 32,
+  ): Promise<{ embedded: number; remaining: number }> {
+    const tiers = (
+      this.db.prepare("SELECT DISTINCT privacy_tier AS tier FROM l3_vault_chunks").all() as Array<{
+        tier: PrivacyTier;
+      }>
+    ).map((r) => r.tier);
+    const missingSql = `FROM l3_vault_chunks c
+       JOIN l3_vault_items i ON i.id = c.item_id
+       WHERE i.deleted_at IS NULL AND c.privacy_tier = ?
+         AND NOT EXISTS (
+           SELECT 1 FROM l3_vault_embeddings e
+           WHERE e.chunk_id = c.id AND e.model = ? AND e.dims = ? AND e.content_hash = c.content_hash
+         )`;
+    let embedded = 0;
+    let remaining = 0;
+    let budget = Math.max(0, limit);
+    let failed = false;
+    for (const tier of tiers) {
+      const provider = this.resolveEmbeddingProviderForTier(tier);
+      if (!provider) {
+        continue;
+      }
+      const params = [tier, provider.model, provider.dims];
+      while (budget > 0 && !failed) {
+        const take = Math.min(batchSize, budget);
+        const batch = this.db
+          .prepare(`SELECT c.id, c.content ${missingSql} ORDER BY c.occurred_at DESC LIMIT ?`)
+          .all(...params, take) as Array<{ id: string; content: string }>;
+        if (batch.length === 0) {
+          break;
+        }
+        try {
+          const n = await this.embedChunks(batch, provider);
+          embedded += n;
+          budget -= batch.length;
+          if (n === 0) {
+            break;
+          }
+        } catch {
+          failed = true;
+        }
+      }
+      remaining += (
+        this.db.prepare(`SELECT COUNT(*) AS cnt ${missingSql}`).get(...params) as { cnt: number }
+      ).cnt;
+    }
+    return { embedded, remaining };
+  }
+
   private async embedChunks(
     chunks: Array<{ id: string; content: string }>,
     provider: EmbeddingProvider,

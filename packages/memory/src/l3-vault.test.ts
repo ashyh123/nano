@@ -278,4 +278,43 @@ describe("L3PersonalVault, Dual-Track Privacy & Cascading forget()", () => {
       fetchSpy.mockRestore();
     }
   });
+  it("backfills vectors for chunks ingested before a local embedder existed, without cloud calls", async () => {
+    const dbPath = join(tmpDir, "backfill.db");
+    const noLocal = new MemoryStore({
+      dbPath,
+      l0Dir: join(tmpDir, "l0-backfill"),
+      embeddingProvider: makeFakeEmbeddingProvider("cloud-only", cloudCalls),
+      localEmbeddingProvider: null,
+    });
+    for (const n of [1, 2, 3]) {
+      const res = await noLocal.vault.ingestItem({
+        sourceId: "chromium_history:default",
+        externalId: `visit-${n}`,
+        domain: "browser",
+        title: `量子 架构 page ${n}`,
+        rawText: `量子计算 架构 笔记 ${n}`,
+        privacyTier: "local_only_sensitive",
+      });
+      expect(res.embeddedCount).toBe(0);
+    }
+    noLocal.close();
+
+    const withLocal = new MemoryStore({
+      dbPath,
+      l0Dir: join(tmpDir, "l0-backfill"),
+      embeddingProvider: makeFakeEmbeddingProvider("cloud-only", cloudCalls),
+      localEmbeddingProvider: makeFakeEmbeddingProvider("local-emb", localCalls),
+    });
+    try {
+      const first = await withLocal.vault.backfillEmbeddings(2, 1);
+      expect(first).toEqual({ embedded: 2, remaining: 1 });
+      const second = await withLocal.vault.backfillEmbeddings();
+      expect(second).toEqual({ embedded: 1, remaining: 0 });
+      expect(await withLocal.vault.backfillEmbeddings()).toEqual({ embedded: 0, remaining: 0 });
+      expect(localCalls.length).toBe(3);
+      expect(cloudCalls).toEqual([]);
+    } finally {
+      withLocal.close();
+    }
+  });
 });

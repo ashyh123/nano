@@ -101,6 +101,39 @@ export function startBrowserSyncJob(deps: BrowserSyncJobDeps): VaultSyncJob | nu
 }
 
 /**
+ * Periodically embeds Vault chunks that still lack a vector (history imported before an embedder
+ * was configured, or after the embedding model changed). Ingest embeds new chunks itself; this
+ * only catches up. Ticks never overlap, and each tick is capped so the embedder is not saturated.
+ */
+export function startVaultEmbeddingBackfillJob(deps: BrowserSyncJobDeps): VaultSyncJob {
+  const { memory, log } = deps;
+  const perTick = 1_000;
+  let running = false;
+
+  const run = (): void => {
+    if (running) {
+      return;
+    }
+    running = true;
+    void memory.vault
+      .backfillEmbeddings(perTick)
+      .then(({ embedded, remaining }) => {
+        if (embedded > 0) {
+          log(`vault embedding backfill embedded=${embedded} remaining=${remaining}`);
+        }
+      })
+      .catch((err) => {
+        log(`vault embedding backfill error: ${errorText(err)}`);
+      })
+      .finally(() => {
+        running = false;
+      });
+  };
+
+  return startJob(run, { intervalMs: 5 * 60_000, catchUp: true, catchUpDelayMs: 30_000 });
+}
+
+/**
  * Pushes QQ keyword/group alerts to IM. Every match is reported: the first few individually, the
  * rest in one summary card, because their groups have already entered the alert cooldown.
  *

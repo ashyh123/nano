@@ -92,7 +92,11 @@ import { DEFAULT_SESSION_KEY, type RouterCreateMeta, RouterSessionPool } from ".
 import { loadDotEnv, resolveSessionDirs } from "./runtime-env.js";
 import { formatSettledInterruptedWavesCard } from "./task-format.js";
 import { TelegramAdapter } from "./telegram-adapter.js";
-import { startBrowserSyncJob, startQqSyncJob } from "./vault-sync-jobs.js";
+import {
+  startBrowserSyncJob,
+  startQqSyncJob,
+  startVaultEmbeddingBackfillJob,
+} from "./vault-sync-jobs.js";
 import { DEFAULT_WEBHOOK_HOST, SednaWebhookServer } from "./webhook-server.js";
 import {
   buildWorkerCompletionFallbackCard,
@@ -1074,6 +1078,7 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
 
   const vaultSyncJobs = [
     startBrowserSyncJob({ memory, log }),
+    startVaultEmbeddingBackfillJob({ memory, log }),
     startQqSyncJob({ memory, attentionRouter, broadcast: broadcastToIm, emitMissionEvent, log }),
   ];
 
