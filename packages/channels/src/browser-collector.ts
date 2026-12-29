@@ -63,7 +63,19 @@ export function isNoisyOrSensitiveBrowserUrl(rawUrl: string): boolean {
   if (DEFAULT_SEARCH_URL_PATTERN.test(url)) {
     return true;
   }
-  return false;
+  try {
+    const parsed = new URL(url);
+    return (
+      !/^https?:$/.test(parsed.protocol) ||
+      Boolean(parsed.username || parsed.password) ||
+      /(?:^|\.)(?:t\.co|accounts?|myaccount|settings)\.?$/i.test(parsed.hostname) ||
+      /^(?:accounts?|myaccount|settings)\./i.test(parsed.hostname) ||
+      /(?:^|\/)(?:accounts?|my-?account|settings)(?:[;/]|$)/i.test(parsed.pathname) ||
+      /^#!?\/?(?:accounts?|settings)(?:[/?]|$)/i.test(parsed.hash)
+    );
+  } catch {
+    return true;
+  }
 }
 
 export function chromiumTimeToIso(chromiumMicros: number | bigint | string): string {
@@ -229,7 +241,7 @@ function collectBookmarkEntries(
   }
 }
 
-function normalizeBrowserUrlFields(rawUrl: string): {
+export function normalizeBrowserUrlFields(rawUrl: string): {
   externalId: string;
   sourceUri: string | undefined;
   displayUrl: string;

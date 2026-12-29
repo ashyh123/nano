@@ -2,6 +2,7 @@ import type { MemoryStore } from "@pa/memory";
 import type { LayeredCard } from "@pa/protocol";
 import type { AttentionRouter } from "@pa/router";
 import { syncAllBrowserProfiles } from "./browser-collector.js";
+import { fetchBrowserPages } from "./browser-pages.js";
 import { makeSystemCard } from "./formatter.js";
 import {
   matchQqAlertRules,
@@ -75,10 +76,13 @@ export function startBrowserSyncJob(deps: BrowserSyncJobDeps): VaultSyncJob | nu
   }
   const { memory, log } = deps;
   const intervalMs = parseIntervalMs(process.env.PA_BROWSER_SYNC_INTERVAL_MIN, 5);
+  let running = false;
 
   const run = (): void => {
+    if (running) return;
+    running = true;
     void syncAllBrowserProfiles(memory.vault, { privacyTier: "local_only_sensitive" })
-      .then((summaries) => {
+      .then(async (summaries) => {
         const added = summaries.reduce(
           (acc, s) => acc + s.historyInserted + s.bookmarksInserted,
           0,
@@ -87,15 +91,20 @@ export function startBrowserSyncJob(deps: BrowserSyncJobDeps): VaultSyncJob | nu
         log(
           `browser sync completed profiles=${summaries.length} inserted=${added} updated=${updated}`,
         );
+        if (process.env.PA_BROWSER_PAGE_FETCH === "1") {
+          const stats = await fetchBrowserPages(memory.vault);
+          log(`browser page fetch ${JSON.stringify(stats)}`);
+        }
       })
       .catch((err) => {
         log(`browser sync error: ${errorText(err)}`);
+      })
+      .finally(() => {
+        running = false;
       });
   };
 
-  const sources = memory.vault
-    .listSources()
-    .filter((s) => s.connectorKind.startsWith("chromium_"));
+  const sources = memory.vault.listSources().filter((s) => s.connectorKind.startsWith("chromium_"));
   const catchUp = sources.length === 0 || sources.some((s) => isStale(s.lastSyncedAt, intervalMs));
   return startJob(run, { intervalMs, catchUp, catchUpDelayMs: 3_000 });
 }

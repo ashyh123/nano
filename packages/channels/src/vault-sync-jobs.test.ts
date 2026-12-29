@@ -5,6 +5,8 @@ import { MemoryStore } from "@pa/memory";
 import type { LayeredCard } from "@pa/protocol";
 import { AttentionRouter } from "@pa/router";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import * as collector from "./browser-collector.js";
+import * as pages from "./browser-pages.js";
 import type { QqAlertMatch } from "./qq-ssh-collector.js";
 import { deliverQqAlerts, startBrowserSyncJob, startQqSyncJob } from "./vault-sync-jobs.js";
 
@@ -74,5 +76,34 @@ describe("vault sync jobs", () => {
     vi.stubEnv("PA_QQ_SYNC_ENABLED", "");
     expect(startBrowserSyncJob({ memory, log: () => {} })).toBeNull();
     expect(startQqSyncJob({ ...alertDeps(), emitMissionEvent: () => {} })).toBeNull();
+  });
+
+  it("only runs page capture after a scheduled sync with explicit opt-in", async () => {
+    vi.useFakeTimers();
+    vi.stubEnv("PA_BROWSER_SYNC_ENABLED", "1");
+    vi.stubEnv("PA_BROWSER_SYNC_INTERVAL_MIN", "5");
+    vi.stubEnv("PA_BROWSER_PAGE_FETCH", undefined);
+    const sync = vi.spyOn(collector, "syncAllBrowserProfiles").mockResolvedValue([]);
+    const capture = vi.spyOn(pages, "fetchBrowserPages").mockResolvedValue({
+      selected: 0,
+      attempted: 0,
+      fetched: 0,
+      failed: 0,
+      skipped: {},
+    });
+    const job = startBrowserSyncJob({ memory, log: () => {} });
+    try {
+      await vi.advanceTimersByTimeAsync(3000);
+      expect(sync).toHaveBeenCalledOnce();
+      expect(capture).not.toHaveBeenCalled();
+      vi.stubEnv("PA_BROWSER_PAGE_FETCH", "1");
+      await vi.advanceTimersByTimeAsync(300_000);
+      expect(sync).toHaveBeenCalledTimes(2);
+      expect(capture).toHaveBeenCalledExactlyOnceWith(memory.vault);
+    } finally {
+      job?.stop();
+      vi.restoreAllMocks();
+      vi.useRealTimers();
+    }
   });
 });

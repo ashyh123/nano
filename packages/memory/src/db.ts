@@ -723,6 +723,9 @@ CREATE INDEX IF NOT EXISTS idx_l3_vault_items_hash
   ON l3_vault_items(content_hash);
 CREATE INDEX IF NOT EXISTS idx_l3_vault_items_expires
   ON l3_vault_items(expires_at);
+-- Page capture rechecks tombstones before each request, redirect and write.
+CREATE INDEX IF NOT EXISTS idx_l3_vault_deleted_uri
+  ON l3_vault_items(source_uri) WHERE deleted_at IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS l3_vault_chunks (
   id TEXT PRIMARY KEY,
