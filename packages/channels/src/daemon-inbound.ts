@@ -136,13 +136,19 @@ export async function handleDaemonInboundMessage(
     await reply(card);
   };
 
-  if (
-    await handleAskCommand(line, { memory, sendCard: sendReply, access: resolveAskAccess(message) })
-  ) {
+  const access = resolveAskAccess(message);
+  if (await handleAskCommand(line, { memory, sendCard: sendReply, access })) {
     return;
   }
 
-  const command: InboundCommand = { line, sessionKey, reply, sendReply, feishuTarget };
+  const command: InboundCommand = {
+    line,
+    sessionKey,
+    reply,
+    sendReply,
+    feishuTarget,
+    vaultOwner: access.allowed,
+  };
   if (await handleTaskCommand(ctx, command)) {
     return;
   }

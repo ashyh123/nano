@@ -7,6 +7,8 @@ import { AttentionRouter } from "@pa/router";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import * as collector from "./browser-collector.js";
 import * as pages from "./browser-pages.js";
+import type { DaemonContext } from "./daemon-context.js";
+import { handleDaemonInboundMessage } from "./daemon-inbound.js";
 import type { QqAlertMatch } from "./qq-ssh-collector.js";
 import { deliverQqAlerts, startBrowserSyncJob, startQqSyncJob } from "./vault-sync-jobs.js";
 
@@ -78,6 +80,71 @@ describe("vault sync jobs", () => {
     expect(startQqSyncJob({ ...alertDeps(), emitMissionEvent: () => {} })).toBeNull();
   });
 
+  it("drains beyond 100 only for a private owner command, returning aggregate JSON with the timer off", async () => {
+    vi.stubEnv("PA_VAULT_ASK_USERS", "telegram:42");
+    vi.stubEnv("PA_BROWSER_PAGE_FETCH", undefined);
+    vi.stubEnv("PA_BROWSER_SYNC_ENABLED", undefined);
+    for (let i = 0; i < 103; i++) {
+      const url = `https://docs.example.org/page/${i}`;
+      await memory.vault.ingestItem({
+        sourceId: "browser:p:bookmarks",
+        connectorKind: "chromium_bookmarks",
+        domain: "highlights",
+        externalId: url,
+        sourceUri: url,
+        rawText: "bookmark",
+      });
+    }
+    const realFetch = pages.fetchBrowserPages;
+    const request = vi.fn(async () => new Response("body"));
+    const capture = vi
+      .spyOn(pages, "fetchBrowserPages")
+      .mockImplementation((vault, options) =>
+        realFetch(vault, { ...options, request, isPublic: async () => true }),
+      );
+    const ctx = {
+      memory,
+      options: {},
+      dreamScheduler: { recordUserActivity() {} },
+    } as unknown as DaemonContext;
+    const send = (senderId: string, chatId: string) =>
+      handleDaemonInboundMessage(
+        ctx,
+        {
+          id: "test",
+          channel: "telegram",
+          text: "/vault fetch-pages",
+          senderId,
+          metadata: { chatId },
+          receivedAt: new Date().toISOString(),
+        },
+        async (card) => {
+          cards.push(card);
+        },
+      );
+    try {
+      await send("42", "-100");
+      await send("43", "43");
+      expect(capture).not.toHaveBeenCalled();
+      await send("42", "42");
+      expect(JSON.parse(cards.at(-1)?.body ?? "")).toEqual({
+        selected: 103,
+        attempted: 103,
+        fetched: 103,
+        failed: 0,
+        skipped: {},
+      });
+      await send("42", "42");
+      expect(JSON.parse(cards.at(-1)?.body ?? "")).toMatchObject({
+        attempted: 0,
+        skipped: { fresh: 103 },
+      });
+      expect(request).toHaveBeenCalledTimes(103);
+    } finally {
+      capture.mockRestore();
+    }
+  });
+
   it("only runs page capture after a scheduled sync with explicit opt-in", async () => {
     vi.useFakeTimers();
     vi.stubEnv("PA_BROWSER_SYNC_ENABLED", "1");
@@ -99,7 +166,7 @@ describe("vault sync jobs", () => {
       vi.stubEnv("PA_BROWSER_PAGE_FETCH", "1");
       await vi.advanceTimersByTimeAsync(300_000);
       expect(sync).toHaveBeenCalledTimes(2);
-      expect(capture).toHaveBeenCalledExactlyOnceWith(memory.vault);
+      expect(capture).toHaveBeenCalledExactlyOnceWith(memory.vault, { maxPerRun: 100 });
     } finally {
       job?.stop();
       vi.restoreAllMocks();

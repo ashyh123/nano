@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { LayeredCardSchema } from "@pa/protocol";
 import { syncAllBrowserProfiles } from "./browser-collector.js";
+import { fetchBrowserPages } from "./browser-pages.js";
 import type { DaemonContext, InboundCommand } from "./daemon-context.js";
 import { buildDoctorCard, buildHelpCard } from "./doctor-card.js";
 import { makeSystemCard } from "./formatter.js";
@@ -252,6 +253,17 @@ export async function handleWorkspaceCommand(
 
   if (line === "/vault" || line.startsWith("/vault ")) {
     const arg = line.slice("/vault".length).trim().toLowerCase();
+    if (arg === "fetch-pages") {
+      if (!command.vaultOwner) {
+        await sendReply(
+          makeSystemCard("Personal Vault", "仅限已授权的 Vault 主人在私聊中抓取网页。"),
+        );
+        return true;
+      }
+      const stats = await fetchBrowserPages(memory.vault, { maxPerRun: Infinity });
+      await sendReply(makeSystemCard("Personal Vault 网页抓取完成", JSON.stringify(stats)));
+      return true;
+    }
     if (arg === "sync" || arg === "sync browser" || arg === "sync qq") {
       const lines: string[] = [];
       if (arg === "sync" || arg === "sync browser") {
@@ -317,6 +329,9 @@ export async function handleWorkspaceCommand(
           ...(tierSummary ? [`隐私分布: ${tierSummary}`] : []),
           "",
           ...sourceLines,
+          ...(command.vaultOwner
+            ? ["", "一次性抓取所有符合条件的公开网页：`/vault fetch-pages`（不启用定时抓取）。"]
+            : []),
         ].join("\n"),
       ),
     );

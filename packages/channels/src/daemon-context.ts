@@ -102,6 +102,7 @@ export interface TaskBindings {
 
 /** A slash-command line plus how to answer it. */
 export interface InboundCommand {
+  vaultOwner?: boolean;
   line: string;
   sessionKey: string;
   reply: ReplyTarget;

@@ -151,6 +151,8 @@ async function readPage(response: Response) {
 }
 
 interface Options {
+  /** Defaults to the scheduled batch size. Infinity drains the eligible snapshot. */
+  maxPerRun?: number;
   now?: number;
   request?: typeof fetch;
   isPublic?: typeof publicHost;
@@ -201,7 +203,30 @@ async function download(
   throw new Error("Too many redirects");
 }
 
+// Manual and scheduled runs share the daemon's Vault. Serialize snapshots so a
+// second run sees the first run's cursors and never starts a second worker pair.
+const pending = new WeakMap<L3PersonalVault, Promise<void>>();
+
 export async function fetchBrowserPages(vault: L3PersonalVault, options: Options = {}) {
+  const maxPerRun = options.maxPerRun ?? 100;
+  if (maxPerRun !== Infinity && (!Number.isSafeInteger(maxPerRun) || maxPerRun < 0)) {
+    throw new RangeError("Invalid page capture limit");
+  }
+  const previous = pending.get(vault) ?? Promise.resolve();
+  const run = previous.then(() => captureBatch(vault, options, maxPerRun));
+  const done = run.then(
+    () => {},
+    () => {},
+  );
+  pending.set(vault, done);
+  try {
+    return await run;
+  } finally {
+    if (pending.get(vault) === done) pending.delete(vault);
+  }
+}
+
+async function captureBatch(vault: L3PersonalVault, options: Options, maxPerRun: number) {
   const now = options.now ?? Date.now();
   const rows = vault.listPageCaptureCandidates(5);
   const stats = {
@@ -263,7 +288,7 @@ export async function fetchBrowserPages(vault: L3PersonalVault, options: Options
       skip("blocked");
       continue;
     }
-    if (queue.length >= 100) {
+    if (queue.length >= maxPerRun) {
       skip("cap");
       continue;
     }

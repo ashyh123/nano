@@ -92,7 +92,7 @@ export function startBrowserSyncJob(deps: BrowserSyncJobDeps): VaultSyncJob | nu
           `browser sync completed profiles=${summaries.length} inserted=${added} updated=${updated}`,
         );
         if (process.env.PA_BROWSER_PAGE_FETCH === "1") {
-          const stats = await fetchBrowserPages(memory.vault);
+          const stats = await fetchBrowserPages(memory.vault, { maxPerRun: 100 });
           log(`browser page fetch ${JSON.stringify(stats)}`);
         }
       })

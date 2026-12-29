@@ -185,6 +185,20 @@ describe("browser page capture", () => {
     expect(pages()).toHaveLength(0);
   });
 
+  it("serializes an overlapping full drain behind a limited tick and respects its backoff", async () => {
+    for (let i = 0; i < 6; i++) await seed(`doc${i}`);
+    const request = vi
+      .fn(async () => html())
+      .mockResolvedValueOnce(new Response(null, { status: 503 }));
+    const [tick, drain] = await Promise.all([
+      fetchBrowserPages(store.vault, { isPublic, request, maxPerRun: 2 }),
+      fetchBrowserPages(store.vault, { isPublic, request, maxPerRun: Infinity }),
+    ]);
+    expect(tick).toMatchObject({ fetched: 1, failed: 1, skipped: { cap: 4 } });
+    expect(drain).toMatchObject({ fetched: 4, failed: 0, skipped: { fresh: 1, backoff: 1 } });
+    expect(request).toHaveBeenCalledTimes(6);
+  });
+
   it("runs at most two requests at once and defers overflow", async () => {
     for (let i = 0; i < 101; i++) await seed(`doc${i}`);
     let active = 0,
