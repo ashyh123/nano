@@ -2,7 +2,7 @@
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import {
-  createEmbeddingProviderFromEnv,
+  createEmbeddingProvidersFromEnv,
   DEFAULT_DREAM_IDLE_MINUTES,
   DEFAULT_DREAM_SCHEDULE_HOUR,
   DEFAULT_DREAM_SCHEDULE_MINUTE,
@@ -159,7 +159,7 @@ export async function createDaemonRuntime(options: DaemonOptions = {}): Promise<
   const memory = new MemoryStore({
     dbPath,
     l0Dir,
-    embeddingProvider: createEmbeddingProviderFromEnv(),
+    ...createEmbeddingProvidersFromEnv(),
   });
   void memory.l1.backfillEmbeddings(200).catch((err) => {
     log(`embedding backfill error: ${err instanceof Error ? err.message : String(err)}`);

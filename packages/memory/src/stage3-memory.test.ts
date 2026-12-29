@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
-  createEmbeddingProviderFromEnv,
+  createEmbeddingProvidersFromEnv,
   DEFAULT_EMBEDDING_DIMS,
   GeminiEmbeddingProvider,
   MemoryStore,
@@ -330,26 +330,40 @@ describe("Nano 2.0 Stage 3 memory features", () => {
       expect(truncated[3]).toBeCloseTo(200 / expectedNorm, 5);
     });
 
-    it("prefers OpenAiCompatEmbeddingProvider when PA_LOCAL_EMBEDDING_URL is set", () => {
-      const localProvider = createEmbeddingProviderFromEnv({
+    it("keeps L1 on Gemini and routes only the Vault local track to the loopback endpoint", () => {
+      const both = createEmbeddingProvidersFromEnv({
         PA_LOCAL_EMBEDDING_URL: "http://127.0.0.1:8080/v1",
         PA_LOCAL_EMBEDDING_MODEL: "mlx-bge-m3",
-        GEMINI_API_KEY: "unused-key",
-      });
-      expect(localProvider).toBeInstanceOf(OpenAiCompatEmbeddingProvider);
-      expect(localProvider?.model).toBe("mlx-bge-m3");
-      expect(localProvider?.dims).toBe(DEFAULT_EMBEDDING_DIMS);
-
-      const disabled = createEmbeddingProviderFromEnv({
-        PA_LOCAL_EMBEDDING_URL: "http://127.0.0.1:8080/v1",
-        PA_EMBEDDING_DISABLED: "1",
-      });
-      expect(disabled).toBeNull();
-
-      const geminiFallback = createEmbeddingProviderFromEnv({
         GEMINI_API_KEY: "gemini-test-key",
       });
-      expect(geminiFallback).toBeInstanceOf(GeminiEmbeddingProvider);
+      expect(both.embeddingProvider).toBeInstanceOf(GeminiEmbeddingProvider);
+      expect(both.localEmbeddingProvider).toBeInstanceOf(OpenAiCompatEmbeddingProvider);
+      expect(both.localEmbeddingProvider?.model).toBe("mlx-bge-m3");
+      expect(both.localEmbeddingProvider?.dims).toBe(DEFAULT_EMBEDDING_DIMS);
+
+      const localOnly = createEmbeddingProvidersFromEnv({
+        PA_LOCAL_EMBEDDING_URL: "http://127.0.0.1:8080/v1",
+      });
+      expect(localOnly.embeddingProvider).toBe(localOnly.localEmbeddingProvider);
+      expect(localOnly.localEmbeddingProvider).toBeInstanceOf(OpenAiCompatEmbeddingProvider);
+
+      const remoteUrl = createEmbeddingProvidersFromEnv({
+        PA_LOCAL_EMBEDDING_URL: "https://embeddings.example.com/v1",
+      });
+      expect(remoteUrl.embeddingProvider).toBeInstanceOf(OpenAiCompatEmbeddingProvider);
+      expect(remoteUrl.localEmbeddingProvider).toBeNull();
+
+      expect(
+        createEmbeddingProvidersFromEnv({
+          PA_LOCAL_EMBEDDING_URL: "http://127.0.0.1:8080/v1",
+          GEMINI_API_KEY: "gemini-test-key",
+          PA_EMBEDDING_DISABLED: "1",
+        }),
+      ).toEqual({ embeddingProvider: null, localEmbeddingProvider: null });
+
+      const geminiOnly = createEmbeddingProvidersFromEnv({ GEMINI_API_KEY: "gemini-test-key" });
+      expect(geminiOnly.embeddingProvider).toBeInstanceOf(GeminiEmbeddingProvider);
+      expect(geminiOnly.localEmbeddingProvider).toBeNull();
     });
   });
 });

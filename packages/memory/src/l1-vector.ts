@@ -347,34 +347,48 @@ export class OpenAiCompatEmbeddingProvider implements EmbeddingProvider {
   }
 }
 
-export function createEmbeddingProviderFromEnv(
+export interface EmbeddingProvidersFromEnv {
+  /** L1 semantic memory and cloud-eligible Vault tiers: Gemini when keyed, else the local endpoint. */
+  embeddingProvider: EmbeddingProvider | null;
+  /** Vault `local_only_sensitive` (and every Vault tier when set): the loopback endpoint only. */
+  localEmbeddingProvider: EmbeddingProvider | null;
+}
+
+/**
+ * Builds both embedding tracks from env, shaped to spread into `MemoryStoreOptions`.
+ * L1 stays on Gemini when `GEMINI_API_KEY` is set even if `PA_LOCAL_EMBEDDING_URL` is also set;
+ * the local endpoint then serves only the Vault, whose private tiers must never reach the cloud.
+ */
+export function createEmbeddingProvidersFromEnv(
   env: NodeJS.ProcessEnv = process.env,
-): EmbeddingProvider | null {
+): EmbeddingProvidersFromEnv {
   if (env.PA_EMBEDDING_DISABLED === "1") {
-    return null;
+    return { embeddingProvider: null, localEmbeddingProvider: null };
   }
   const localUrl = env.PA_LOCAL_EMBEDDING_URL?.trim();
+  let compat: OpenAiCompatEmbeddingProvider | null = null;
   if (localUrl) {
     const rawDims = env.PA_LOCAL_EMBEDDING_DIMS?.trim();
     const parsedDims = rawDims ? Number.parseInt(rawDims, 10) : NaN;
     const dimensions =
       Number.isInteger(parsedDims) && parsedDims > 0 ? parsedDims : DEFAULT_EMBEDDING_DIMS;
-    return new OpenAiCompatEmbeddingProvider({
+    compat = new OpenAiCompatEmbeddingProvider({
       baseUrl: localUrl,
       model: env.PA_LOCAL_EMBEDDING_MODEL?.trim() || DEFAULT_OPENAI_COMPAT_EMBEDDING_MODEL,
       dimensions,
       apiKey: env.PA_LOCAL_EMBEDDING_API_KEY?.trim() || undefined,
     });
   }
+  // A non-loopback "local" URL is a cloud endpoint: L1 may use it, private Vault text may not.
+  const local = compat?.isLoopback ? compat : null;
   const apiKey = env.GEMINI_API_KEY?.trim();
-  if (!apiKey) {
-    return null;
-  }
-  const model = env.PA_EMBEDDING_MODEL?.trim() || DEFAULT_GEMINI_EMBEDDING_MODEL;
-  return new GeminiEmbeddingProvider(apiKey, {
-    model,
-    dims: DEFAULT_EMBEDDING_DIMS,
-  });
+  const cloud = apiKey
+    ? new GeminiEmbeddingProvider(apiKey, {
+        model: env.PA_EMBEDDING_MODEL?.trim() || DEFAULT_GEMINI_EMBEDDING_MODEL,
+        dims: DEFAULT_EMBEDDING_DIMS,
+      })
+    : null;
+  return { embeddingProvider: cloud ?? compat, localEmbeddingProvider: local };
 }
 
 function makeEntityKey(entityType: L1VectorEntityType, entityId: string): string {

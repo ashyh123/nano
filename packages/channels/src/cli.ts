@@ -3,7 +3,7 @@ import path from "node:path";
 import readline from "node:readline";
 import { pathToFileURL } from "node:url";
 import {
-  createEmbeddingProviderFromEnv,
+  createEmbeddingProvidersFromEnv,
   DEFAULT_DREAM_IDLE_MINUTES,
   DEFAULT_DREAM_SCHEDULE_HOUR,
   DEFAULT_DREAM_SCHEDULE_MINUTE,
@@ -204,7 +204,7 @@ export async function createCliRuntime(options: CliChannelOptions = {}): Promise
   const memory = new MemoryStore({
     dbPath,
     l0Dir,
-    embeddingProvider: createEmbeddingProviderFromEnv(),
+    ...createEmbeddingProvidersFromEnv(),
   });
   const dreamGenerator = options.dreamGenerator ?? createDeepSeekDreamPatchGenerator();
   const tern = new TernAdapter();
