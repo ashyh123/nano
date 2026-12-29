@@ -150,14 +150,6 @@ async function readPage(response: Response) {
   return page;
 }
 
-interface Candidate {
-  id: string;
-  source_id: string;
-  external_id: string;
-  source_uri: string | null;
-  title: string;
-}
-
 interface Options {
   now?: number;
   request?: typeof fetch;
@@ -211,15 +203,7 @@ async function download(
 
 export async function fetchBrowserPages(vault: L3PersonalVault, options: Options = {}) {
   const now = options.now ?? Date.now();
-  const rows = vault.db
-    .prepare(
-      "SELECT i.id, source_id, external_id, source_uri, title FROM l3_vault_items i " +
-        "JOIN l3_vault_sources s ON i.source_id=s.id WHERE s.status='active' AND " +
-        "(s.connector_kind='chromium_bookmarks' OR (s.connector_kind='chromium_history' AND " +
-        "CAST(json_extract(meta_json,'$.visitCount') AS INTEGER)>=5)) " +
-        "ORDER BY s.connector_kind, i.occurred_at DESC, i.id",
-    )
-    .all() as Candidate[];
+  const rows = vault.listPageCaptureCandidates(5);
   const stats = {
     selected: rows.length,
     attempted: 0,
@@ -242,30 +226,17 @@ export async function fetchBrowserPages(vault: L3PersonalVault, options: Options
     }
     cursors.set(s.id, cursor);
   }
-  const deleted = vault.db.prepare(
-    "SELECT 1 FROM l3_vault_items WHERE deleted_at IS NOT NULL AND (source_uri=? OR (source_id=? AND external_id=?)) LIMIT 1",
-  );
-  // Different Chromium fragments still address the very same HTTP resource.
-  const forgottenFragment = vault.db.prepare(
-    "SELECT 1 FROM forget_blocklist WHERE instr(source_uri, ? || '#')=1 " +
-      "UNION ALL SELECT 1 FROM l3_vault_items WHERE deleted_at IS NOT NULL AND instr(source_uri, ? || '#')=1 LIMIT 1",
-  );
   function blocked(uri: string, source: string) {
-    const key = normalizeBrowserUrlFields(uri).externalId;
-    return (
-      vault.isBlocked(uri, `${source}:${key}`) ||
-      Boolean(deleted.get(uri, source, key)) ||
-      Boolean(forgottenFragment.get(uri, uri))
-    );
+    return vault.isUriForgotten(uri, source, normalizeBrowserUrlFields(uri).externalId);
   }
   const seen = new Set<string>();
   const queue: Array<() => Promise<void>> = [];
   for (const row of rows) {
-    const raw = row.source_uri;
+    const raw = row.sourceUri;
     if (
       !raw ||
-      normalizeBrowserUrlFields(raw).externalId !== row.external_id ||
-      !/^browser:.+:(history|bookmarks)$/.test(row.source_id)
+      normalizeBrowserUrlFields(raw).externalId !== row.externalId ||
+      !/^browser:.+:(history|bookmarks)$/.test(row.sourceId)
     ) {
       skip("incomplete");
       continue;
@@ -276,7 +247,7 @@ export async function fetchBrowserPages(vault: L3PersonalVault, options: Options
       continue;
     }
     const uri = canonical(raw);
-    const source = row.source_id.replace(/:[^:]+$/, ":pages");
+    const source = row.sourceId.replace(/:[^:]+$/, ":pages");
     const key = createHash("sha256").update(uri).digest("hex");
     if (seen.has(uri)) {
       skip("duplicate");
@@ -288,7 +259,7 @@ export async function fetchBrowserPages(vault: L3PersonalVault, options: Options
       skip(last < 0 ? "backoff" : "fresh");
       continue;
     }
-    if (blocked(raw, row.source_id) || blocked(uri, source)) {
+    if (blocked(raw, row.sourceId) || blocked(uri, source)) {
       skip("blocked");
       continue;
     }
@@ -299,11 +270,9 @@ export async function fetchBrowserPages(vault: L3PersonalVault, options: Options
     queue.push(async () => {
       const chain = new Set([uri]);
       const forgotten = () =>
-        blocked(raw, row.source_id) ||
+        blocked(raw, row.sourceId) ||
         [...chain].some((u) => blocked(u, source)) ||
-        !vault.db
-          .prepare("SELECT 1 FROM l3_vault_items WHERE id=? AND deleted_at IS NULL")
-          .get(row.id);
+        !vault.isItemLive(row.id);
       let success = false;
       try {
         const page = await download(uri, options, chain, forgotten, () => {

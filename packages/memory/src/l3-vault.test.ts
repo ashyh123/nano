@@ -53,6 +53,83 @@ describe("L3PersonalVault, Dual-Track Privacy & Cascading forget()", () => {
     vi.unstubAllEnvs();
   });
 
+  async function browserItem(path: string, visitCount?: number) {
+    const kind = visitCount === undefined ? "bookmarks" : "history";
+    const uri = `https://example.org/${path}`;
+    const result = await store.vault.ingestItem({
+      sourceId: `browser:test:${kind}`,
+      connectorKind: `chromium_${kind}`,
+      externalId: uri,
+      sourceUri: uri,
+      rawText: path,
+      title: path,
+      meta: { visitCount },
+      domain: kind === "history" ? "browser" : "highlights",
+    });
+    if (!result.itemId) throw new Error("Failed to seed browser item");
+    return result.itemId;
+  }
+
+  it("lists active bookmarks first and respects the inclusive page capture threshold", async () => {
+    const bookmark = await browserItem("bookmark");
+    await browserItem("rare", 4);
+    const frequent = await browserItem("frequent", 5);
+    expect(store.vault.listPageCaptureCandidates(5).map((item) => item.id)).toEqual([
+      bookmark,
+      frequent,
+    ]);
+    expect(store.vault.listPageCaptureCandidates(6)).toMatchObject([{ id: bookmark }]);
+    store.vault.upsertSource({
+      id: "browser:test:bookmarks",
+      connectorKind: "chromium_bookmarks",
+      domain: "highlights",
+      status: "paused",
+    });
+    expect(store.vault.listPageCaptureCandidates(5)).toEqual([
+      {
+        id: frequent,
+        sourceId: "browser:test:history",
+        externalId: "https://example.org/frequent",
+        sourceUri: "https://example.org/frequent",
+        title: "frequent",
+      },
+    ]);
+  });
+
+  it("rechecks live items and forgotten URI fragments across sources without matching path prefixes", async () => {
+    const id = await browserItem("guide#first");
+    const { vault } = store;
+    const blocked = (uri: string) => vault.isUriForgotten(uri, "browser:test:pages", uri);
+    const base = "https://example.org/guide";
+    expect(vault.isItemLive(id)).toBe(true);
+    expect(blocked(base)).toBe(false);
+    store.forget({ selector: id, mode: "execute" });
+    expect(vault.isItemLive(id)).toBe(false);
+    expect(blocked(`${base}#first`)).toBe(true);
+    expect(blocked(base)).toBe(true);
+    expect(blocked(`${base}#second`)).toBe(true);
+    expect(blocked(`${base}book`)).toBe(false);
+    expect(
+      vault.isUriForgotten("https://example.org/other", "browser:test:bookmarks", `${base}#first`),
+    ).toBe(true);
+  });
+
+  it("rejects soft-deleted items by URI and external key before a blocklist entry exists", async () => {
+    const id = await browserItem("deleted", 5);
+    const { vault } = store;
+    const uri = "https://example.org/deleted";
+    expect(vault.isItemLive(id)).toBe(true);
+    vault.db
+      .prepare("UPDATE l3_vault_items SET deleted_at = ? WHERE id = ?")
+      .run(new Date().toISOString(), id);
+    expect(vault.isItemLive(id)).toBe(false);
+    expect(vault.isBlocked(uri)).toBe(false);
+    expect(vault.isUriForgotten(uri, "browser:test:pages", uri)).toBe(true);
+    expect(vault.isUriForgotten("https://example.org/other", "browser:test:history", uri)).toBe(
+      true,
+    );
+  });
+
   it("quantizes float vectors to int8 and preserves cosine ranking", () => {
     const a = quantizeToInt8([1, 0.2, 0, 0]);
     const b = quantizeToInt8([0.95, 0.25, 0, 0]);

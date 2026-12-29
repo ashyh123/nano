@@ -12,7 +12,7 @@ import {
   type VaultSource,
   type VaultStats,
 } from "@pa/protocol";
-import type { SqliteDatabase } from "./db.js";
+import type { SqliteDatabase, SqliteStatement } from "./db.js";
 import { containsHan, containsTerm, extractHanQueryTerms, type HanQueryTerm } from "./han-query.js";
 import type { EmbeddingProvider } from "./l1-vector.js";
 import { truncateUtf8 } from "./system-prompt-budget.js";
@@ -380,6 +380,10 @@ function rowToItemWithoutText(row: ItemRow): Omit<VaultItem, "rawText"> {
   };
 }
 
+export type PageCaptureCandidate = Pick<VaultItem, "id" | "sourceId" | "externalId" | "title"> & {
+  sourceUri: string | null;
+};
+
 /**
  * Cold L3 Personal Vault with zero native dependencies:
  * - Content-hash idempotent ingest + incremental sync watermarks
@@ -392,6 +396,10 @@ export class L3PersonalVault {
   private readonly localEmbeddingProvider: EmbeddingProvider | null;
   private readonly chunkChars: number;
   private readonly chunkOverlap: number;
+  private blockedUri?: SqliteStatement;
+  private blockedKey?: SqliteStatement;
+  private forgottenPage?: SqliteStatement;
+  private liveItem?: SqliteStatement;
 
   constructor(
     readonly db: SqliteDatabase,
@@ -479,22 +487,56 @@ export class L3PersonalVault {
 
   isBlocked(sourceUri?: string, externalKey?: string): boolean {
     if (sourceUri) {
-      const hit = this.db
-        .prepare("SELECT 1 AS hit FROM forget_blocklist WHERE source_uri = ? LIMIT 1")
-        .get(sourceUri) as { hit: number } | undefined;
-      if (hit) {
-        return true;
-      }
+      this.blockedUri ??= this.db.prepare(
+        "SELECT 1 FROM forget_blocklist WHERE source_uri = ? LIMIT 1",
+      );
+      if (this.blockedUri.get(sourceUri)) return true;
     }
     if (externalKey) {
-      const hit = this.db
-        .prepare("SELECT 1 AS hit FROM forget_blocklist WHERE external_key = ? LIMIT 1")
-        .get(externalKey) as { hit: number } | undefined;
-      if (hit) {
-        return true;
-      }
+      this.blockedKey ??= this.db.prepare(
+        "SELECT 1 FROM forget_blocklist WHERE external_key = ? LIMIT 1",
+      );
+      if (this.blockedKey.get(externalKey)) return true;
     }
     return false;
+  }
+
+  /** Bookmarks first. Candidates still need live and forget checks at request time. */
+  listPageCaptureCandidates(minVisits: number): PageCaptureCandidate[] {
+    return this.db
+      .prepare(
+        `SELECT i.id, i.source_id AS sourceId, i.external_id AS externalId,
+              i.source_uri AS sourceUri, i.title
+       FROM l3_vault_items i JOIN l3_vault_sources s ON i.source_id = s.id
+       WHERE s.status = 'active' AND (
+         s.connector_kind = 'chromium_bookmarks' OR
+         (s.connector_kind = 'chromium_history' AND
+          CAST(json_extract(i.meta_json, '$.visitCount') AS INTEGER) >= ?))
+       ORDER BY s.connector_kind, i.occurred_at DESC, i.id`,
+      )
+      .all(minVisits) as PageCaptureCandidate[];
+  }
+
+  /** Fragments share one HTTP resource. idx_l3_vault_deleted_uri keeps the
+   * tombstone rechecks before each request, redirect and write off the full item table. */
+  isUriForgotten(uri: string, sourceId: string, externalId: string): boolean {
+    const base = uri.split("#", 1)[0] ?? uri;
+    if (this.isBlocked(base, `${sourceId}:${externalId}`)) return true;
+    this.forgottenPage ??= this.db.prepare(
+      `SELECT 1 FROM forget_blocklist WHERE instr(source_uri, ? || '#') = 1
+       UNION ALL
+       SELECT 1 FROM l3_vault_items WHERE deleted_at IS NOT NULL AND
+         (source_uri = ? OR instr(source_uri, ? || '#') = 1 OR (source_id = ? AND external_id = ?))
+       LIMIT 1`,
+    );
+    return Boolean(this.forgottenPage.get(base, base, base, sourceId, externalId));
+  }
+
+  isItemLive(itemId: string): boolean {
+    this.liveItem ??= this.db.prepare(
+      "SELECT 1 FROM l3_vault_items WHERE id = ? AND deleted_at IS NULL",
+    );
+    return Boolean(this.liveItem.get(itemId));
   }
 
   private resolveEmbeddingProviderForTier(tier: PrivacyTier): EmbeddingProvider | null {
